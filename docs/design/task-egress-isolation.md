@@ -193,9 +193,11 @@ Additional findings that shape the design:
 - Scope = task or conversation (`db.TargetScopeRef` already has both). Each gets its
   own uid lazily, at the first agent process.
 - Table `exec_identities(uid PK, task_id NULL, conversation_id NULL, state
-  active|released|free, allocated_epoch, allocated_at, released_at, released_epoch)`,
-  unique on the scope among active rows (a scope that runs again after a release
-  gets a new uid). The allocation is persisted: files on the data volume carry the
+  active|draining|quarantined|released|free, allocated_epoch, allocated_at,
+  released_at, released_epoch, state_reason, draining_at, quarantined_at,
+  release_attempts)`, unique on the scope among active, draining and quarantined
+  rows (a scope that runs again after a release gets a new uid; P1c added the
+  draining and quarantined states, migration `0021`). The allocation is persisted: files on the data volume carry the
   uid. The scope columns have no foreign key: deleting a task must not delete the
   row, or the uid would look never used (migration `0020_exec_identities.sql`).
 - The range is validated at start-up: it must stay below 65534 (nobody and the
@@ -239,8 +241,8 @@ order: (1) close the network: `RenderTaskRemove`, connection-registry teardown a
 conntrack flush (section 5.7.1); (2) reap: a shim mode `__artex-exec-reap <uid>`
 drops to the uid and calls `kill(-1, SIGKILL)` until `ESRCH` (kill -1 reaches
 exactly that uid's processes, forks included), then verifies no `/proc/<pid>`
-has that real, effective or saved uid; (3) best-effort cleanup, not relied on for
-reuse: remove SysV objects owned by the uid (`/proc/sysvipc/{shm,sem,msg}` +
+has that real, effective or saved uid; (3) cleanup (P1c: mandatory, verified,
+and a failure quarantines the uid; see "P1c status" in 5.11): remove SysV objects owned by the uid (`/proc/sysvipc/{shm,sem,msg}` +
 `IPC_RMID`), its `/dev/shm` entries and its files in `/tmp` and `/var/tmp`;
 (4) run dirs removed, or re-owned `root:root` on archive; (5) state `released`
 with the current epoch. A task that is merely paused keeps its uid.
@@ -277,7 +279,7 @@ context of each run (`intercept.TargetScope` is already there, `server/engine.go
 | `<data>/exec-tmp/<uid>` | `T:T 0700`, exported as `TMPDIR` |
 | `<data>/exec-scripts/<uid>` | `root:T 0750`, scripts `0640` |
 | `<data>/browser-profiles/<scope>` | `T:T 0700` |
-| Norma output (`$TMPDIR/norma/<session>`) | `root:T 0750`, files `0640` |
+| Norma output (`$TMPDIR/norma/<session>`) | `root:T 0750`, files `0640` (P1c: files stay `root 0600`; base `root:root 0711`) |
 
 The server (root) keeps reading everything through `CAP_DAC_OVERRIDE` (Docker
 default). Agent processes get umask `007` from the shims. (P1b: the server's own
@@ -641,6 +643,106 @@ allocation. Clarifications and deviations found while implementing:
 - The CDP token check by socket owner stays in P2 (a `TODO(P2)` marks it in
   `sharedbrowser_cdp_proxy.go`).
 
+P1c status (implemented; `server/taskrelease*.go`, `db/exec_identities.go`,
+migration `0021_exec_identity_release.sql`, `execid/sweep*.go`,
+`agent/normadir*.go`). The release of a uid follows the order the owner set in
+the review of PR #16; any failure leaves the uid *quarantined*, never active and
+never released.
+
+- States and transitions (migration 0021; every other change is refused by the
+  database functions): no row → `active` (a never-used uid), `free` → `active`,
+  `active` → `draining` (release begins), `quarantined` → `draining` (retry),
+  `draining` → `released` (every step succeeded) or → `quarantined` (a step
+  failed, `state_reason` = `<step>: <error>`), `released` → `free` (sweep of a
+  later epoch). `active` → `released` directly only through `revert-layout`.
+  New columns: `state_reason`, `draining_at`, `quarantined_at`,
+  `release_attempts`. The unique indexes and the scope check now cover every
+  *held* state (active, draining, quarantined): one per scope. A quarantined
+  row needs a reason; `released`/`free` need their epoch.
+- Order. (1) `beginScopeRelease` marks the scope as releasing in the process (a
+  map under the identity cache's lock, so a lookup racing the release cannot
+  re-cache the uid) and the row `draining` under the allocation advisory lock,
+  *before any teardown*; if that fails nothing is torn down and the delete or
+  archive is refused. (2) Stop-and-join: task delete and archive cancel the main
+  agent, wait until no planner/worker/chat operation is in flight, drain the side
+  questions, delete, then `Engine.StopTask` joins the task's goroutines;
+  conversation delete (single and batch) cancels the chat run and side
+  questions and waits for both to return. (3) Reap and verify (P1b). (4) IPC: a
+  child dropped to the uid (`__artex-exec-ipcrm <uid> <mqueue mounts>`) removes
+  every SysV shm/sem/msg object whose owner or creator is the uid (IPC_RMID
+  needs the owner, the creator or `CAP_SYS_ADMIN`, which Docker does not grant)
+  and unlinks its queues in every mounted mqueue filesystem; the server then
+  re-reads `/proc/sysvipc` as root and fails the step if any object still
+  carries the uid as owner, creator, uid or gid. (5) Files: `exec-homes/<uid>`,
+  `exec-tmp/<uid>`, `exec-scripts/<uid>` removed; the scope's directories made
+  root-only (`disownScope`, the P1b re-owner with its hard-link rules: a restore
+  takes them over with a fresh uid); then one walk of every writable mount
+  removes every inode owned by the uid or its gid (a directory with all it
+  holds; relative to open parents, no symlink followed, no filesystem crossed).
+  Inside the data directory nothing is removed by that walk: an inode of the
+  uid left there (outside the dirs above) fails the step, as does anything not
+  removable. (6) `released` with the epoch.
+- Refusals. `EnsureTaskIdentity` refuses a releasing scope (in-process) and a
+  draining or quarantined one (`ExecIdentityHeldError`, from the allocation
+  itself), and `TaskIdentity` returns no uid for them, so every admission path
+  refuses: task admission and resume, `Engine.Run`, task chat, conversation
+  turns, the archive restore (`adoptScopeFiles`) and `/api/browser/start`. The
+  layout pass at start-up allocates nothing for a held scope. A restore never
+  gets the old uid: it waits for the release to complete and then gets a fresh
+  uid that takes the files over.
+- Where it runs. Delete and conversation delete answer once the work is joined
+  and finish steps 3-6 in the background (the walk covers every writable
+  mount); the uid stays draining meanwhile. Archive (a job) runs them inline; a
+  failure there is an archive warning, the archive itself is complete. A delete
+  or archive that fails after step 1 (agents still running past the drain
+  timeout, a database error) quarantines the uid with the cause: a retried
+  delete or archive takes it over (quarantined → draining).
+- Quarantine visibility and retry. Logged with the reason; `GET
+  /api/isolation/identities[?state=quarantined]` lists every uid with scope,
+  state, reason, timestamps and attempts; `POST
+  /api/isolation/identities/{uid}/retry` retries one. Deviation: the operator
+  retry does not cancel anything, it *checks* that the scope's work has stopped
+  (no in-flight operation or chat run within 2 s) and otherwise fails with
+  `stop: … pause it, then retry`, leaving the uid quarantined; a quarantined
+  scope cannot start new work anyway.
+- Start-up. A `draining` row is a release the previous server did not finish:
+  `ResolveTaskIsolation` quarantines it before any admission. After the layout,
+  `StartIdentityMaintenance` (background) retries every quarantined uid with
+  the full pipeline (in a new epoch the processes and IPC objects are gone by
+  construction; the files are still cleaned and checked), then runs the sweep.
+- Sweeper (epoch rule). A uid released in an earlier epoch becomes `free` only
+  when one walk of every writable mount finds no inode owned by it or its gid,
+  no process has it as real, effective or saved uid, and no SysV object
+  carries it; any walk or read error proves nothing (all stay released).
+  Writable mounts are those of `/proc/self/mountinfo` that are not read-only
+  (mount or superblock) and not a kernel pseudo filesystem (proc, sysfs,
+  devpts, cgroup, ...); every mount point is skipped inside its parent and
+  walked as its own root. Deviation: tmpfs and mqueue are walked too (an empty
+  tmpfs costs nothing; mqueue holds POSIX queues as files of their owner).
+- "Stopped for good" is task delete, task archive and conversation delete
+  only. The terminal task states (`done`, `failed`, `timeout`) keep their uid:
+  a finished task can be resumed or have goals reopened, and the uid is then
+  needed for its files. Pausing keeps the uid, as before.
+- `revert-layout` reaps active, draining and quarantined uids, releases the
+  active ones and leaves the others quarantined (a draining one becomes
+  quarantined), for a later per-task start to retry.
+- Norma output, without changing `third_party/norma`: around
+  `agentcore.NewSession` the server makes `<TMPDIR>/norma` `root:root 0711`
+  (anything an agent uid put at that path first is removed: the server writes
+  the output files there as root, so a squatted directory or symlink would let a
+  uid redirect those writes) and the session directory and its `tasks/`
+  `root:T 0750`. The output files stay `root 0600` (opened by the server; the
+  agent process only gets the descriptor), stricter than the table's `0640`.
+- Not covered and left for P2/P3: step (1) of the release list above (close the
+  network: `RenderTaskRemove`, connection registry, conntrack) does not exist
+  yet; it goes between stop-and-join and the reap. Several servers sharing one
+  database are not supported by the release: the reap reaches only the local
+  PID namespace, and a server starting while another one drains a uid
+  quarantines that release (the retry then completes it). The walk of every
+  writable mount runs at every release; on a large data volume that is slow
+  (it runs in the background, the uid stays draining). The shared browser is
+  not told when the reap kills its process (unchanged from P1b).
+
 ## 6. Decisions (owner review, PR #13)
 
 | # | Decision | Status |
@@ -739,7 +841,7 @@ flag; with layout `shared` and flag `off` nothing changes.
 | Phase | Content | Effort |
 |---|---|---|
 | P0 | This document and the `egressfw` prototype | done |
-| P1 | (P1b done: per-scope identity for Bash, custom tools, stdio MCP, the shared browser and the file tools; per-task layout, idempotent migration, `revert-layout`, reap on release, self-test extension. P1a done: flag, `exec_layout` and transition rules, `exec_identities` allocator with epochs, sweep interface defaulting to "not clean", allocation at task admission/chat/conversation start, `Manager.TaskIdentity` for the spawn sites.) Identity and filesystem foundation: `exec_identities` with epochs and monotonic allocation, identity in ctx for bash/custom tools/MCP/browser/file tools, per-task layout and migration, home/tmp/spill/scripts, umask, archive restore; release: reap + verification, best-effort IPC/shm/tmp cleanup, start-up writable-mount sweep; `exec_layout` state, flag transitions and `revert-layout`; self-test extension; root tests. Slice: `SocketOwner` logging (audit only) to validate attribution early. | 12-15 days |
+| P1 | (P1c done: release lifecycle draining → stop-and-join → reap → IPC and file cleanup → released, quarantine with reason and retry, writable-mount sweeper, Norma output ownership. P1b done: per-scope identity for Bash, custom tools, stdio MCP, the shared browser and the file tools; per-task layout, idempotent migration, `revert-layout`, reap on release, self-test extension. P1a done: flag, `exec_layout` and transition rules, `exec_identities` allocator with epochs, sweep interface defaulting to "not clean", allocation at task admission/chat/conversation start, `Manager.TaskIdentity` for the spawn sites.) Identity and filesystem foundation: `exec_identities` with epochs and monotonic allocation, identity in ctx for bash/custom tools/MCP/browser/file tools, per-task layout and migration, home/tmp/spill/scripts, umask, archive restore; release: reap + verification, best-effort IPC/shm/tmp cleanup, start-up writable-mount sweep; `exec_layout` state, flag transitions and `revert-layout`; self-test extension; root tests. Slice: `SocketOwner` logging (audit only) to validate attribution early. | 12-15 days |
 | P2 | Proxy attribution and per-task gating: sock_diag `SocketOwner`, uid→scope registry, MITM addon + go-mitmproxy dial hook (D5), SOCKS5/transparent scope in ctx, CDP proxy owner check, platform 403 codes, D7/D8, recon-sources list (D6) with audit log; per-scope connection registry and teardown on every trigger, tests per path. | 9-11 days |
 | P3 | Firewall and DNS: `egressfw` wired behind the flag, start-up ordering and fail-closed checks, pin/scope feeder and reconciliation, own-address/DB deny, ct mark + conntrack flush + `SOCK_DESTROY` on revocation, DNS stub, `RenderLocal` for the CDP port, watchdog, compose `NET_ADMIN`, docs. | 7-9 days |
 | P4 | Rollout: real-tools matrix in the image (CI with a lab target), skill/tool wrapper updates (explicit proxy flags), audit-mode release and calibration, rollback drill (shared→on→off→on, `revert-layout`), flip the default. | 5-6 days |
