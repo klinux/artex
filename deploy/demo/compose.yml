@@ -1,0 +1,104 @@
+# ARTEX demo deployment (artex.fuseone.io), installed at /opt/artex on the demo host.
+#
+# Cloudflare (proxied, Cloudflare Access) -> host :2053 (nft: Cloudflare IPs only)
+#   -> caddy (Cloudflare origin certificate) -> artex:8787
+#
+# Nothing else is published: the API port, the recording proxy (:8788) and
+# Postgres stay inside the Docker networks. The image is set by deploy.sh
+# (ARTEX_IMAGE in .env, pinned by digest).
+
+name: artex-demo
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    environment:
+      POSTGRES_USER: artex
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: artex
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [db]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U artex -d artex"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 1g
+    restart: unless-stopped
+
+  artex:
+    image: ${ARTEX_IMAGE:?set by deploy.sh}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # No extra_hosts/host.docker.internal: agent processes must not reach the
+    # host's own services. The firewall also drops traffic from this network to
+    # the host and to private/link-local ranges (firewall/apply.sh).
+    security_opt:
+      - "no-new-privileges:true"
+    environment:
+      ARTEX_PG_HOST: postgres
+      ARTEX_PG_PORT: "5432"
+      ARTEX_PG_USER: artex
+      ARTEX_PG_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      ARTEX_PG_DBNAME: artex
+      ARTEX_PG_SSLMODE: disable
+      ARTEX_JWT_KEY_DIR: /app/keys
+      # Caddy's network: X-Forwarded-For / X-Forwarded-Proto are believed only from it.
+      ARTEX_TRUSTED_PROXIES: 172.30.60.0/24
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ARTEX_LLM_PROVIDER: ${ARTEX_LLM_PROVIDER:-}
+      ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-}
+      ARTEX_TASK_BUDGET_TOKENS: ${ARTEX_TASK_BUDGET_TOKENS:-}
+      ARTEX_TASK_BUDGET_TURNS: ${ARTEX_TASK_BUDGET_TURNS:-}
+      ARTEX_NOISE_PROFILE: ${ARTEX_NOISE_PROFILE:-quiet}
+    volumes:
+      - ./data:/app/data
+      - ./keys:/app/keys
+      # Named volume: seeded from the image on first start, keeps uploaded skills
+      # across deploys. Skills shipped by a newer image are not copied in.
+      - skills:/app/skills
+    networks: [front, db]
+    cpus: 2.5
+    mem_limit: 6g
+    pids_limit: 2048
+    restart: unless-stopped
+
+  caddy:
+    image: caddy@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d # 2.10.2-alpine
+    depends_on: [artex]
+    ports:
+      - "2053:2053"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./generated/cloudflare-ips.caddy:/etc/caddy/cloudflare-ips.caddy:ro
+      - ./certs:/certs:ro
+      - caddy_data:/data
+    networks:
+      front:
+        ipv4_address: 172.30.60.10
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 256m
+    restart: unless-stopped
+
+networks:
+  front:
+    driver_opts:
+      com.docker.network.bridge.name: br-artex
+    ipam:
+      config:
+        - subnet: 172.30.60.0/24
+  db:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-artexdb
+
+volumes:
+  pgdata:
+  skills:
+  caddy_data:

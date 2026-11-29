@@ -1,0 +1,13 @@
+[Unit]
+Description=ARTEX demo: Caddy port from Cloudflare only, no host/private access from br-artex
+Wants=network-pre.target
+After=network-pre.target
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f @NFT_FILE@
+
+[Install]
+WantedBy=multi-user.target
