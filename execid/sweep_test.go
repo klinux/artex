@@ -46,7 +46,10 @@ func TestParseMountInfo(t *testing.T) {
 			t.Errorf("%s not skipped inside its parent", p)
 		}
 	}
-	for _, bad := range []string{"", "1 2 3", "22 1 0:21 / / rw shared:1 overlay overlay rw"} {
+	for _, bad := range []string{"", "1 2 3", "22 1 0:21 / / rw shared:1 overlay overlay rw",
+		// Truncated right after the source: no super options. With optional
+		// fields the line still has 10 fields.
+		"22 1 0:21 / / rw shared:1 master:2 - overlay overlay"} {
 		if _, err := ParseMountInfo([]byte(bad)); err == nil {
 			t.Errorf("malformed mountinfo %q accepted", bad)
 		}

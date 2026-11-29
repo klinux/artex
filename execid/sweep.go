@@ -158,7 +158,8 @@ func ParseMountInfo(data []byte) ([]Mount, error) {
 				break
 			}
 		}
-		if len(f) < 10 || sep < 0 || sep+3 > len(f) {
+		// After "-": fstype, source and super options (sep+1..sep+3).
+		if len(f) < 10 || sep < 0 || sep+3 >= len(f) {
 			return nil, fmt.Errorf("mountinfo line %d is malformed: %q", i+1, line)
 		}
 		m := Mount{Point: unescapeMountPath(f[4]), FSType: f[sep+1]}
