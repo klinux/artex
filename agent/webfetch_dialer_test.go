@@ -222,9 +222,9 @@ func TestWebFetchProxiedDialIsTheProxy(t *testing.T) {
 	}
 }
 
-// D-8: a run built with the gate off keeps its direct retry when the gate is
-// switched on during the run, and the retry goes through the pinned dialer: a
-// pinned target is dialled at its pinned address, an unpinned one nowhere.
+// D-8: a run built with the gate off has no direct retry either, also when the
+// gate is switched on during the run: a proxy failure is final, so neither a
+// pinned nor an unpinned target is dialled, only the proxy.
 func TestWebFetchRetryAfterLiveSwitchIsPinned(t *testing.T) {
 	d := testDB(t)
 	t.Cleanup(func() { _ = d.Close() })
@@ -250,14 +250,14 @@ func TestWebFetchRetryAfterLiveSwitchIsPinned(t *testing.T) {
 		}
 		return r.Flatten(), r.IsError
 	}
-	if out, isErr := call("http://a.example:" + port + "/"); isErr || !strings.Contains(out, "retry-reached") || hits.Load() != 1 {
-		t.Fatalf("pinned target through the retry: error=%v out=%q", isErr, out)
+	for _, u := range []string{"http://a.example:" + port + "/", "http://b.example:" + port + "/"} {
+		if out, isErr := call(u); !isErr || strings.Contains(out, "retry-reached") || hits.Load() != 0 {
+			t.Fatalf("%s: error=%v out=%q, want the proxy failure and no direct retry", u, isErr, out)
+		}
 	}
-	if out, isErr := call("http://b.example:" + port + "/"); !isErr || !strings.Contains(out, intercept.TargetApprovalPending) || hits.Load() != 1 {
-		t.Fatalf("unpinned target through the retry: error=%v out=%q", isErr, out)
-	}
-	want := []string{"127.0.0.1:1", "203.0.113.7:" + port, "127.0.0.1:1"}
-	if got := dialer.calls(); !slices.Equal(got, want) {
-		t.Fatalf("dialled %v, want %v", got, want)
+	for _, got := range dialer.calls() {
+		if got != "127.0.0.1:1" {
+			t.Fatalf("dialled %v, want the proxy only", dialer.calls())
+		}
 	}
 }
