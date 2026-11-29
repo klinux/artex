@@ -1,0 +1,59 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"net"
+
+	pgdb "github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/traffic"
+)
+
+// Per-task gating of the agent-facing listeners (design 5.7, phase P2b): the
+// server's traffic.Gate. Only a connection attributed to a task or
+// conversation this server holds passes, and only as that scope's target
+// gate admits it (intercept.AdmitTaskConnection: D7 no derived exemptions,
+// D6 recon sources, the exact approved addresses). Every other owner (the
+// untasked executor, an unattributed or unknown uid) is refused: fail closed
+// (design 5.7: "policed uid without scope or unknown uid -> refuse"). The
+// server's own connections (uid 0) never reach the gate.
+//
+// It is installed only when isolation enforces (ARTEX_TASK_ISOLATION=on),
+// which the start-up still refuses (isolationEnforcementAvailable) until the
+// connection registry (P2c) and the firewall (P3) exist; tests install it
+// directly.
+type taskGate struct {
+	scope func(pgdb.TargetScopeRef) (intercept.TargetScope, bool)
+	ic    *intercept.Interceptor
+}
+
+// Admit implements traffic.Gate.
+func (g *taskGate) Admit(ctx context.Context, kind string, attr traffic.Attribution, dest string, viaUpstream bool) (traffic.Admission, error) {
+	if !attr.Attributed() {
+		why := fmt.Sprintf("the connection's owner is %s", attr.Class)
+		if attr.Class != traffic.OwnerUnknown {
+			why += fmt.Sprintf(" (uid %d)", attr.UID)
+		}
+		if attr.Reason != "" {
+			why += ": " + attr.Reason
+		}
+		return traffic.Admission{}, intercept.NewTargetRefusal(intercept.TargetGateUnavailable, dest,
+			why+"; only processes of a task or conversation with an active identity may use the ARTEX proxies")
+	}
+	scope, ok := g.scope(attr.Scope)
+	if !ok {
+		return traffic.Admission{}, intercept.NewTargetRefusal(intercept.TargetGateUnavailable, dest,
+			scopeLabel(attr.Scope)+" is not live on this server")
+	}
+	a, err := g.ic.AdmitTaskConnection(ctx, scope, "artex-proxy/"+kind, dest, intercept.TaskConnOptions{ViaUpstream: viaUpstream})
+	if err != nil {
+		return traffic.Admission{}, err
+	}
+	ic := g.ic
+	return traffic.Admission{
+		Dest: a.Target(),
+		Dial: func(ctx context.Context, network string) (net.Conn, error) { return ic.DialAdmitted(ctx, network, a) },
+		UDP4: a.UDP4Addr,
+	}, nil
+}

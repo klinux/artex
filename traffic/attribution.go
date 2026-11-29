@@ -183,11 +183,24 @@ func (t *Traffic) observe(kind, dest string, attr Attribution, looked bool) {
 }
 
 // clientAttr is the attribution of one MITM client connection, looked up
-// once, at its first request.
+// once, at its first request, and the gate's admissions of the connection
+// (gate.go): the CONNECT target, and each plain-HTTP destination.
 type clientAttr struct {
 	once   sync.Once
 	attr   Attribution
 	looked bool
+
+	// conn is the client connection, closed when its route is retired.
+	conn net.Conn
+
+	mu          sync.Mutex
+	connectDest string // normalised host:port of the CONNECT; "" for plain HTTP
+	connect     *Admission
+	http        map[string]Admission // by normalised host:port
+	// route is the egress route of the connection's first admission: every
+	// admission and upstream connection of this client connection belongs to
+	// it (gate.go). nil until the gate admitted something.
+	route *egressRoute
 }
 
 // clientAttribution returns the attribution of the flow's client connection.
@@ -195,20 +208,39 @@ type clientAttr struct {
 // go-mitmproxy's accept loop, which calls ClientConnected inline), while the
 // client is necessarily still connected.
 func (t *Traffic) clientAttribution(f *mproxy.Flow) (Attribution, bool) {
-	if f == nil || f.ConnContext == nil || f.ConnContext.ClientConn == nil || f.ConnContext.ClientConn.Conn == nil {
+	if f == nil || f.ConnContext == nil {
 		return Attribution{}, false
 	}
-	cc := f.ConnContext.ClientConn
+	ca := t.clientState(f.ConnContext.ClientConn)
+	if ca == nil {
+		return Attribution{}, false
+	}
+	return ca.attr, ca.looked
+}
+
+// clientState returns the state of a client connection, looking its owner up
+// at the first call; nil when attribution is off (and was off when the
+// connection was first seen) or the connection is unusable.
+func (t *Traffic) clientState(cc *mproxy.ClientConn) *clientAttr {
+	if cc == nil || cc.Conn == nil {
+		return nil
+	}
 	v, ok := t.clientAttrs.Load(cc.Id)
 	if !ok {
-		if t.currentAttributor() == nil {
-			return Attribution{}, false
+		if t.currentAttributor() == nil && t.currentGate() == nil {
+			return nil
 		}
-		v, _ = t.clientAttrs.LoadOrStore(cc.Id, &clientAttr{})
+		v, _ = t.clientAttrs.LoadOrStore(cc.Id, &clientAttr{conn: cc.Conn})
 	}
 	ca := v.(*clientAttr)
-	ca.once.Do(func() { ca.attr, ca.looked = t.attributeConn(cc.Conn, netip.AddrPort{}) })
-	return ca.attr, ca.looked
+	ca.once.Do(func() {
+		ca.attr, ca.looked = t.attributeConn(cc.Conn, netip.AddrPort{})
+		if !ca.looked && t.currentGate() != nil {
+			// A gate without an attributor: nothing can be attributed.
+			ca.attr, ca.looked = Attribution{Class: OwnerUnknown, Reason: "no attributor is installed"}, true
+		}
+	})
+	return ca
 }
 
 // flowScope is the scope a flow's exchange is recorded under.

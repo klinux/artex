@@ -17,16 +17,16 @@ import (
 	"github.com/Autumn-27/artex/traffic"
 )
 
-// Task attribution of the agent-facing listeners (design 5.7, phase P2a): the
-// traffic package asks who owns each client socket (traffic.Attributor);
-// this file answers from the kernel (egressfw.SocketOwner) and the identity
-// registry (taskIdentities.scopeOfUID), and logs, in audit mode, what the
-// target gate would decide for each task connection. Nothing is refused.
+// Task attribution of the agent-facing listeners (design 5.7, phases P2a and
+// P2b): the traffic package asks who owns each client socket
+// (traffic.Attributor); this file answers from the kernel
+// (egressfw.SocketOwner, egressfw.UDPSocketOwner) and the identity registry
+// (taskIdentities.scopeOfUID), and logs, in audit mode, what the target gate
+// would decide for each task connection. In `on` mode the task gate
+// (trafficgate.go) decides them; `on` is still refused at start-up.
 //
-// Seams for the later phases: P2b maps an attributed connection to its
-// intercept.TargetScope with scopeTarget (below) and gates in the listeners
-// (TODO(P2b) markers in traffic/); P2c registers admitted flows by
-// traffic.Attribution.Scope.
+// Seam for P2c: the connection registry registers admitted flows by
+// traffic.Attribution.Scope at the admission points of traffic/gate.go.
 
 // taskAttributor implements traffic.Attributor.
 type taskAttributor struct {
@@ -34,7 +34,18 @@ type taskAttributor struct {
 	legacy uint32
 	rng    execid.UIDRange
 	owner  func(peer, dst netip.AddrPort) (uint32, error)
-	audit  *connAudit
+	// udpOwner names the owner of a UDP datagram's source socket
+	// (egressfw.UDPSocketOwner); nil fails every datagram closed.
+	udpOwner func(client, relay netip.AddrPort) (uint32, error)
+	audit    *connAudit
+}
+
+// UDPOwner implements traffic.UDPOwnerAttributor.
+func (a *taskAttributor) UDPOwner(client, relay netip.AddrPort) (uint32, error) {
+	if a.udpOwner == nil {
+		return 0, egressfw.ErrUnsupported
+	}
+	return a.udpOwner(client, relay)
 }
 
 // Attribute resolves the client socket's owner and maps it to a scope. Any
@@ -263,23 +274,50 @@ func (m *Manager) auditEvaluator(ctx context.Context, ev traffic.ConnEvent) (str
 
 // StartTrafficAttribution installs the task attribution on the recording
 // proxy, SOCKS5 and transparent listeners when per-task isolation is in
-// audit (or on) mode with the per-task layout. With the flag off nothing is
+// audit or on mode with the per-task layout. With the flag off nothing is
 // installed and no lookup ever runs. It must run after ApplyTaskLayout and
 // before agent processes start.
+//
+// audit: connections are attributed and logged with a dry run of the gate;
+// nothing is refused, except SOCKS5 UDP datagrams of another uid than the
+// association's (that check is on whenever attribution is). on: the task
+// gate (taskGate) also decides every connection. `on` is refused at start-up
+// until the connection registry (P2c) and the firewall (P3) exist, so the
+// enforcing path runs only in tests for now.
 func StartTrafficAttribution(ctx context.Context, m *Manager, priv ExecPrivilege) {
 	iso := m.TaskIsolation()
 	if iso.Mode == execid.ModeOff || !m.PerTaskLayout() || m.traffic == nil {
 		return
 	}
 	if err := egressfw.ProbeSocketOwner(); err != nil {
-		// Attribution stays installed: every connection is then "unknown" and
-		// logged as such. Enforcement (P2b) must refuse to start here.
+		// Attribution stays installed: every connection is then "unknown",
+		// logged as such and, when enforcing, refused.
 		slog.Error("[isolation] socket owner lookup unavailable: proxy connections cannot be attributed to tasks", "err", err)
+	}
+	if err := egressfw.ProbeUDPSocketOwner(); err != nil {
+		slog.Error("[isolation] UDP socket owner lookup unavailable: every SOCKS5 UDP datagram will be dropped", "err", err)
+	}
+	// D8: agents get the local proxy also with capture off; it then only
+	// forwards (no TLS interception, nothing recorded).
+	m.traffic.SetForwardOnly(func() bool { return !m.TrafficEnabled() })
+	if m.pg != nil {
+		m.syncBrowserMCPProxy() // the browser MCP gets the local proxy too
 	}
 	audit := newConnAudit(m.auditEvaluator)
 	go audit.run(ctx)
 	m.traffic.SetAttributor(&taskAttributor{
-		ids: m.identities, legacy: priv.UID, rng: iso.Range, owner: egressfw.SocketOwner, audit: audit,
+		ids: m.identities, legacy: priv.UID, rng: iso.Range, owner: egressfw.SocketOwner,
+		udpOwner: egressfw.UDPSocketOwner, audit: audit,
 	})
+	if iso.Mode == execid.ModeOn {
+		m.installTaskGate()
+		slog.Info("[isolation] proxy connections are attributed to tasks by socket owner and gated per task", "mode", iso.Mode)
+		return
+	}
 	slog.Info("[isolation] proxy connections are attributed to tasks by socket owner (audit: logged, not enforced)", "mode", iso.Mode)
+}
+
+// installTaskGate makes the listeners enforce the task gate (design 5.7).
+func (m *Manager) installTaskGate() {
+	m.traffic.SetGate(&taskGate{scope: m.scopeTarget, ic: m.interceptor})
 }

@@ -24,13 +24,31 @@ type fakeAttributor struct {
 	mu     sync.Mutex
 	asked  [][2]netip.AddrPort
 	events []ConnEvent
+	// udpOwner, when set, answers UDPOwner.
+	udpOwner func(client, relay netip.AddrPort) (uint32, error)
+	// byPort, when set, attributes by the client's source port.
+	byPort map[uint16]Attribution
 }
 
 func (f *fakeAttributor) Attribute(peer, dst netip.AddrPort) Attribution {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.asked = append(f.asked, [2]netip.AddrPort{peer, dst})
+	if a, ok := f.byPort[peer.Port()]; ok {
+		return a
+	}
 	return f.attr
+}
+
+// UDPOwner answers every datagram as sent by the attributed uid, unless
+// udpOwner is set.
+func (f *fakeAttributor) UDPOwner(client, relay netip.AddrPort) (uint32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.udpOwner != nil {
+		return f.udpOwner(client, relay)
+	}
+	return f.attr.UID, nil
 }
 
 func (f *fakeAttributor) Observe(e ConnEvent) {

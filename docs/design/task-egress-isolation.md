@@ -426,6 +426,22 @@ Later (optional): allow-by-answer for operator-flagged names (D3).
   (`target_dial.go:221-223`).
 - CDP proxy: accept a client only if its socket owner is the uid of the run that
   owns the token.
+- SOCKS5 UDP: every datagram's source socket must be owned by the uid of the
+  association's control connection (`udp_diag`). Like the CDP owner check it
+  protects the ownership of an association, not a target decision, so it is
+  enforced in `audit` too (owner decision, PR #26): an explicit exception to
+  "audit refuses nothing", the only other one besides the CDP check.
+- The untasked executor (uid 10001) is refused by the proxies in `on` (owner
+  decision, PR #26): a flow that needs the network gets its own identity and
+  policy, or is done by the server (uid 0); no narrow allowance for 10001.
+- Route immutability (recording proxy): a decision is taken for one egress
+  route (direct to the approved addresses, or through the global egress proxy,
+  where pins are name-only) and holds only for it. The admission carries the
+  route generation; the upstream proxy lookup and the dial hook use it and fail
+  when the generation changed; a client connection is pinned to the generation
+  of its first admission, so no `ServerConn` or pooled connection of another
+  generation is reused; changing the global proxy closes the gated client
+  connections of the previous generation.
 - The pace marker keeps working unchanged (user name of Proxy-Authorization).
 
 #### 5.7.1 Revocation closes existing connections
@@ -442,6 +458,13 @@ going. A **per-scope connection registry** in the server closes them.
   gate admits the flow (MITM `ServerConnected` / the dial hook of D5, SOCKS5 CONNECT
   and UDP ASSOCIATE, transparent accept), removed on close. Plain-HTTP upstream
   connections are never pooled across scopes (pool key includes the scope).
+- Pending admissions are covered too (owner decision, PR #26): an admission
+  exists from the gate's decision, not from the dial. A client can get an
+  admission, trickle its body or wait out the pacing, let the revocation pass
+  and only then reach the dial hook; registering at `ServerConnected` would miss
+  it. The entry (or a revocable generation the admission carries and every dial
+  re-checks, as the route generation already is) must exist from the decision
+  on, and a revocation must invalidate admissions that have not dialled yet.
 - Triggers and what they close:
 
   | Event | Closes |
@@ -524,7 +547,7 @@ leave their directories (`root:T 0750`, files `T:T`) unreadable to the agents.
 | shared | off | uid 10001 (today) | no (today) | none |
 | per-task | off | per-task uids | no (today's gate) | table removed |
 | per-task | audit | per-task uids | log "would block" | `Config.Audit` (log, accept) |
-| per-task | on | per-task uids | enforced | enforced |
+| per-task | on | per-task uids | enforced (P2b; `on` refused until P2c and P3) | enforced |
 
 | Transition | Allowed | What happens |
 |---|---|---|
@@ -884,6 +907,144 @@ agent traffic is refused on it yet, except at the CDP proxy.
   socket's owner (sock_diag UDP). P2c (registry): the same accept/dial points,
   keyed by `Attribution.Scope`.
 
+P2b status (implemented; `third_party/go-mitmproxy`, `traffic/gate.go`,
+`intercept/target_task.go`, `server/trafficgate.go`,
+`server/recon_sources.go`, `egressfw/sockowner*.go`, migration `0022`).
+Per-task gating of every agent-facing path, enforced only in `on`, which
+start-up still refuses.
+
+- Enforcement semantics. The flag table above holds: `audit` logs ("would
+  allow/block") and refuses nothing, `on` enforces. `on` stays refused at
+  start-up (`isolationEnforcementAvailable = false`) until P2c (connection
+  registry and teardown: without it an admitted flow outlives a revocation)
+  and P3 (firewall: without it a process bypasses the proxies) land. There
+  is no separate switch that enables proxy gating on its own; the enforcing
+  code is installed by `StartTrafficAttribution` in `on` only and exercised
+  by tests, which install the gate directly. Two checks are on whenever
+  attribution is (audit and on), like the CDP owner check: the SOCKS5 UDP
+  datagram owner check (below) and nothing else.
+- D5: go-mitmproxy v1.9.2 is vendored unchanged (one commit, byte-for-byte
+  `diff -r` against `go mod download -json` `Dir`, h1 sum and upstream
+  commit in the commit message), then one patch commit (~90 lines in
+  `proxy/`, plus a test): `Proxy.SetUpstreamDialer` (every direct upstream
+  connection to a target, given the client's `ConnContext`; connections to
+  an upstream proxy are still dialled by the library); with a dialer, a
+  request that bypasses its connection's `ServerConn` uses a client of its
+  own client connection instead of the proxy-wide shared one; an addon may
+  answer a CONNECT in `Requestheaders` (refusal as an HTTP status). Without a
+  dialer behaviour is unchanged.
+- Decision and dial (`intercept.AdmitTaskConnection`, `DialAdmitted`): one
+  fresh lookup per decision and the connection goes to exactly the addresses
+  compared, also for a name-only pin (no second resolution between decision
+  and dial; a rebinding answer is never reached). D7: derived exemptions do
+  not admit task traffic (the target is resolved and goes through the pins).
+  Stored exemptions (package registries) still admit, proxy only. Name-only
+  is decided by the proxy's own situation (it forwards through the global
+  egress proxy), not by the in-process upstream-proxy check. A scope whose
+  gate is off still gets the global and task block rules on the name and on
+  the fresh addresses. Unpinned: the approval request is found or opened
+  without waiting, refused with `TARGET_APPROVAL_PENDING`.
+- Recording proxy (`traffic/gate.go`). Each CONNECT and each plain-HTTP
+  request is decided in `Requestheaders`; a refusal is `403` with the code in
+  `X-Artex-Platform-Code` and the model-facing text as the body. The admission
+  is kept per client connection and the dial hook dials it (no second
+  decision); a destination no request admitted (a rewritten host, a
+  WebSocket inside a tunnel) is decided at the hook. Upstream connections
+  live per client connection (`ServerConn`, the per-connection separate
+  client), so they are never shared between scopes, nor between a task and
+  a conversation of the same number; a plain-HTTP keep-alive connection that
+  switches host gets a connection of its own instead of go-mitmproxy's reuse
+  of the first host's `ServerConn`. Inside an intercepted tunnel a request
+  whose URL (absolute URI), Host header (host or port) or TLS server name
+  differs from the CONNECT target is refused; a mismatching SNI closes the
+  tunnel after the server handshake (the ClientHello has then reached the
+  approved address, no request has). Passthrough tunnels are decided at the
+  CONNECT and dialled by the hook.
+- SOCKS5 CONNECT, each SOCKS5 UDP datagram and the transparent listener are
+  admitted and dialled through the gate instead of the listener's dialer.
+- Owners (`server/trafficgate.go`): only a task or conversation with an
+  active identity that this server holds passes; unknown, unattributed, the
+  untasked executor (10001: MCP discovery, self-test, the operator's
+  browser profile) and a scope not live here are refused with
+  `TARGET_GATE_UNAVAILABLE` (5.7: "policed uid without scope or unknown uid
+  -> refuse"). uid 10001 stays refused under `on` (owner decision, PR #26):
+  a flow that needs the network (e.g. MCP discovery installs) gets its own
+  identity and policy, or is done by the server; there is no narrow
+  allowance. uid 0 is not gated.
+- SOCKS5 UDP owner check: every datagram's source socket is looked up with
+  `egressfw.UDPSocketOwner` (`udp_diag`, exact lookup of the socket a
+  datagram relay -> client reaches; fail closed on any doubt) and must be
+  owned by the uid of the association's control connection, before the
+  source is pinned and for every later datagram, so a uid that binds the
+  pinned port after the owner closed it is refused too. Refusals are
+  reported as anomalies. Start-up probes `udp_diag`; without it every
+  datagram is dropped. Enforced in `audit` as well: approved by the owner
+  (PR #26) as an explicit exception, because it protects the ownership of
+  the association, like the CDP owner check. `SO_REUSEADDR` is not an
+  accepted residual but a blocker before `on` (checklist below): with a port
+  shared by sockets that all opted in, the exact lookup returns one socket
+  and does not prove which socket sent the datagram.
+- Route immutability (`traffic/gate.go`): the global egress proxy is a route
+  generation (`egressRoute`, bumped by `SetUpstreamProxy` only when the value
+  changes); each admission carries the route it was decided for (direct, or
+  through the egress proxy with name-only pins) and a client connection is
+  pinned to its first admission's generation. The upstream proxy lookup
+  (`Traffic.upstreamProxy`, which also keys the separate client's pool on
+  every request) returns the admission's route; it and the dial hook fail
+  with `TARGET_GATE_UNAVAILABLE` when the current generation is another one,
+  a request of a connection pinned to an older generation is refused, and
+  `SetUpstreamProxy` closes the gated client connections of the previous
+  generation. Failing rather than re-deciding at the dial keeps one decision
+  per request; the client reconnects and is decided for the new route. The
+  go-mitmproxy patch adds `ConnContextOf(ctx)` for this and, with a dialer,
+  chooses a request's upstream proxy for the request as sent.
+- CI runs the patch's test (`go test ./proxy -run '^TestUpstreamDialer$'` in
+  `third_party/go-mitmproxy`, its own module); not the upstream suite, which
+  has a failure that predates the patch (x509 error text).
+- D6 recon sources: table `target_recon_sources` + `target_recon_source_log`
+  (migration 0022), initially empty; API `GET/POST
+  /api/target-gate/recon-sources`, `DELETE .../{id}`, `GET .../history`;
+  an entry is one exact public host and one port (no wildcard, suffix,
+  range, URL, port 0, private or local address; a name must pass the same
+  hostname syntax as a persisted exemption, `validHostname`); approver = the session's
+  JWT subject, before/after stored per change, and logged. Honoured only by
+  `AdmitTaskConnection` (task traffic through the proxies), when every
+  resolved address is public, after the block rules; never by the call gate
+  of in-process tools and never fed to the firewall. No UI yet.
+- D8: with isolation audit/on and the per-task layout, `ProxyAddr` always
+  returns the local recording proxy, also with capture off; the proxy is
+  then forward-only (`traffic.SetForwardOnly`: no TLS interception, nothing
+  recorded or rewritten, no CA handed out). The global proxy is only the
+  recording proxy's upstream. The browser MCP is re-synced at start-up.
+- Seams left. P2c: admissions are made at `gateFlow`/`upstreamDial`,
+  `socks5Server.dialTarget`, `resolveAndPaceUDP4` and
+  `transparentServer.dialTarget` (registry entries keyed by
+  `Attribution.Scope`); removing a recon source must close what it admitted
+  (`TODO(P2c)` in `server/recon_sources.go`). P3: the firewall, then `on`.
+
+Before `on` (checklist; `isolationEnforcementAvailable` stays false until
+every item is done):
+
+- [ ] P2c connection registry and teardown on every trigger of 5.7.1,
+  covering pending admissions: the registry entry or a revocable generation
+  exists from the gate's decision, so an admission that has not dialled yet
+  (a trickled body, pacing, a client waiting out the revocation) cannot dial
+  after the revocation.
+- [ ] SOCKS5 UDP owner check without the `SO_REUSEADDR` ambiguity: enumerate
+  every candidate socket bound to the datagram's source address and port
+  and fail closed when there is more than one (or when their owners
+  differ), with a real test of simultaneous sockets of two uids sharing a
+  port (`SO_REUSEADDR`/`SO_REUSEPORT`, as root in a user namespace).
+- [ ] P3 firewall (nft ruleset and DNS stub), so a process cannot bypass the
+  proxies.
+- [x] uid 10001 refused by the proxies in `on` (decided: no allowance).
+- [x] SOCKS5 UDP owner check enforced in `audit` too (decided: explicit
+  exception, like the CDP owner check).
+- [x] Route immutability between the gate's decision and the upstream
+  connection (route generations).
+- Not blocking: the flaky egress test seen during P2b is non-blocking unless
+  it is reproduced.
+
 ## 6. Decisions (owner review, PR #13)
 
 | # | Decision | Status |
@@ -989,7 +1150,7 @@ flag; with layout `shared` and flag `off` nothing changes.
 |---|---|---|
 | P0 | This document and the `egressfw` prototype | done |
 | P1 | (P1c done: release lifecycle draining → stop-and-join → reap → IPC and file cleanup → released, quarantine with reason and retry, writable-mount sweeper, Norma output ownership. P1b done: per-scope identity for Bash, custom tools, stdio MCP, the shared browser and the file tools; per-task layout, idempotent migration, `revert-layout`, reap on release, self-test extension. P1a done: flag, `exec_layout` and transition rules, `exec_identities` allocator with epochs, sweep interface defaulting to "not clean", allocation at task admission/chat/conversation start, `Manager.TaskIdentity` for the spawn sites.) Identity and filesystem foundation: `exec_identities` with epochs and monotonic allocation, identity in ctx for bash/custom tools/MCP/browser/file tools, per-task layout and migration, home/tmp/spill/scripts, umask, archive restore; release: reap + verification, best-effort IPC/shm/tmp cleanup, start-up writable-mount sweep; `exec_layout` state, flag transitions and `revert-layout`; self-test extension; root tests. Slice: `SocketOwner` logging (audit only) to validate attribution early. | 12-15 days |
-| P2 | (P2a done: sock_diag `SocketOwner`, uid→scope from active identities, attribution of the recording proxy, SOCKS5 and transparent listeners, scope columns in the traffic store, audit log with gate dry run, CDP proxy owner check.) Proxy attribution and per-task gating: sock_diag `SocketOwner`, uid→scope registry, MITM addon + go-mitmproxy dial hook (D5), SOCKS5/transparent scope in ctx, CDP proxy owner check, platform 403 codes, D7/D8, recon-sources list (D6) with audit log; per-scope connection registry and teardown on every trigger, tests per path. | 9-11 days |
+| P2 | (P2b done: go-mitmproxy dial hook (D5), per-task gate on CONNECT/plain HTTP/SOCKS5 TCP+UDP/transparent with exact-address dials, tunnel retarget refusal, per-connection upstream pools, D7, D8, recon sources (D6) with audit log, SOCKS5 UDP datagram owner check; enforced only in `on`, still refused. P2a done: sock_diag `SocketOwner`, uid→scope from active identities, attribution of the recording proxy, SOCKS5 and transparent listeners, scope columns in the traffic store, audit log with gate dry run, CDP proxy owner check.) Proxy attribution and per-task gating: sock_diag `SocketOwner`, uid→scope registry, MITM addon + go-mitmproxy dial hook (D5), SOCKS5/transparent scope in ctx, CDP proxy owner check, platform 403 codes, D7/D8, recon-sources list (D6) with audit log; per-scope connection registry and teardown on every trigger, tests per path. | 9-11 days |
 | P3 | Firewall and DNS: `egressfw` wired behind the flag, start-up ordering and fail-closed checks, pin/scope feeder and reconciliation, own-address/DB deny, ct mark + conntrack flush + `SOCK_DESTROY` on revocation, DNS stub, `RenderLocal` for the CDP port, watchdog, compose `NET_ADMIN`, docs. | 7-9 days |
 | P4 | Rollout: real-tools matrix in the image (CI with a lab target), skill/tool wrapper updates (explicit proxy flags), audit-mode release and calibration, rollback drill (shared→on→off→on, `revert-layout`), flip the default. | 5-6 days |
 | P5 (optional) | Redirect unlisted TCP to the transparent listener (D4), allow-by-DNS-answer (D3), google/nftables netlink backend, IPv6 for the transparent listener. | 5-8 days |

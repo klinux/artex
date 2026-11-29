@@ -33,6 +33,12 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	id := f.ConnContext.ClientConn.Id
 	if s.t != nil {
 		s.attribute(f)
+		if !s.gateFlow(f) {
+			// Refused (gate.go): answered with f.Response, nothing goes
+			// upstream; the credential is still never echoed.
+			f.Request.Header.Del("Proxy-Authorization")
+			return
+		}
 	}
 	if egress.IsPaceMarker(f.Request.Header.Get("Proxy-Authorization")) {
 		s.paced.Store(id, struct{}{})
@@ -74,14 +80,10 @@ func pace(f *mproxy.Flow) {
 }
 
 // attribute looks up (once per client connection) and reports the task
-// attribution of a CONNECT or plain-HTTP request (design 5.7, P2a: observe
-// only). A request inside an intercepted tunnel is not reported again: its
-// CONNECT was, with the same destination and the same owner.
-//
-// TODO(P2b): gate here. A CONNECT and each plain-HTTP request of an
-// attributed connection is decided with the scope's target gate (D7: no
-// derived exemptions), answering 403 with the platform code; an unknown or
-// unattributed policed owner is refused (407/403).
+// attribution of a CONNECT or plain-HTTP request (design 5.7). A request
+// inside an intercepted tunnel is not reported again: its CONNECT was, with
+// the same destination and the same owner. The decision itself is gateFlow
+// (gate.go), when a Gate is installed.
 func (s *sink) attribute(f *mproxy.Flow) {
 	attr, looked := s.t.clientAttribution(f)
 	if !looked || f.ConnContext.ClientConn.Tls || f.Request.URL == nil {

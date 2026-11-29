@@ -120,6 +120,20 @@ type targetCheck struct {
 	// dry evaluates without side effects (DryRunTarget): no decided row is
 	// written and no first use of a pin or an exemption is recorded.
 	dry bool
+	// noDerived ignores the derived exemptions: task traffic through an ARTEX
+	// proxy does not get them (D7, AdmitTaskConnection).
+	noDerived bool
+	// recon holds the recon sources (D6) by TargetKey; they admit like a
+	// stored exemption. Only task connections through a proxy pass them.
+	recon map[string]bool
+	// proxied, when set, says whether a proxy picks the address of this
+	// connection, in place of the interceptor's upstream-proxy checks.
+	proxied *bool
+}
+
+// derived reports whether a derived exemption covers key for this check.
+func (c *targetCheck) derived(ex exemptions, key string) bool {
+	return !c.noDerived && ex.derived[key]
 }
 
 // What let a target pass, recorded in checkedTarget.cover.
@@ -200,7 +214,7 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	// Only then are the names resolved, and the rules matched on the addresses.
 	// A name the configuration exempts is never resolved.
 	for _, ct := range checked {
-		if ct.Kind != TargetDomain || ex.derived[db.TargetKey(ct.Host, ct.Port)] {
+		if ct.Kind != TargetDomain || c.derived(ex, db.TargetKey(ct.Host, ct.Port)) {
 			continue
 		}
 		c.resolve(ct, c.fresh)
@@ -218,12 +232,15 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 	// turned on after a pin was approved. The recording proxy, the global egress
 	// proxy and a custom tool's own proxy all count.
 	nameOnly := (proxied != nil && proxied()) || (toolProxy != nil && toolProxy(c.tool))
+	if c.proxied != nil {
+		nameOnly = *c.proxied
+	}
 
 	var unpinned []TargetRequest
 	var uses []func()
 	for _, ct := range checked {
 		key := db.TargetKey(ct.Host, ct.Port)
-		if ex.derived[key] {
+		if c.derived(ex, key) {
 			ct.cover = coverDerived
 			uses = append(uses, func() { c.exemptUsed(ct, ex.digest) })
 			continue
@@ -236,6 +253,11 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			}
 			// A void exemption is not a block: the target goes on like any other.
 			ct.exemptVoid = true
+		}
+		if c.recon[key] && exemptionHolds(ct) {
+			ct.cover = coverRecon
+			uses = append(uses, func() { c.reconUsed(ct) })
+			continue
 		}
 		if ct.err != nil {
 			return c.block(TargetResolveFailed, "resolve_failed", ct, c.resolveFailure(ct))
@@ -353,6 +375,17 @@ func (c *targetCheck) exemptUsed(ct *checkedTarget, digest string) {
 	}
 	c.log("allowed", fmt.Sprintf("Target %s is exempt from target approval for %s.", ct.Target, c.scope.scopeName()),
 		digest, ct.audit("exempt"))
+}
+
+// reconUsed logs the first connection of this process a recon source admits,
+// per scope, host and port.
+func (c *targetCheck) reconUsed(ct *checkedTarget) {
+	key := "recon|" + c.scope.scopeName() + "|" + db.TargetKey(ct.Host, ct.Port)
+	if _, seen := c.i.firstUse.LoadOrStore(key, true); seen {
+		return
+	}
+	c.log("allowed", fmt.Sprintf("Target %s is a recon source, admitted through the proxy for %s.", ct.Target, c.scope.scopeName()),
+		"", ct.audit("recon_source"))
 }
 
 // pinUsed logs the first call of this process that a pin version covers.

@@ -452,7 +452,7 @@ func takeReplayNonce(h http.Header) (nonce string, present bool) {
 // request's snapshot slot is reserved; without one the request leaves as the
 // client sent it. Rules fail open: a panic leaves the request unchanged.
 func (s *sink) Request(f *mproxy.Flow) {
-	if s.t == nil || f.Request == nil || f.Request.URL == nil {
+	if s.t == nil || f.Request == nil || f.Request.URL == nil || s.t.forwarding() {
 		return
 	}
 	// Strip the internal replay bypass header unconditionally before forwarding

@@ -151,3 +151,41 @@ func TestDecodeDiagReply(t *testing.T) {
 		t.Error("length past the buffer accepted")
 	}
 }
+
+func TestUDPOwnerFromAnswersFailsClosed(t *testing.T) {
+	client := netip.MustParseAddrPort("127.0.0.1:40000")
+	relay := netip.MustParseAddrPort("127.0.0.1:50000")
+	ok := diagAnswer{state: 7, src: client, dst: netip.MustParseAddrPort("0.0.0.0:0"), uid: 20001, inode: 9}
+	if uid, err := udpOwnerFromAnswers([]diagAnswer{ok}, client, relay); err != nil || uid != 20001 {
+		t.Fatalf("ok: %d %v", uid, err)
+	}
+	wild := ok
+	wild.src = netip.MustParseAddrPort("0.0.0.0:40000")
+	conn := ok
+	conn.state, conn.dst = 1, relay
+	for _, a := range []diagAnswer{wild, conn} {
+		if _, err := udpOwnerFromAnswers([]diagAnswer{a}, client, relay); err != nil {
+			t.Errorf("%+v: %v", a, err)
+		}
+	}
+	bad := map[string]func(*diagAnswer){
+		"other port":          func(a *diagAnswer) { a.src = netip.MustParseAddrPort("127.0.0.1:40001") },
+		"other address":       func(a *diagAnswer) { a.src = netip.MustParseAddrPort("127.0.0.2:40000") },
+		"connected elsewhere": func(a *diagAnswer) { a.dst = netip.MustParseAddrPort("127.0.0.1:1") },
+		"orphan":              func(a *diagAnswer) { a.inode = 0 },
+		"odd state":           func(a *diagAnswer) { a.state = 10 },
+	}
+	for name, mut := range bad {
+		a := ok
+		mut(&a)
+		if _, err := udpOwnerFromAnswers([]diagAnswer{a}, client, relay); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, err := udpOwnerFromAnswers(nil, client, relay); err == nil {
+		t.Error("no answer accepted")
+	}
+	if _, err := udpOwnerFromAnswers([]diagAnswer{ok, ok}, client, relay); err == nil {
+		t.Error("two answers accepted")
+	}
+}

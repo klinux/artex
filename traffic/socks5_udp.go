@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -157,9 +158,11 @@ func (s udpObserveSet) shouldObserve(dest string) bool {
 }
 
 // The association belongs to the owner of its TCP control connection (attr).
-// TODO(P2b): the relay accepts datagrams from the client's IP; a datagram of
-// another uid on the same address could join the association. Check the
-// owner of the datagram's source socket (sock_diag, UDP) before pinning it.
+// With attribution on, every datagram's source socket must be owned by that
+// uid (datagramOwnerMatches), checked before the source is pinned and again
+// for every later datagram: another uid on the same address, or one that
+// took over the pinned port, cannot join the association. With a Gate
+// installed (gate.go), each datagram's destination is decided for the owner.
 func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost string, reqPort int, attr Attribution, looked bool) {
 	// 1. Enforce max concurrent sessions before allocating UDP sockets.
 	select {
@@ -321,6 +324,9 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 			if err != nil {
 				return
 			}
+			if looked && !s.datagramOwnerMatches(from, relayAddr, attr) {
+				continue
+			}
 			if !s.acceptClientUDPSource(from, expectedClientIP, expectedClientPort, &assocMu, &clientUDPAddr) {
 				continue
 			}
@@ -340,7 +346,7 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 
 			// Enforce per-datagram destination policy (target gate + egress governor)
 			// BEFORE forwarding. A denied destination drops that datagram cleanly.
-			dstUDPAddr, err := s.resolveAndPaceUDP4(assocCtx, targetAddr)
+			dstUDPAddr, err := s.resolveAndPaceUDP4(assocCtx, targetAddr, attr, looked)
 			if err != nil {
 				continue
 			}
@@ -424,6 +430,50 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 	wg.Wait()
 }
 
+// UDPOwnerAttributor is implemented by an Attributor that can name the owner
+// of the socket a UDP datagram came from (egressfw.UDPSocketOwner).
+type UDPOwnerAttributor interface {
+	// UDPOwner returns the uid of the socket that sent a datagram from
+	// client to relay (a local relay socket).
+	UDPOwner(client, relay netip.AddrPort) (uint32, error)
+}
+
+// datagramOwnerMatches reports whether the datagram from `from` was sent by a
+// socket of the association's owner. It fails closed: no UDP owner lookup,
+// an owner that could not be established for the control connection, or a
+// failed lookup refuse the datagram. A refused datagram is reported to the
+// attributor as an anomaly.
+func (s *socks5Server) datagramOwnerMatches(from *net.UDPAddr, relay *net.UDPAddr, attr Attribution) bool {
+	reject := func(a Attribution) bool {
+		a.Reason = "UDP datagram not sent by the association's owner (uid " + strconv.FormatUint(uint64(attr.UID), 10) + "): " + a.Reason
+		s.t.observe(ConnSOCKSUDP, relay.String(), a, true)
+		return false
+	}
+	if from == nil || relay == nil {
+		return false
+	}
+	uo, ok := s.t.currentAttributor().(UDPOwnerAttributor)
+	if !ok {
+		return reject(Attribution{Class: OwnerUnknown, Reason: "no UDP owner lookup is installed"})
+	}
+	if attr.Class == OwnerUnknown {
+		return reject(Attribution{Class: OwnerUnknown, Reason: "the owner of the control connection is unknown"})
+	}
+	fa, ok1 := netip.AddrFromSlice(from.IP.To4())
+	ra, ok2 := netip.AddrFromSlice(relay.IP.To4())
+	if !ok1 || !ok2 {
+		return reject(Attribution{Class: OwnerUnknown, Reason: "not an IPv4 datagram"})
+	}
+	uid, err := uo.UDPOwner(netip.AddrPortFrom(fa, uint16(from.Port)), netip.AddrPortFrom(ra, uint16(relay.Port)))
+	if err != nil {
+		return reject(Attribution{Class: OwnerUnknown, Reason: err.Error()})
+	}
+	if uid != attr.UID {
+		return reject(Attribution{Class: OwnerUnattributed, UID: uid, Reason: "uid " + strconv.FormatUint(uint64(uid), 10)})
+	}
+	return true
+}
+
 func (s *socks5Server) acceptClientUDPSource(from *net.UDPAddr, expectedIP net.IP, expectedPort int, mu *sync.Mutex, pinned **net.UDPAddr) bool {
 	if from == nil || from.IP == nil {
 		return false
@@ -447,11 +497,24 @@ func (s *socks5Server) acceptClientUDPSource(from *net.UDPAddr, expectedIP net.I
 	return (*pinned).IP.Equal(fromIP4) && (*pinned).Port == from.Port
 }
 
-func (s *socks5Server) resolveAndPaceUDP4(assocCtx context.Context, targetAddr string) (*net.UDPAddr, error) {
+func (s *socks5Server) resolveAndPaceUDP4(assocCtx context.Context, targetAddr string, attr Attribution, looked bool) (*net.UDPAddr, error) {
 	// 1. Target gate + fresh DNS resolution (IPv4).
 	resCtx, resCancel := context.WithTimeout(assocCtx, s.cfg.DialTimeout)
 	defer resCancel()
-	dstAddr, err := s.cfg.ResolveUDP4(resCtx, targetAddr)
+	var dstAddr *net.UDPAddr
+	var err error
+	if g := s.t.currentGate(); gates(g, attr, looked) {
+		var a Admission
+		if a, err = admitConn(resCtx, g, ConnSOCKSUDP, attr, looked, targetAddr, false); err == nil {
+			if a.UDP4 == nil {
+				err = errSOCKS5UDPBadDestination
+			} else {
+				dstAddr, err = a.UDP4()
+			}
+		}
+	} else {
+		dstAddr, err = s.cfg.ResolveUDP4(resCtx, targetAddr)
+	}
 	if err != nil {
 		return nil, err
 	}

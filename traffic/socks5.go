@@ -367,9 +367,8 @@ func (s *socks5Server) serve() {
 
 func (s *socks5Server) handleConn(client net.Conn) {
 	// 0. Task attribution of the client socket, on accept (attribution.go).
-	// P2a observes only; TODO(P2b): refuse an unknown or unattributed policed
-	// owner here, and gate the CONNECT with the scope (DialSOCKS5 reads it
-	// from the dial context).
+	// With a Gate installed (gate.go) the CONNECT is decided for the owner
+	// in dialTarget; every UDP datagram in handleUDPAssociate.
 	attr, looked := s.t.attributeConn(client, netip.AddrPort{})
 
 	// 1. Handshake (greeting + optional RFC 1929 auth + CONNECT request) under HandshakeTimeout.
@@ -688,6 +687,14 @@ func (s *socks5Server) dialTarget(host string, port int, targetAddr string, attr
 		dialCalled = true
 		dialCtx, dialCancel := context.WithTimeout(stopCtx, s.cfg.DialTimeout)
 		defer dialCancel()
+		if g := s.t.currentGate(); gates(g, attr, looked) {
+			// gate.go: decided for the owner, dialed to the approved addresses.
+			a, err := admitConn(dialCtx, g, ConnSOCKSTCP, attr, looked, targetAddr, false)
+			if err != nil {
+				return nil, err
+			}
+			return a.dial(dialCtx, "tcp")
+		}
 		return s.cfg.DialContext(dialCtx, "tcp", targetAddr)
 	})
 	if err != nil {
