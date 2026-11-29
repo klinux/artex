@@ -703,6 +703,14 @@ never released.
   filesystem or a writable tmpfs: a `/tmp` bind-mounted from a host or operator
   volume, or `/var/tmp` on a volume mounted at `/var`, is an operator mount and
   so scan-only. A disposable root itself is never removed, only what it holds.
+  The decision is **mount-aware** (`execid.Disposable`): a path is disposable
+  only when it lies inside an approved root *and* is held by the same mount
+  that holds that root. A mount nested under an approved root (an operator
+  volume at `/tmp/workspace`, a bind at `/dev/shm/vol`, a tmpfs at
+  `/tmp/cache`) is another writable mount and scan-only, unless its own mount
+  point is itself an approved root (a tmpfs `/tmp`, an mqueue mount). Deciding by
+  path prefix alone would delete task-owned files inside such a volume
+  (review of #17).
   Under them only inodes owned by the uid or its gid are removed, ownership
   checked at every level (relative to open parents, `AT_SYMLINK_NOFOLLOW`, no
   filesystem crossed, each entry re-read before its unlink): a file of another

@@ -130,17 +130,84 @@ func DisposableRoots(mounts []Mount) []string {
 	return append(out, mq...)
 }
 
-// UnderAny reports whether path lies strictly inside one of roots: a root
-// itself is never disposable, only what it holds.
-func UnderAny(roots []string, path string) bool {
-	path = filepath.Clean(path)
+// Disposable is the mount-aware deletion policy of the release cleanup. A path
+// may be deleted only when it lies strictly inside an approved root AND is held
+// by the same mount that holds that root. A mount nested under an approved root
+// (an operator volume at /tmp/workspace, a bind at /dev/shm/vol) is another
+// writable mount and so scan-only, unless its own mount point is itself an
+// approved root (a tmpfs /tmp, an mqueue mount). Deciding by path prefix alone
+// would delete task-owned files inside such a nested volume.
+type Disposable struct {
+	roots  []disposableRoot
+	points map[string]bool // effective mount points of the table
+}
+
+type disposableRoot struct {
+	path  string // the approved root
+	mount string // the mount point of the mount holding it
+}
+
+// NewDisposable is the policy for a mount table: the roots DisposableRoots
+// approves, each bound to the mount that holds it.
+func NewDisposable(mounts []Mount) Disposable {
+	return NewDisposableAt(DisposableRoots(mounts), mounts)
+}
+
+// NewDisposableAt binds the given roots to the mounts of the table that hold
+// them. A root no mount holds (an empty table) is bound to "/" only when "/"
+// is in the table; otherwise it approves nothing.
+func NewDisposableAt(roots []string, mounts []Mount) Disposable {
+	d := Disposable{points: map[string]bool{}}
+	for _, m := range mounts {
+		d.points[filepath.Clean(m.Point)] = true
+	}
 	for _, r := range roots {
 		r = filepath.Clean(r)
-		if r != "/" && strings.HasPrefix(path, r+"/") {
+		if r == "/" {
+			continue // "/" itself is never a disposable root
+		}
+		if mp, ok := d.holder(r); ok {
+			d.roots = append(d.roots, disposableRoot{path: r, mount: mp})
+		}
+	}
+	return d
+}
+
+// holder is the deepest mount point at or above p.
+func (d Disposable) holder(p string) (string, bool) {
+	for q := filepath.Clean(p); ; q = filepath.Dir(q) {
+		if d.points[q] {
+			return q, true
+		}
+		if q == "/" || q == "." {
+			return "", false
+		}
+	}
+}
+
+// Contains reports whether path may be deleted: strictly inside an approved
+// root (a root itself is never deleted) and on the same mount as that root.
+func (d Disposable) Contains(path string) bool {
+	path = filepath.Clean(path)
+	mp, ok := d.holder(path)
+	if !ok {
+		return false
+	}
+	for _, r := range d.roots {
+		if strings.HasPrefix(path, r.path+"/") && mp == r.mount {
 			return true
 		}
 	}
 	return false
+}
+
+// Roots lists the approved roots, for logs.
+func (d Disposable) Roots() []string {
+	out := make([]string, 0, len(d.roots))
+	for _, r := range d.roots {
+		out = append(out, r.path)
+	}
+	return out
 }
 
 // ParseMountInfo parses the content of /proc/<pid>/mountinfo.

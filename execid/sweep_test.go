@@ -91,15 +91,68 @@ func TestDisposableRoots(t *testing.T) {
 			t.Errorf("disposable of\n%s= %q, want %q", c.table, got, c.want)
 		}
 	}
-	roots := []string{"/tmp", "/dev/shm"}
+	root := []Mount{{Point: "/", FSType: "overlay"}}
+	d := NewDisposableAt([]string{"/tmp", "/dev/shm"}, root)
 	for p, want := range map[string]bool{"/tmp/x": true, "/tmp/a/b": true, "/tmp": false, "/tmpx/y": false,
 		"/dev/shm/q": true, "/dev": false, "/data/x": false, "/var/tmp/x": false} {
-		if got := UnderAny(roots, p); got != want {
-			t.Errorf("UnderAny(%q) = %v", p, got)
+		if got := d.Contains(p); got != want {
+			t.Errorf("Contains(%q) = %v", p, got)
 		}
 	}
-	if UnderAny([]string{"/"}, "/etc/passwd") {
+	if NewDisposableAt([]string{"/"}, root).Contains("/etc/passwd") {
 		t.Error("/ made everything disposable")
+	}
+	if NewDisposableAt([]string{"/tmp"}, nil).Contains("/tmp/x") {
+		t.Error("a root no mount holds approved a path")
+	}
+}
+
+// A mount nested under an approved root is another writable mount: scan-only,
+// even though its paths start with the root (review of #17).
+func TestDisposableNestedMounts(t *testing.T) {
+	for _, c := range []struct {
+		name, table string
+		want        map[string]bool
+	}{
+		{"operator volume under /tmp on the root overlay", `1 0 0:1 / / rw - overlay overlay rw
+2 1 8:1 /ws /tmp/workspace rw - ext4 /dev/sda1 rw
+3 1 0:2 / /dev/shm rw - tmpfs shm rw
+4 3 8:1 /vol /dev/shm/vol rw - ext4 /dev/sda1 rw
+5 1 0:3 / /dev/mqueue rw - mqueue mqueue rw
+`, map[string]bool{
+			"/tmp/scratch":              true,
+			"/tmp/workspace":            false, // the nested mount point itself
+			"/tmp/workspace/task-owned": false,
+			"/tmp/workspace/a/b":        false,
+			"/tmp/workspaceX/f":         true, // a sibling on the root fs, not the volume
+			"/dev/shm/seg":              true,
+			"/dev/shm/vol/task-owned":   false,
+			"/dev/mqueue/q":             true,
+		}},
+		{"tmpfs /tmp with a nested volume", `1 0 0:1 / / rw - overlay overlay rw
+2 1 0:2 / /tmp rw - tmpfs tmpfs rw
+3 2 8:1 /ws /tmp/workspace rw - ext4 /dev/sda1 rw
+`, map[string]bool{
+			"/tmp/scratch":              true,
+			"/tmp/workspace/task-owned": false,
+		}},
+		{"nested tmpfs under /tmp is not approved by /tmp", `1 0 0:1 / / rw - overlay overlay rw
+2 1 0:4 / /tmp/cache rw - tmpfs tmpfs rw
+`, map[string]bool{
+			"/tmp/f":       true,
+			"/tmp/cache/f": false,
+		}},
+	} {
+		mounts, err := ParseMountInfo([]byte(c.table))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := NewDisposable(mounts)
+		for p, want := range c.want {
+			if got := d.Contains(p); got != want {
+				t.Errorf("%s: Contains(%q) = %v, want %v (roots %v)", c.name, p, got, want, d.Roots())
+			}
+		}
 	}
 }
 

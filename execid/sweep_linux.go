@@ -67,17 +67,18 @@ func walkOfMounts(mounts []Mount) Walk {
 	return w
 }
 
-// MountDisposableRoots is DisposableRoots of /proc/self/mountinfo.
-func MountDisposableRoots() ([]string, error) {
+// MountDisposable is the mount-aware deletion policy (NewDisposable) of
+// /proc/self/mountinfo.
+func MountDisposable() (Disposable, error) {
 	data, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
-		return nil, fmt.Errorf("read the mount table: %w", err)
+		return Disposable{}, fmt.Errorf("read the mount table: %w", err)
 	}
 	mounts, err := ParseMountInfo(data)
 	if err != nil {
-		return nil, err
+		return Disposable{}, err
 	}
-	return DisposableRoots(mounts), nil
+	return NewDisposable(mounts), nil
 }
 
 // MqueueMounts lists the mount points of the POSIX message queue filesystem.

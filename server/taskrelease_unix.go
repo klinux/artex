@@ -25,10 +25,12 @@ import (
 // writable mount (design 5.1). Tests point it at their own trees.
 var sweepWalk = execid.MountWalk
 
-// sweepDisposable lists the disposable roots of the release cleanup
-// (execid.DisposableRoots): the only trees, besides the uid's own directories,
-// where the uid's inodes are deleted. Tests point it at their own trees.
-var sweepDisposable = execid.MountDisposableRoots
+// sweepDisposable is the mount-aware deletion policy of the release cleanup
+// (execid.Disposable): the only places, besides the uid's own directories,
+// where the uid's inodes are deleted — inside an approved root and on the same
+// mount as that root, so a volume mounted under /tmp or /dev/shm stays
+// scan-only. Tests point it at their own trees and mount tables.
+var sweepDisposable = execid.MountDisposable
 
 // sweepMqueues lists the mqueue mounts whose queues the IPC step removes.
 var sweepMqueues = execid.MqueueMounts
@@ -172,12 +174,11 @@ func releaseFiles(ctx context.Context, l *taskLayout, scope pgdb.TargetScopeRef,
 	if err != nil {
 		return fmt.Errorf("list the writable mounts: %w", err)
 	}
-	roots, err := sweepDisposable()
+	policy, err := sweepDisposable()
 	if err != nil {
 		return fmt.Errorf("list the disposable roots: %w", err)
 	}
-	disposable := func(p string) bool { return execid.UnderAny(roots, p) }
-	removed, left, err := execid.RemoveOwned(ctx, w, uid, disposable)
+	removed, left, err := execid.RemoveOwned(ctx, w, uid, policy.Contains)
 	if len(removed) > 0 {
 		log.Printf("[isolation] uid %d: removed %d entries it left in the disposable roots (first %s)", uid, len(removed), removed[0].Path)
 	}

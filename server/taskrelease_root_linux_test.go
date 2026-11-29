@@ -41,6 +41,15 @@ func runAs(t *testing.T, uid uint32, script string) string {
 type releaseRoots struct {
 	sysTmp, varTmp, shm string
 	mqueue              bool
+	// mounts is the synthetic mount table the deletion policy sees: "/" holds
+	// every fixture root; a test adds nested mounts (addMount) to model a
+	// volume mounted under a disposable root.
+	mounts *[]execid.Mount
+}
+
+// addMount declares dir as a separate writable mount in the policy's table.
+func (r releaseRoots) addMount(dir, fstype string) {
+	*r.mounts = append(*r.mounts, execid.Mount{Point: dir, FSType: fstype})
 }
 
 func (f *perTaskFixture) releaseRoots() releaseRoots {
@@ -74,7 +83,11 @@ func (f *perTaskFixture) releaseRoots() releaseRoots {
 	old := sweepWalk
 	sweepWalk = func() (execid.Walk, error) { return execid.Walk{Roots: roots}, nil }
 	t.Cleanup(func() { sweepWalk = old })
-	sweepDisposable = func() ([]string, error) { return disposable, nil }
+	mounts := []execid.Mount{{Point: "/", FSType: "overlay"}}
+	r.mounts = &mounts
+	oldDisposable := sweepDisposable
+	sweepDisposable = func() (execid.Disposable, error) { return execid.NewDisposableAt(disposable, *r.mounts), nil }
+	t.Cleanup(func() { sweepDisposable = oldDisposable })
 	return r
 }
 
@@ -495,5 +508,68 @@ func TestReleaseScanOnlyMountsAsRoot(t *testing.T) {
 	}
 	if exists(disposable[0]) {
 		t.Fatal("A's file in /tmp survived the retry")
+	}
+}
+
+// A volume mounted under a disposable root is scan-only: the uid's files in it
+// quarantine the release and stay untouched, while its files directly in /tmp
+// and /dev/shm are removed (review of #17: deciding by path prefix alone
+// deleted /tmp/workspace/task-owned).
+func TestReleaseNestedVolumeUnderDisposableRootAsRoot(t *testing.T) {
+	f := newPerTaskFixture(t)
+	f.start()
+	r := f.releaseRoots()
+	ctx := context.Background()
+	uidA := f.uid(f.taskA)
+	tag := strconv.FormatUint(uint64(uidA), 10)
+	nested := []string{filepath.Join(r.sysTmp, "workspace"), filepath.Join(r.shm, "vol")}
+	for _, d := range nested {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		r.addMount(d, "ext4")
+	}
+	inVolume := []string{filepath.Join(nested[0], "task-owned-"+tag), filepath.Join(nested[1], "task-owned-"+tag)}
+	for _, p := range inVolume {
+		writeOwned(t, p, int(uidA), int(uidA), 0o640)
+	}
+	scratch := []string{filepath.Join(r.sysTmp, "scratch-"+tag), filepath.Join(r.shm, "seg-"+tag)}
+	for _, p := range scratch {
+		writeOwned(t, p, int(uidA), int(uidA), 0o600)
+	}
+
+	scopeA := db.TargetScopeRef{TaskID: f.taskA}
+	if err := f.m.releaseScopeIdentity(ctx, scopeA, "task deleted", nil); err == nil {
+		t.Fatal("release with inodes of A in volumes nested under /tmp and /dev/shm")
+	}
+	row := identityRow(t, f.m, uidA)
+	if row.State != db.ExecIdentityQuarantined {
+		t.Fatalf("row: %+v", row)
+	}
+	for _, p := range inVolume {
+		if !strings.Contains(row.Reason, p) {
+			t.Errorf("reason does not name %s: %s", p, row.Reason)
+		}
+		if !exists(p) {
+			t.Fatalf("%s in a nested volume was deleted", p)
+		}
+		if got := statOwner(t, p); got.uid != uidA || got.gid != uidA || got.mode != 0o640 {
+			t.Errorf("%s was changed: %+v", p, got)
+		}
+	}
+	for _, p := range scratch {
+		if exists(p) {
+			t.Errorf("%s of A directly in a disposable root left", p)
+		}
+	}
+	// The operator removes them; the retry releases the uid.
+	for _, p := range inVolume {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.m.RunIdentityMaintenance(ctx)
+	if row := identityRow(t, f.m, uidA); row.State != db.ExecIdentityReleased {
+		t.Fatalf("row after the retry: %+v", row)
 	}
 }
