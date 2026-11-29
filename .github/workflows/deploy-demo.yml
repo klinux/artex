@@ -91,3 +91,31 @@ jobs:
             -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/known_hosts" \
             "root@$HOST" "deploy $TAG"
+
+  # Private GHCR storage is billed past the plan's allowance and each image is
+  # ~2.3 GB, so after a successful deploy keep only the newest KEEP non-release
+  # versions (the one just deployed included, plus room for a rollback).
+  # Release images (tags starting with "v") are never deleted. Advisory: a
+  # failure here must not mark the deploy as failed.
+  prune:
+    needs: [image, deploy]
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      packages: write
+    steps:
+      - name: Keep the newest image versions
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP: "3"
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          pkg="${GITHUB_REPOSITORY#*/}"
+          ids="$(gh api --paginate "/users/$OWNER/packages/container/$pkg/versions?per_page=100" \
+            --jq '.[] | select((.metadata.container.tags // []) | any(startswith("v")) | not) | "\(.created_at) \(.id)"' \
+            | sort -r | awk -v keep="$KEEP" 'NR > keep {print $2}')"
+          if [ -z "$ids" ]; then echo "nothing to prune"; exit 0; fi
+          for id in $ids; do
+            gh api -X DELETE "/user/packages/container/$pkg/versions/$id" && echo "deleted version $id"
+          done
