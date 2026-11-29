@@ -4,6 +4,7 @@
 // are passed through and formatted at the call site.
 
 import { t } from "@/i18n";
+import { auth } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
@@ -130,9 +131,14 @@ import type {
 // Combined file data per attachment upload; matches maxChatUpload in server/chatupload.go.
 const MAX_CHAT_UPLOAD_BYTES = 512 * 1024 * 1024;
 
-function getToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem("artex_token");
+// The session is the HttpOnly artex_token cookie the server sets on login; no
+// script reads it. Every request below carries it with credentials, and a 401
+// asks the server to expire it (script cannot) before going to /login, so the
+// dev route guard (proxy.ts) does not bounce back on a stale cookie.
+async function sessionExpired(): Promise<void> {
+  if (typeof window === "undefined") return;
+  await auth.logout();
+  window.location.href = "/login";
 }
 
 // ApiError is what http() throws for a non-2xx response: the message is the
@@ -149,21 +155,16 @@ export class ApiError extends Error {
 
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
-  const token = getToken();
   const r = await fetch(`/api${path}`, {
+    credentials: "same-origin",
     ...init,
     headers: {
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers as Record<string, string> | undefined),
     },
   });
   if (r.status === 401) {
-    if (typeof window !== "undefined") {
-      localStorage.removeItem("artex_token");
-      document.cookie = `artex_token=; path=/; max-age=0; SameSite=Lax${window.location.protocol === "https:" ? "; Secure" : ""}`;
-      window.location.href = "/login";
-    }
+    await sessionExpired();
     throw new Error(t("Unauthorized"));
   }
   if (!r.ok) {
@@ -198,8 +199,8 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
 // to the Go backend on :8787, whose CORS is open.
 //
 // Override either default with NEXT_PUBLIC_SSE_BASE (set it to "" to force same-origin).
-// openSSE sends Authorization on both same-origin and direct development streams;
-// a reusable session token never becomes part of the URL.
+// openSSE authenticates with the HttpOnly session cookie on both same-origin and
+// direct development streams; a reusable session token never becomes part of the URL.
 // mockReport returns a canned Markdown report for the demo.
 function mockReport(_task?: string): string {
   return `# ARTEX Penetration Test Report — Acme Corp
@@ -236,11 +237,7 @@ export function sseUrl(path: string): string {
 }
 
 export function openSSE(path: string): SSEStream {
-  return new SSEStream(sseUrl(path), getToken, () => {
-    localStorage.removeItem("artex_token");
-    document.cookie = `artex_token=; path=/; max-age=0; SameSite=Lax${window.location.protocol === "https:" ? "; Secure" : ""}`;
-    window.location.href = "/login";
-  });
+  return new SSEStream(sseUrl(path), () => void sessionExpired());
 }
 
 const get = <T>(p: string) => http<T>(p);
@@ -305,9 +302,11 @@ export const api = {
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
-  login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
+  // Both set the HttpOnly session cookie. Their JSON still carries the token for
+  // bearer clients; the console ignores it.
+  login: (username: string, password: string) => post<unknown>("/auth/login", { username, password }).then(() => undefined),
   initPassword: (password: string, setupToken: string) =>
-    post<{ token: string }>("/auth/init", { password, setup_token: setupToken }),
+    post<unknown>("/auth/init", { password, setup_token: setupToken }).then(() => undefined),
   changePassword: (oldPassword: string, newPassword: string) =>
     post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
 
@@ -534,10 +533,9 @@ export const api = {
     if (MOCK) return { uploaded: files.length };
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
-    const token = getToken();
     const r = await fetch(`/api/workspace/upload?path=${encodeURIComponent(dir)}`, {
       method: "POST",
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      credentials: "same-origin",
       body: fd,
     });
     if (!r.ok) throw new Error(t("Upload failed: {error}", { error: r.status }));
@@ -548,9 +546,8 @@ export const api = {
     if (MOCK) {
       blob = new Blob([`(demo) Sample download content of ${path}.`], { type: "text/plain" });
     } else {
-      const token = getToken();
       const r = await fetch(`/api/workspace/download?path=${encodeURIComponent(path)}`, {
-        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        credentials: "same-origin",
       });
       if (!r.ok) throw new Error(t("Download failed: {error}", { error: r.status }));
       blob = await r.blob();
@@ -669,9 +666,8 @@ export const api = {
     } else if (opts.scope === "filtered" && opts.filters) {
       for (const [k, v] of findingFilterParams(opts.filters)) p.set(k, v);
     }
-    const token = getToken();
     const r = await fetch(`/api/exploration/findings/export?${p.toString()}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      credentials: "same-origin",
     });
     if (!r.ok) throw new Error(t("Export failed: {error}", { error: r.status }));
     const blob = await r.blob();
@@ -742,10 +738,9 @@ export const api = {
     side: "request" | "response",
     contextTask?: string,
   ) => {
-    const token = getToken();
     const response = await fetch(
       `/api/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
-      { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+      { credentials: "same-origin" },
     );
     if (!response.ok) {
       const error = await response.json().catch(() => ({ error: t("Download failed") }));
@@ -927,11 +922,13 @@ export const api = {
     ),
   // Raw bytes of one stored blob (a full message payload or an oversized body).
   // The JSON-only `get` cannot carry binary, hence the direct fetch.
+  // Mints a token the browser extension sends as Authorization: Bearer. It is
+  // good only for POST /api/traffic/ingest, and a password change revokes it.
+  mintIngestToken: () => post<{ token: string; scope: string; expires_at: number }>(`/traffic/ingest-token`),
   trafficBlob: async (hash: string) => {
     if (MOCK) throw new Error(t("Blob download is not available in mock mode"));
-    const token = getToken();
     const r = await fetch(`/api/traffic/blob?hash=${encodeURIComponent(hash)}`, {
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      credentials: "same-origin",
     });
     if (!r.ok) throw new Error(t("Blob download failed: {error}", { error: r.status }));
     return new Uint8Array(await r.arrayBuffer());
@@ -980,16 +977,11 @@ export const api = {
     if (opts.respMin) qs.set("resp_min", opts.respMin);
     if (opts.respMax) qs.set("resp_max", opts.respMax);
     const suffix = qs.toString();
-    const token = getToken();
     const r = await fetch(`/api/traffic/export/har${suffix ? `?${suffix}` : ""}`, {
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      credentials: "same-origin",
     });
     if (r.status === 401) {
-      if (typeof window !== "undefined") {
-        localStorage.removeItem("artex_token");
-        document.cookie = `artex_token=; path=/; max-age=0; SameSite=Lax${window.location.protocol === "https:" ? "; Secure" : ""}`;
-        window.location.href = "/login";
-      }
+      await sessionExpired();
       throw new Error(t("Unauthorized"));
     }
     if (!r.ok) {
@@ -1109,9 +1101,8 @@ export const api = {
     post<{ ok: boolean; bot: ChatBridgeIdentity; latency_ms: number }>(`/chat-bridges/${encodeURIComponent(kind)}/test`),
   report: async (task?: string) => {
     if (MOCK) return mockReport(task);
-    const token = getToken();
     const r = await fetch(`/api/report${tq(task)}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      credentials: "same-origin",
     });
     if (!r.ok) throw new Error(t("Report failed: {error}", { error: r.status }));
     return r.text();
@@ -1141,10 +1132,9 @@ export const api = {
       };
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
-    const token = getToken();
     const r = await fetch(`/api/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, {
       method: "POST",
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      credentials: "same-origin",
       body: fd,
     });
     if (!r.ok) throw new Error(t("Upload failed: {error}", { error: `${r.status} ${await r.text()}` }));
@@ -1415,11 +1405,10 @@ export const api = {
     if (MOCK) return { name: file.name.replace(/\.zip$/i, ""), files: 1 };
     const fd = new FormData();
     fd.append("file", file);
-    const token = getToken();
     const r = await fetch(`/api/skills/upload${overwrite ? "?overwrite=true" : ""}`, {
       method: "POST",
       body: fd,
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      credentials: "same-origin",
     });
     const body = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(body?.error || t("Upload failed ({status})", { status: r.status }));
@@ -1510,22 +1499,18 @@ export const api = {
   // ---- intercept tool-config (global tool interception scope) ----
   interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> => {
     if (MOCK) return { enabled_tools: ["bash"] };
-    const token = getToken();
     const r = await fetch("/api/intercept/tool-config", {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      credentials: "same-origin",
     });
     if (!r.ok) throw new Error(await r.text());
     return r.json();
   },
   interceptSetToolConfig: async (enabledTools: string[]): Promise<void> => {
     if (MOCK) return;
-    const token = getToken();
     const r = await fetch("/api/intercept/tool-config", {
       method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled_tools: enabledTools }),
     });
     if (!r.ok) throw new Error(await r.text());

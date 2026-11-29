@@ -235,7 +235,10 @@ worker remains confined to the intent it claimed.
   <summary>Using the traffic capture extension</summary>
 
   - Load the unpacked extension from `extension/` (Chrome/Edge: Developer Mode → Load unpacked);
-  - In the popup, set your ARTEX URL and token, then press **Start capture** on the tab you are
+  - In ARTEX, open System → Settings → **Browser extension token** and press **Generate extension
+    token**. The token is shown once, can only call `POST /api/traffic/ingest`, is valid for 30 days,
+    and is revoked when the admin password changes;
+  - In the popup, set your ARTEX URL and that token, then press **Start capture** on the tab you are
     browsing;
   - Use the site normally; text requests/responses are batched to `POST /api/traffic/ingest`
     (authenticated). Binary bodies (images, fonts) are skipped, bodies are truncated at 256 KiB,

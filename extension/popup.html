@@ -20,8 +20,8 @@
 
   <label for="serverUrl">ARTEX URL</label>
   <input id="serverUrl" placeholder="http://localhost:8787" />
-  <label for="token">Token</label>
-  <input id="token" type="password" placeholder="ARTEX JWT (localStorage artex_token)" />
+  <label for="token">Ingest token</label>
+  <input id="token" type="password" placeholder="System → Settings → Browser extension token" />
 
   <button id="save">Save settings</button>
   <button id="start">Start capture</button>
@@ -36,6 +36,12 @@
     captured text requests/responses land in your local ARTEX traffic store
     (Traffic page) as evidence. Stop when done. Binary bodies (images, fonts)
     are skipped.
+  </p>
+  <p class="muted">
+    The token comes from ARTEX System → Settings → <b>Generate extension token</b>.
+    It can only upload traffic, lasts 30 days and is revoked by a password
+    change. The console's own session token is an HttpOnly cookie and cannot
+    be copied.
   </p>
 
   <script src="popup.js"></script>

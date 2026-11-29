@@ -1,5 +1,7 @@
-const TOKEN_KEY = "artex_token";
-const COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 days (seconds)
+// The console session lives in an HttpOnly cookie (artex_token) that the Go
+// server sets on login and setup. No script can read it, so nothing here
+// stores, reads or forwards a token: requests carry the cookie on their own
+// (fetch with credentials), and the signed-in state comes from the server.
 
 export interface CurrentUser {
   id: string;
@@ -10,38 +12,45 @@ export interface CurrentUser {
   role: string;
 }
 
+export interface SessionState {
+  authenticated: boolean;
+  subject?: string;
+  expires_at?: number;
+}
+
+// Mock demo: no backend and no real login; the route guard lets everything through.
+const isMock = () => typeof process !== "undefined" && process.env.NEXT_PUBLIC_MOCK === "1";
+
 export const auth = {
-  getToken(): string | null {
-    if (typeof window === "undefined") return null;
-    // Mock demo: no real login; return a fake token so the route guard allows going straight into the main UI.
-    return localStorage.getItem(TOKEN_KEY) ?? (process.env.NEXT_PUBLIC_MOCK === "1" ? "mock-demo" : null);
-  },
-
-  setToken(token: string): void {
-    localStorage.setItem(TOKEN_KEY, token);
-    // Also write a cookie for the Next.js middleware to read server-side
-    const secure = window.location.protocol === "https:" ? "; Secure" : "";
-    document.cookie = `${TOKEN_KEY}=${encodeURIComponent(token)}; path=/; max-age=${COOKIE_MAX_AGE}; SameSite=Lax${secure}`;
-  },
-
-  clearToken(): void {
-    localStorage.removeItem(TOKEN_KEY);
-    document.cookie = `${TOKEN_KEY}=; path=/; max-age=0`;
-  },
-
-  // Parse the current user from the JWT payload's sub field; display only, no signature verification.
-  getCurrentUser(): CurrentUser | null {
-    const token = this.getToken();
-    if (!token) return null;
+  // session asks the server whether this browser holds a valid session cookie.
+  // A network failure reads as signed out.
+  async session(): Promise<SessionState> {
+    if (isMock()) return { authenticated: true, subject: "ARTEX" };
     try {
-      const parts = token.split(".");
-      if (parts.length !== 3) return null;
-      // base64url → base64
-      const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
-      const username: string = payload.sub ?? "ARTEX";
-      return { id: "1", name: username, username, email: "", avatar: "", role: "operator" };
+      const r = await fetch("/api/auth/session", { credentials: "same-origin", cache: "no-store" });
+      if (!r.ok) return { authenticated: false };
+      const body = (await r.json()) as SessionState;
+      return { ...body, authenticated: body.authenticated === true };
     } catch {
-      return null;
+      return { authenticated: false };
     }
+  },
+
+  // logout asks the server to expire the HttpOnly cookie, which script cannot clear.
+  async logout(): Promise<void> {
+    if (isMock()) return;
+    try {
+      await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+    } catch {
+      // Signed out locally either way; the next request without a cookie is refused.
+    }
+  },
+
+  // currentUser is the display identity of the session; no signature check is needed for display.
+  async currentUser(): Promise<CurrentUser | null> {
+    const s = await this.session();
+    if (!s.authenticated) return null;
+    const username = s.subject || "ARTEX";
+    return { id: "1", name: username, username, email: "", avatar: "", role: "operator" };
   },
 };

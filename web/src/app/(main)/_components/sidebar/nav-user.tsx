@@ -32,10 +32,10 @@ export function NavUser({
   const { isMobile } = useSidebar();
   const [pwOpen, setPwOpen] = React.useState(false);
 
-  function handleLogout() {
-    auth.clearToken();
-    // Hard navigation: let the browser start a fresh request with the cleared cookie,
-    // so middleware reads the empty token correctly and lets /login through
+  async function handleLogout() {
+    // The server expires the HttpOnly cookie. Then a hard navigation, so the browser starts
+    // a fresh request without it and middleware lets /login through.
+    await auth.logout();
     window.location.href = "/login";
   }
 
