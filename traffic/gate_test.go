@@ -183,8 +183,10 @@ func TestGateMITMConnectIntercepted(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "Forbidden") {
 		t.Fatalf("refused CONNECT: %v", err)
 	}
-	if _, dials := g.snapshot(); len(dials) != 1 {
-		t.Fatalf("dials %v", dials)
+	// One decision per CONNECT: the dial hook used the CONNECT's admission
+	// instead of deciding (and resolving) again.
+	if calls, dials := g.snapshot(); len(dials) != 1 || len(calls) != 2 {
+		t.Fatalf("calls %v dials %v", calls, dials)
 	}
 }
 

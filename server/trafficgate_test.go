@@ -203,3 +203,93 @@ func TestStartTrafficAttributionOnGatesUnattributed(t *testing.T) {
 		t.Fatalf("status %d code %q hits %d", resp.StatusCode, resp.Header.Get("X-Artex-Platform-Code"), hits.Load())
 	}
 }
+
+// fixedAttributor attributes every connection to one scope.
+type fixedAttributor struct{ attr traffic.Attribution }
+
+func (f fixedAttributor) Attribute(netip.AddrPort, netip.AddrPort) traffic.Attribution { return f.attr }
+func (fixedAttributor) Observe(traffic.ConnEvent)                                      {}
+
+// changingResolver answers first, then second, counting lookups.
+type changingResolver struct {
+	first, second string
+	n             atomic.Int32
+}
+
+func (r *changingResolver) Name() string { return "changing" }
+func (r *changingResolver) LookupIPs(context.Context, string) ([]netip.Addr, error) {
+	if r.n.Add(1) == 1 {
+		return []netip.Addr{netip.MustParseAddr(r.first)}, nil
+	}
+	return []netip.Addr{netip.MustParseAddr(r.second)}, nil
+}
+
+// Invariant: no second resolution between the gate decision and the dial
+// through the recording proxy's dial hook. The resolver answers a metadata
+// address on every lookup after the first; the request still reaches the
+// approved address, and the name was resolved once.
+func TestProxyGateNoSecondLookup(t *testing.T) {
+	m := isolationTestManager(t)
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1); _, _ = w.Write([]byte("ok")) }))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	p, _ := strconv.Atoi(port)
+	ic := intercept.New(m.pg)
+	res := &changingResolver{first: "203.0.113.7", second: "169.254.169.254"}
+	ic.SetResolver(res)
+	var mu sync.Mutex
+	var dialled []string
+	ic.SetBaseDialer(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		mu.Lock()
+		dialled = append(dialled, addr)
+		mu.Unlock()
+		if addr != "203.0.113.7:"+port {
+			return nil, &net.OpError{Op: "dial", Err: net.UnknownNetworkError("unexpected address " + addr)}
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	})
+	clearRecon := func() {
+		list, _ := m.pg.ListReconSources()
+		for _, r := range list {
+			_, _ = m.pg.RemoveReconSource(r.ID, "test")
+		}
+	}
+	clearRecon()
+	defer clearRecon()
+	if _, err := m.pg.AddReconSource("app.example", p, "", "operator"); err != nil {
+		t.Fatal(err)
+	}
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	addr := ln.Addr().String()
+	ln.Close()
+	tr, err := traffic.Open(t.TempDir(), addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	go func() { _ = tr.Start() }()
+	scope := db.TargetScopeRef{TaskID: 424242}
+	tr.SetAttributor(fixedAttributor{traffic.Attribution{Class: traffic.OwnerTask, UID: 20001, Scope: scope}})
+	tr.SetGate(&taskGate{ic: ic, scope: func(s db.TargetScopeRef) (intercept.TargetScope, bool) {
+		return intercept.TargetScope{TaskID: "424242", Enabled: func() bool { return true }, Interceptor: ic}, s == scope
+	}})
+	u, _ := url.Parse(tr.ProxyAddr())
+	c := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(u)}, Timeout: 5 * time.Second}
+	var resp *http.Response
+	for i := 0; i < 50; i++ {
+		if resp, err = c.Get("http://app.example:" + port + "/"); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if resp.StatusCode != 200 || hits.Load() != 1 || len(dialled) != 1 || dialled[0] != "203.0.113.7:"+port || res.n.Load() != 1 {
+		t.Fatalf("status %d hits %d dialled %v lookups %d", resp.StatusCode, hits.Load(), dialled, res.n.Load())
+	}
+}
