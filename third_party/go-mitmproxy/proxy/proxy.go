@@ -35,7 +35,15 @@ type Proxy struct {
 	shouldIntercept  func(req *http.Request) bool              // req is received by proxy.server
 	upstreamProxy    func(req *http.Request) (*url.URL, error) // req is received by proxy.server, not client request
 	authProxy        func(res http.ResponseWriter, req *http.Request) (bool, error)
+	upstreamDialer   UpstreamDialer
 }
+
+// UpstreamDialer opens a TCP connection to a target server on behalf of the
+// client connection connCtx (nil when the proxy cannot tell which one). addr is
+// the target's host:port. It is called for every connection the proxy opens
+// to a target directly; connections to an upstream proxy (Options.Upstream,
+// SetUpstreamProxy) are dialed by the proxy itself.
+type UpstreamDialer func(ctx context.Context, connCtx *ConnContext, network, addr string) (net.Conn, error)
 
 // proxy.server req context key
 var proxyReqCtxKey = new(struct{})
@@ -129,9 +137,30 @@ func (proxy *Proxy) getUpstreamConn(ctx context.Context, req *http.Request) (net
 	if proxyUrl != nil {
 		conn, err = helper.GetProxyConn(ctx, proxyUrl, address, proxy.Opts.SslInsecure)
 	} else {
-		conn, err = (&net.Dialer{}).DialContext(ctx, "tcp", address)
+		conn, err = proxy.dialTarget(ctx, "tcp", address)
 	}
 	return conn, err
+}
+
+// SetUpstreamDialer installs the function that opens the proxy's direct
+// connections to target servers, in place of a plain net.Dialer: a caller can
+// decide per client connection which targets may be reached and connect to
+// the addresses it chooses. Requests whose upstream connection would be
+// shared between client connections (an addon changed the request's host or
+// scheme, or set Flow.UseSeparateClient) then use a client of their own
+// connection, so a connection opened by the dialer for one client connection
+// is never reused for another. nil restores the default dialer.
+func (proxy *Proxy) SetUpstreamDialer(fn UpstreamDialer) {
+	proxy.upstreamDialer = fn
+}
+
+// dialTarget opens a direct connection to a target server.
+func (proxy *Proxy) dialTarget(ctx context.Context, network, addr string) (net.Conn, error) {
+	if proxy.upstreamDialer == nil {
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	connCtx, _ := ctx.Value(connContextKey).(*ConnContext)
+	return proxy.upstreamDialer(ctx, connCtx, network, addr)
 }
 
 func (proxy *Proxy) SetAuthProxy(fn func(res http.ResponseWriter, req *http.Request) (bool, error)) {

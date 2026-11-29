@@ -181,6 +181,45 @@ func (a *attacker) ServeHTTP(res http.ResponseWriter, req *http.Request) {
 	a.attack(res, req)
 }
 
+// separateClient returns the client of a request that does not use its
+// connection's ServerConn. Without an UpstreamDialer it is the proxy's shared
+// client. With one, each client connection gets its own client, whose
+// connections are dialed by the UpstreamDialer for that connection and are
+// never handed to another client connection.
+func (a *attacker) separateClient(connCtx *ConnContext) *http.Client {
+	proxy := a.proxy
+	if proxy.upstreamDialer == nil || connCtx == nil {
+		return a.client
+	}
+	connCtx.separateOnce.Do(func() {
+		dialer := &net.Dialer{}
+		connCtx.separateClient = &http.Client{
+			Transport: &http.Transport{
+				Proxy: proxy.realUpstreamProxy(),
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					// The transport dials either the upstream proxy or the target.
+					if req, ok := ctx.Value(proxyReqCtxKey).(*http.Request); ok {
+						if u, err := proxy.getUpstreamProxyUrl(req); err == nil && u != nil {
+							return dialer.DialContext(ctx, network, addr)
+						}
+					}
+					return proxy.upstreamDialer(ctx, connCtx, network, addr)
+				},
+				ForceAttemptHTTP2:  true,
+				DisableCompression: true, // To get the original response from the server, set Transport.DisableCompression to true.
+				TLSClientConfig: &tls.Config{
+					InsecureSkipVerify: proxy.Opts.SslInsecure,
+					KeyLogWriter:       helper.GetTlsKeyLogWriter(),
+				},
+			},
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	})
+	return connCtx.separateClient
+}
+
 func (a *attacker) initHttpDialFn(req *http.Request) {
 	connCtx := req.Context().Value(connContextKey).(*ConnContext)
 	connCtx.dialFn = func(ctx context.Context) error {
@@ -587,7 +626,7 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 
 	var proxyRes *http.Response
 	if useSeparateClient {
-		proxyRes, err = a.client.Do(proxyReq)
+		proxyRes, err = a.separateClient(f.ConnContext).Do(proxyReq)
 	} else {
 		if f.ConnContext.ServerConn == nil && f.ConnContext.dialFn != nil {
 			if err := f.ConnContext.dialFn(req.Context()); err != nil {

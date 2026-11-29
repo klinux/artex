@@ -90,6 +90,9 @@ func (c *wrapClientConn) Close() error {
 	if c.connCtx.ServerConn != nil && c.connCtx.ServerConn.Conn != nil {
 		c.connCtx.ServerConn.Conn.Close()
 	}
+	if sc := c.connCtx.separateClient; sc != nil {
+		sc.CloseIdleConnections()
+	}
 
 	return c.closeErr
 }
@@ -232,9 +235,22 @@ func (e *entry) handleConnect(res http.ResponseWriter, req *http.Request) {
 	f.ConnContext.Intercept = shouldIntercept
 	defer f.finish()
 
-	// trigger addon event Requestheaders
+	// trigger addon event Requestheaders; an addon may answer the CONNECT
+	// itself (refuse it) by setting f.Response
 	for _, addon := range proxy.Addons {
 		addon.Requestheaders(f)
+		if f.Response != nil {
+			for key, vals := range f.Response.Header {
+				for _, v := range vals {
+					res.Header().Add(key, v)
+				}
+			}
+			res.WriteHeader(f.Response.StatusCode)
+			if len(f.Response.Body) > 0 {
+				_, _ = res.Write(f.Response.Body)
+			}
+			return
+		}
 	}
 
 	if !shouldIntercept {
