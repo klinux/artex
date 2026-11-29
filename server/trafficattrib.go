@@ -34,7 +34,18 @@ type taskAttributor struct {
 	legacy uint32
 	rng    execid.UIDRange
 	owner  func(peer, dst netip.AddrPort) (uint32, error)
-	audit  *connAudit
+	// udpOwner names the owner of a UDP datagram's source socket
+	// (egressfw.UDPSocketOwner); nil fails every datagram closed.
+	udpOwner func(client, relay netip.AddrPort) (uint32, error)
+	audit    *connAudit
+}
+
+// UDPOwner implements traffic.UDPOwnerAttributor.
+func (a *taskAttributor) UDPOwner(client, relay netip.AddrPort) (uint32, error) {
+	if a.udpOwner == nil {
+		return 0, egressfw.ErrUnsupported
+	}
+	return a.udpOwner(client, relay)
 }
 
 // Attribute resolves the client socket's owner and maps it to a scope. Any
@@ -276,10 +287,14 @@ func StartTrafficAttribution(ctx context.Context, m *Manager, priv ExecPrivilege
 		// logged as such. Enforcement (P2b) must refuse to start here.
 		slog.Error("[isolation] socket owner lookup unavailable: proxy connections cannot be attributed to tasks", "err", err)
 	}
+	if err := egressfw.ProbeUDPSocketOwner(); err != nil {
+		slog.Error("[isolation] UDP socket owner lookup unavailable: every SOCKS5 UDP datagram will be dropped", "err", err)
+	}
 	audit := newConnAudit(m.auditEvaluator)
 	go audit.run(ctx)
 	m.traffic.SetAttributor(&taskAttributor{
-		ids: m.identities, legacy: priv.UID, rng: iso.Range, owner: egressfw.SocketOwner, audit: audit,
+		ids: m.identities, legacy: priv.UID, rng: iso.Range, owner: egressfw.SocketOwner,
+		udpOwner: egressfw.UDPSocketOwner, audit: audit,
 	})
 	slog.Info("[isolation] proxy connections are attributed to tasks by socket owner (audit: logged, not enforced)", "mode", iso.Mode)
 }
