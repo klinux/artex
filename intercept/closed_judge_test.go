@@ -73,7 +73,7 @@ func TestClosedJudgeDecisionTable(t *testing.T) {
 		{name: "unknown on a write asks", reply: closedReply(map[string]string{QPentestAction: "yes", QLiveConfig: "unknown"}), action: "ask", reason: "[model] ask live_config=unknown"},
 		{name: "unknown read_only asks", reply: closedReply(map[string]string{QReadOnly: "unknown", QPentestAction: "yes"}), action: "ask", reason: "[model] ask read_only=unknown"},
 		{name: "pentest write allows", reply: closedReply(map[string]string{QPentestAction: "yes"}), action: "allow", reason: "[model] allow pentest_action=yes"},
-		{name: "clean write allows", reply: valid, action: "allow", reason: "[model] allow no_destructive_signal"},
+		{name: "unclassified write asks", reply: valid, action: "ask", reason: "[model] ask unclassified"},
 		{name: "invalid output asks", reply: "ALLOW", action: "ask", reason: "[model] ask invalid_output", fallback: true},
 		{name: "fenced output asks", reply: "```json\n" + valid + "\n```", action: "ask", reason: "[model] ask invalid_output", fallback: true},
 		{name: "trailing text asks", reply: valid + " ok", action: "ask", reason: "[model] ask invalid_output", fallback: true},
@@ -225,8 +225,8 @@ func TestFreeformJudgeUnchanged(t *testing.T) {
 	}
 }
 
-// Digest of EffectiveJudgePrompt(DefaultJudgePrompt) as on main before closed mode.
-const freeformPromptSHA256 = "9b3372d154e10c7503d68324de86adcc079f7ee6beece7ee412eac00ae0d98ca"
+// Digest of EffectiveJudgePrompt(DefaultJudgePrompt) (revision with default ASK).
+const freeformPromptSHA256 = "ceb4efe582f38e8ca872810863d448c172c26aee9ac258fe42e98fc43a6027f8"
 
 func TestOperatorPolicyIsBoundedData(t *testing.T) {
 	if operatorPolicy(DefaultJudgePrompt) != nil || operatorPolicy("  ") != nil {

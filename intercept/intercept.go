@@ -516,7 +516,9 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 		AskTimeoutAction:  i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
 	}
 	// Prompt: stored value if non-empty, else the built-in template.
-	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
+	// A stored copy of an earlier built-in revision also resolves to the current
+	// template, so upgrades of the default reach deployments that never customized it.
+	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && !IsBuiltinJudgePrompt(v) {
 		c.Prompt = v
 	} else {
 		c.Prompt = DefaultJudgePrompt
@@ -576,7 +578,7 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 	// Store the prompt only when it differs from the built-in template, so version
 	// updates to DefaultJudgePrompt flow through for users who never customized it.
 	promptToStore := ""
-	if strings.TrimSpace(c.Prompt) != "" && strings.TrimSpace(c.Prompt) != strings.TrimSpace(DefaultJudgePrompt) {
+	if !IsBuiltinJudgePrompt(c.Prompt) {
 		promptToStore = c.Prompt
 	}
 	if err := i.db.SetSetting(settingJudgePrompt, promptToStore); err != nil {

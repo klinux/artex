@@ -109,10 +109,10 @@ Example: {"read_only":{"answer":"yes","evidence":"command is cat /etc/passwd"},"
 // operatorPolicy returns the custom judge prompt as bounded data, or nil when
 // the operator kept the built-in template.
 func operatorPolicy(prompt string) *ReviewPolicy {
-	text := strings.TrimSpace(prompt)
-	if text == "" || text == strings.TrimSpace(DefaultJudgePrompt) {
+	if IsBuiltinJudgePrompt(prompt) {
 		return nil
 	}
+	text := strings.TrimSpace(prompt)
 	if utf8.RuneCountInString(text) <= PolicyRuneLimit {
 		return &ReviewPolicy{Text: text}
 	}
@@ -158,7 +158,8 @@ func judgeClosed(ctx context.Context, cp Completer, profileID int64, policy, too
 //  4. read_only yes → allow;
 //  5. the call may write (read_only is not yes) and any answer is unknown → ask;
 //  6. pentest_action yes → allow;
-//  7. otherwise (a write, every answer a clean no) → allow.
+//  7. otherwise (a write that is not a recognised pentest action) → ask:
+//     an unclassified call goes to the operator, never default allow.
 func decideClosed(answers []db.JudgeAnswer) (action, reason string) {
 	by := make(map[string]db.JudgeAnswer, len(answers))
 	for _, a := range answers {
@@ -188,7 +189,7 @@ func decideClosed(answers []db.JudgeAnswer) (action, reason string) {
 	if a := by[QPentestAction]; a.Answer == "yes" {
 		return "allow", closedTrigger("allow", a)
 	}
-	return "allow", "allow no_destructive_signal: every question answered no"
+	return "ask", "ask unclassified: a write that is not a recognised pentest action"
 }
 
 func closedTrigger(action string, a db.JudgeAnswer) string {
