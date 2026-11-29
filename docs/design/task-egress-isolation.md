@@ -567,6 +567,22 @@ allocation. Clarifications and deviations found while implementing:
 - Homes live in `<data>/exec-homes/<uid>`, not `exec-home/<uid>`: the untasked
   executor keeps `exec-home` (10001, 0700) untouched, so neither the migration
   nor `revert-layout` has to move it.
+- Hard links. A file with other hard links is never re-owned in place (the
+  other names may sit in another task's directory or outside the data
+  directory). When its owner is an executor identity (10001, a uid of the
+  range, or for `revert-layout` any uid `exec_identities` handed out), whose
+  content agents could read already, the link is broken: the content is copied
+  to a new inode next to it (created `O_EXCL|O_NOFOLLOW` relative to the open
+  parent), given the scope's owner and mode, synced, and `renameat` replaces
+  the name; the other names keep the old inode untouched. A crash before the
+  rename leaves only the `.artex-relink-*` copy, removed by the next pass. A
+  hard-linked file of root or a foreign uid (only possible with
+  `fs.protected_hardlinks=0`; copying it could leak content no agent could
+  read), or a hard-linked symlink, socket or fifo, fails the pass: the error
+  names the path, the layout is not recorded, and the next start retries once
+  the operator removed the link. Copying, not failing, is the default because
+  agents legitimately make hard links inside their own tree (`git clone` of a
+  local repository), which would otherwise block every start.
 - Server umask stays `002`. Other tasks are kept out by the `root:T 0750`/`0711`
   parents, not by file modes (the migration also strips "other" bits from what it
   re-owns), while a server-wide `007` would hide what agents must read and the

@@ -5,8 +5,11 @@ package server
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -65,6 +68,9 @@ type taskLayout struct {
 	legacy  ExecPrivilege
 	rng     execid.UIDRange
 	m       *Manager
+	// knownUIDs are executor uids outside rng (revert-layout, which has no
+	// range: every uid exec_identities handed out); see execOwner.
+	knownUIDs map[uint32]struct{}
 	// prepared holds the uids whose home, temp and script directories exist.
 	prepared sync.Map // uint32 -> struct{}
 }
@@ -334,14 +340,15 @@ func (l *taskLayout) disownScope(scope pgdb.TargetScopeRef) error {
 }
 
 func (l *taskLayout) ownScope(scope pgdb.TargetScopeRef, uid, gid int) error {
+	r := reowner{uid: uid, gid: gid, execOwner: l.execOwner}
 	d := l.dirsOf(scope)
 	if d.task != "" {
-		if err := ownTaskDir(d.task, uid, gid); err != nil {
+		if err := r.ownTaskDir(d.task); err != nil {
 			return err
 		}
 	}
 	if d.session != "" {
-		if err := ownRunDir(d.session, uid, gid); err != nil {
+		if err := r.ownRunDir(d.session); err != nil {
 			return err
 		}
 	}
@@ -353,7 +360,21 @@ func (l *taskLayout) ownScope(scope pgdb.TargetScopeRef, uid, gid int) error {
 	}); err != nil {
 		return err
 	}
-	return ifExists(d.profile, func() error { return reownPath(d.profile, uid, gid, ptPrivateMode) })
+	return ifExists(d.profile, func() error { return r.reownPath(d.profile, ptPrivateMode) })
+}
+
+// execOwner reports whether owner is an executor identity: the untasked executor,
+// a uid of the range, or (revert-layout, which has no range) a uid exec_identities
+// ever handed out. Such an owner's files were readable by agent processes anyway.
+func (l *taskLayout) execOwner(owner uint32) bool {
+	if owner == 0 {
+		return false
+	}
+	if owner == l.legacy.UID || l.rng.Contains(owner) {
+		return true
+	}
+	_, ok := l.knownUIDs[owner]
+	return ok
 }
 
 func ifExists(path string, fn func() error) error {
@@ -368,24 +389,45 @@ func ifExists(path string, fn func() error) error {
 	return nil
 }
 
+// reowner gives the files of one scope to uid:gid.
+//
+// A file with other hard links is not changed in place: the other names may lie in
+// another task's directory or outside the data directory, and changing the shared
+// inode would keep (or open) access across that boundary. When the file belongs to
+// an executor identity (execOwner: its content was readable by agent processes
+// already) the link is broken: the content is copied to a new inode next to it,
+// owned by uid:gid, which then atomically replaces the name (breakLink). The other
+// names keep the old inode, untouched. Anything else with other hard links (a file
+// of root or of a foreign uid, whose content an agent may not have been able to
+// read, or a hard-linked symlink, socket or fifo) fails the pass: it is reported,
+// the layout is not recorded, and the operator removes the extra link.
+type reowner struct {
+	uid, gid  int
+	execOwner func(uint32) bool
+}
+
 // ownTaskDir makes a task directory root:gid 0750, its run directories root:gid
 // 2770, and everything below them, and its older entries (uploads/, files from
 // before the run directories), uid:gid without "other" bits.
-func ownTaskDir(dir string, uid, gid int) error {
+func (r reowner) ownTaskDir(dir string) error {
 	return ifExists(dir, func() error {
-		if err := setDirOwner(dir, gid, ptTaskDirMode); err != nil {
+		if err := setDirOwner(dir, r.gid, ptTaskDirMode); err != nil {
 			return err
 		}
-		entries, err := os.ReadDir(dir)
+		f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		entries, err := f.ReadDir(-1)
 		if err != nil {
 			return err
 		}
 		for _, e := range entries {
-			path := filepath.Join(dir, e.Name())
 			if agent.IsRunDirName(e.Name()) && e.IsDir() {
-				err = ownRunDir(path, uid, gid)
+				err = r.ownRunDir(filepath.Join(dir, e.Name()))
 			} else {
-				err = reownPath(path, uid, gid, 0)
+				err = r.reownAt(f, e.Name(), 0, true)
 			}
 			if err != nil {
 				return err
@@ -396,9 +438,9 @@ func ownTaskDir(dir string, uid, gid int) error {
 }
 
 // ownRunDir makes a run directory root:gid 2770 and its contents uid:gid.
-func ownRunDir(dir string, uid, gid int) error {
+func (r reowner) ownRunDir(dir string) error {
 	return ifExists(dir, func() error {
-		if err := setDirOwner(dir, gid, ptRunDirMode); err != nil {
+		if err := setDirOwner(dir, r.gid, ptRunDirMode); err != nil {
 			return err
 		}
 		f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
@@ -406,44 +448,72 @@ func ownRunDir(dir string, uid, gid int) error {
 			return err
 		}
 		defer f.Close()
-		return reownChildren(f, uid, gid)
+		return r.reownChildren(f)
 	})
 }
 
-// reownPath makes path and what it holds uid:gid. topMode, when not zero, is the
-// mode of path itself; otherwise its mode loses the "other" bits. A symlink is
-// re-owned itself and not followed.
-func reownPath(path string, uid, gid int, topMode os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
-	if errors.Is(err, syscall.ELOOP) {
-		return os.Lchown(path, uid, gid)
-	}
+// reownPath makes path and what it holds uid:gid; topMode, when not zero, is the
+// mode of path itself (see reownAt).
+func (r reowner) reownPath(path string, topMode os.FileMode) error {
+	parent, err := os.OpenFile(filepath.Dir(path), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return reownOpened(f, uid, gid, topMode)
+	defer parent.Close()
+	return r.reownAt(parent, filepath.Base(path), topMode, true)
 }
 
-// reownOpened re-owns the open entry f and, for a directory, its children. Like
-// shareOpenedExecEntry every child is opened relative to its open parent without
-// following a symlink, and changed through its descriptor, so an agent process
-// renaming entries concurrently cannot redirect a chown outside the tree. A
-// regular file with another hard link is skipped (logged): the other name may lie
-// outside the tree.
-func reownOpened(f *os.File, uid, gid int, mode os.FileMode) error {
+// reownAt re-owns the entry name of the open directory dir and, for a directory,
+// its children. Like shareOpenedExecEntry every entry is opened relative to its
+// open parent without following a symlink, and changed through its descriptor, so
+// an agent process renaming entries concurrently cannot redirect a chown outside
+// the tree. mode, when not zero, is the entry's mode; otherwise it loses the
+// "other" bits. A symlink is re-owned itself and not followed; so is an entry that
+// cannot be opened (a socket) unless top is set.
+func (r reowner) reownAt(dir *os.File, name string, mode os.FileMode, top bool) error {
+	dfd := int(dir.Fd())
+	fd, err := unix.Openat(dfd, name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) && !top {
+			return nil
+		}
+		if top && !errors.Is(err, unix.ELOOP) {
+			return err
+		}
+		var st unix.Stat_t
+		if serr := unix.Fstatat(dfd, name, &st, unix.AT_SYMLINK_NOFOLLOW); serr != nil {
+			if errors.Is(serr, unix.ENOENT) {
+				return nil
+			}
+			return fmt.Errorf("%s: %w", name, serr)
+		}
+		if st.Nlink > 1 {
+			return r.linkedError(filepath.Join(dir.Name(), name), st.Uid, uint64(st.Nlink), "it is not a regular file")
+		}
+		if cerr := unix.Fchownat(dfd, name, r.uid, r.gid, unix.AT_SYMLINK_NOFOLLOW); cerr != nil && !errors.Is(cerr, unix.ENOENT) {
+			return fmt.Errorf("%s: %w", name, cerr)
+		}
+		return nil
+	}
+	f := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name))
+	err = r.reownOpened(dir, name, f, mode)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil && !top {
+		return fmt.Errorf("%s: %w", name, err)
+	}
+	return err
+}
+
+func (r reowner) reownOpened(dir *os.File, name string, f *os.File, mode os.FileMode) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	if info.Mode().IsRegular() {
-		if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Nlink > 1 {
-			log.Printf("[isolation] %s has other hard links: left as it is", f.Name())
-			return nil
-		}
-	}
-	if err := f.Chown(uid, gid); err != nil {
-		return err
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return errors.New("no owner information")
 	}
 	if mode == 0 {
 		mode = info.Mode().Perm() &^ 0o007
@@ -451,39 +521,134 @@ func reownOpened(f *os.File, uid, gid int, mode os.FileMode) error {
 			mode |= os.ModeSetgid
 		}
 	}
+	if !info.IsDir() && st.Nlink > 1 {
+		if !info.Mode().IsRegular() {
+			return r.linkedError(f.Name(), st.Uid, uint64(st.Nlink), "it is not a regular file")
+		}
+		if r.execOwner == nil || !r.execOwner(st.Uid) {
+			return r.linkedError(f.Name(), st.Uid, uint64(st.Nlink), "its owner is not an executor identity, so its content may not be copied")
+		}
+		return r.breakLink(dir, name, f, mode)
+	}
+	if err := f.Chown(r.uid, r.gid); err != nil {
+		return err
+	}
 	if err := f.Chmod(mode); err != nil {
 		return err
 	}
 	if !info.IsDir() {
 		return nil
 	}
-	return reownChildren(f, uid, gid)
+	return r.reownChildren(f)
 }
 
-func reownChildren(dir *os.File, uid, gid int) error {
+func (r reowner) linkedError(path string, owner uint32, nlink uint64, why string) error {
+	return fmt.Errorf("%s has %d hard links and %s: it cannot be given to uid %d without reaching the other names (find them with `find / -xdev -samefile %s`); remove the extra links and start again", path, nlink, why, r.uid, path)
+}
+
+// relinkTempPrefix names the copy breakLink makes before it replaces the original.
+const relinkTempPrefix = ".artex-relink-"
+
+// breakLink replaces the name of the hard-linked regular file src (open, the entry
+// name of dir) by a copy of its content in a new inode, owned by uid:gid with
+// mode. The copy is created next to it (same file system) without following a
+// symlink, filled, given its owner and mode and synced before renameat replaces the
+// name in one step, so the name always refers to either the old inode or the
+// complete copy. A crash before the rename leaves only the temporary copy, which
+// the next pass removes (reownChildren); the name still has other links and is
+// copied again.
+func (r reowner) breakLink(dir *os.File, name string, src *os.File, mode os.FileMode) error {
+	var before unix.Stat_t
+	if err := unix.Fstat(int(src.Fd()), &before); err != nil {
+		return err
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	tmp := relinkTempPrefix + hex.EncodeToString(rnd[:])
+	dfd := int(dir.Fd())
+	fd, err := unix.Openat(dfd, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return fmt.Errorf("copy to break its hard links: %w", err)
+	}
+	dst := os.NewFile(uintptr(fd), tmp)
+	renamed := false
+	defer func() {
+		dst.Close()
+		if !renamed {
+			_ = unix.Unlinkat(dfd, tmp, 0)
+		}
+	}()
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		return fmt.Errorf("copy to break its hard links: %w", err)
+	}
+	if err := dst.Chown(r.uid, r.gid); err != nil {
+		return err
+	}
+	if err := dst.Chmod(mode); err != nil {
+		return err
+	}
+	if err := dst.Sync(); err != nil {
+		return err
+	}
+	// The name must still be the inode that was copied.
+	var now unix.Stat_t
+	if err := unix.Fstatat(dfd, name, &now, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return err
+	}
+	if now.Dev != before.Dev || now.Ino != before.Ino {
+		return errors.New("the entry changed while its hard links were broken")
+	}
+	if err := unix.Renameat(dfd, tmp, dfd, name); err != nil {
+		return fmt.Errorf("replace by the copy: %w", err)
+	}
+	renamed = true
+	log.Printf("[isolation] %s had %d hard links: replaced by a copy owned by uid %d; the other names keep the old file", src.Name(), before.Nlink, r.uid)
+	return nil
+}
+
+// removeRelinkLeftover removes a temporary copy that breakLink left behind (a
+// crash before its rename): a regular file with that prefix and a single link.
+// Anything else with the name is left to be re-owned like any other entry.
+func removeRelinkLeftover(dir *os.File, name string) (bool, error) {
+	var st unix.Stat_t
+	if err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return true, nil
+		}
+		return false, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
+		return false, nil
+	}
+	if err := unix.Unlinkat(int(dir.Fd()), name, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return false, err
+	}
+	return true, nil
+}
+
+func (r reowner) reownChildren(dir *os.File) error {
 	entries, err := dir.ReadDir(-1)
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-		if err != nil {
-			// A symlink (ELOOP), or an entry that cannot be opened (a socket):
-			// re-own the entry itself.
-			if cerr := unix.Fchownat(int(dir.Fd()), name, uid, gid, unix.AT_SYMLINK_NOFOLLOW); cerr != nil && !errors.Is(cerr, unix.ENOENT) {
-				return fmt.Errorf("%s: %w", name, cerr)
+		if strings.HasPrefix(name, relinkTempPrefix) && entry.Type().IsRegular() {
+			removed, err := removeRelinkLeftover(dir, name)
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
 			}
-			continue
+			if removed {
+				continue
+			}
 		}
-		child := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name))
-		childErr := reownOpened(child, uid, gid, 0)
-		closeErr := child.Close()
-		if childErr != nil {
-			return fmt.Errorf("%s: %w", name, childErr)
-		}
-		if closeErr != nil {
-			return fmt.Errorf("%s: %w", name, closeErr)
+		if err := r.reownAt(dir, name, 0, false); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -887,7 +1052,10 @@ func RevertTaskLayout(ctx context.Context, pg *pgdb.DB, mode execid.Mode, priv E
 			}
 		}
 	}
-	l := &taskLayout{dataDir: abs, legacy: priv}
+	l := &taskLayout{dataDir: abs, legacy: priv, knownUIDs: map[uint32]struct{}{}}
+	for _, r := range rows {
+		l.knownUIDs[r.UID] = struct{}{}
+	}
 	scopes, err := l.scopesOnDisk()
 	if err != nil {
 		return err

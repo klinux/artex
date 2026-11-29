@@ -326,6 +326,117 @@ func TestPerTaskMigrationIsIdempotentAndCrashSafeAsRoot(t *testing.T) {
 	}
 }
 
+func sameFile(t *testing.T, a, b string) bool {
+	t.Helper()
+	fa, err := os.Lstat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, err := os.Lstat(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return os.SameFile(fa, fb)
+}
+
+// TestPerTaskMigrationBreaksHardLinksAsRoot: a hard link between two tasks, and
+// one from a task to a file outside the data directory, made before the migration
+// (both names the shared executor's). The migration gives each task name its own
+// copy owned by the task's uid, and leaves the outside file as it was. A leftover
+// temporary copy from a crash midway is removed by the next pass.
+func TestPerTaskMigrationBreaksHardLinksAsRoot(t *testing.T) {
+	f := newPerTaskFixture(t)
+	mainB := filepath.Join(f.data, "tasks", strconv.FormatInt(f.taskB, 10), "main")
+	fileB := filepath.Join(mainB, "notes.txt")
+	linkB := filepath.Join(mainB, "from-a.txt")
+	if err := os.Link(f.fileA, linkB); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(filepath.Dir(f.data), "outside.txt")
+	writeOwned(t, outside, DefaultExecUID, DefaultExecGID, 0o664)
+	linkOut := filepath.Join(filepath.Dir(f.fileA), "outside-link.txt")
+	if err := os.Link(outside, linkOut); err != nil {
+		t.Fatal(err)
+	}
+	leftover := filepath.Join(filepath.Dir(f.fileA), relinkTempPrefix+"0011223344556677")
+	writeOwned(t, leftover, 0, 0, 0o600)
+
+	f.start()
+	uidA, uidB := f.uid(f.taskA), f.uid(f.taskB)
+	for _, c := range []struct {
+		path string
+		uid  uint32
+		want string
+	}{
+		{f.fileA, uidA, f.fileA + "\n"},
+		{linkB, uidB, f.fileA + "\n"},
+		{fileB, uidB, fileB + "\n"},
+		{linkOut, uidA, outside + "\n"},
+	} {
+		if got := statOwner(t, c.path); got.uid != c.uid || got.gid != c.uid || got.mode != 0o660 {
+			t.Errorf("%s is %d:%d %v, want %d:%d 0660", c.path, got.uid, got.gid, got.mode, c.uid, c.uid)
+		}
+		if b, err := os.ReadFile(c.path); err != nil || string(b) != c.want {
+			t.Errorf("%s holds %q (%v), want %q", c.path, b, err, c.want)
+		}
+	}
+	if sameFile(t, f.fileA, linkB) || sameFile(t, outside, linkOut) {
+		t.Fatal("a hard link survived the migration")
+	}
+	if got := statOwner(t, outside); got != (ownerMode{DefaultExecUID, DefaultExecGID, 0o664}) {
+		t.Fatalf("the outside file was changed: %+v", got)
+	}
+	if _, err := os.Lstat(leftover); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the leftover copy is still there: %v", err)
+	}
+	// Writing through one name no longer reaches the other.
+	if out := f.bash(f.taskA, "echo changed > notes.txt && echo ok"); !strings.Contains(out, "ok") {
+		t.Fatalf("task A's write: %s", out)
+	}
+	if b, _ := os.ReadFile(linkB); string(b) != f.fileA+"\n" {
+		t.Fatalf("task B's copy changed with A's file: %q", b)
+	}
+}
+
+// TestPerTaskMigrationRefusesForeignHardLinkAsRoot: a task name hard-linked to a
+// root-owned file outside the data directory cannot be re-owned nor copied (an
+// agent may not have been able to read it): the migration fails, the layout stays
+// shared and the file is untouched. Once the link is gone the migration runs.
+func TestPerTaskMigrationRefusesForeignHardLinkAsRoot(t *testing.T) {
+	f := newPerTaskFixture(t)
+	secret := filepath.Join(filepath.Dir(f.data), "root-secret.txt")
+	writeOwned(t, secret, 0, 0, 0o600)
+	link := filepath.Join(filepath.Dir(f.fileA), "secret-link.txt")
+	if err := os.Link(secret, link); err != nil {
+		t.Fatal(err)
+	}
+	iso, err := ResolveTaskIsolation(context.Background(), f.m.pg, f.isoOpts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.m.SetTaskIsolation(iso)
+	err = ApplyTaskLayout(context.Background(), f.m, f.priv, f.data)
+	if err == nil || !strings.Contains(err.Error(), "hard links") || !strings.Contains(err.Error(), "secret-link.txt") {
+		t.Fatalf("migration with a foreign hard link: %v", err)
+	}
+	if s, _ := f.m.pg.ExecLayout(); s.Set && s.Layout != string(execid.LayoutShared) {
+		t.Fatalf("layout recorded despite the refused hard link: %+v", s)
+	}
+	if f.m.PerTaskLayout() {
+		t.Fatal("per-task layout installed despite the refused hard link")
+	}
+	if got := statOwner(t, secret); got != (ownerMode{0, 0, 0o600}) || !sameFile(t, secret, link) {
+		t.Fatalf("the root file was changed: %+v", got)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	if s, _ := f.m.pg.ExecLayout(); s.Layout != string(execid.LayoutPerTask) {
+		t.Fatalf("layout after removing the link: %+v", s)
+	}
+}
+
 func TestPerTaskIdentitiesSeparateTasksAsRoot(t *testing.T) {
 	f := newPerTaskFixture(t)
 	f.start()
