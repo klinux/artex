@@ -299,6 +299,9 @@ func streamDisplayURL(reqMethod string, reqURL *url.URL, kind string) (method, d
 // is the request the client sent and rs (SSE only) the status and headers the
 // target sent, whatever the rules changed.
 func (t *Traffic) recordStreamStart(rq requestView, rs responseView, kind string, lines []rewrite.TraceLine) (string, error) {
+	if t.forwarding() {
+		return "", nil
+	}
 	now := time.Now()
 	id := t.newExchangeID(now)
 	method, display, tmpl, host, target := rq.method, "", "", "", ""

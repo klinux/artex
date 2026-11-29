@@ -307,6 +307,9 @@ type Traffic struct {
 	// gate decides the connections of attributed owners (gate.go); nil
 	// while isolation does not enforce.
 	gate atomic.Pointer[Gate]
+	// forwardOnly, when set and true, makes the proxy forward without
+	// intercepting TLS or recording (SetForwardOnly).
+	forwardOnly atomic.Pointer[func() bool]
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -377,7 +380,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
-		return !t.tunneling(hostOnly(req.Host))
+		return !t.forwarding() && !t.tunneling(hostOnly(req.Host))
 	})
 	// Client authentication (proxyauth.go): safe default until the caller
 	// applies its configuration with SetProxyAuth.
@@ -590,6 +593,30 @@ func (t *Traffic) ProxyAddr() string {
 		u.User = url.UserPassword(ProxyAuthUser, a.Password)
 	}
 	return u.String()
+}
+
+// SetForwardOnly installs the check that makes the proxy a plain forwarder:
+// while it reports true, CONNECT tunnels are not intercepted (the client sees
+// the target's own certificate, no CA is needed), and nothing is recorded or
+// rewritten. Per-task isolation uses it to keep agents on the local proxy
+// with capture off (design D8); gating and attribution still apply. nil
+// removes it.
+func (t *Traffic) SetForwardOnly(on func() bool) {
+	if on == nil {
+		t.forwardOnly.Store(nil)
+		return
+	}
+	t.forwardOnly.Store(&on)
+}
+
+func (t *Traffic) forwarding() bool {
+	if t == nil {
+		return false
+	}
+	if p := t.forwardOnly.Load(); p != nil {
+		return (*p)()
+	}
+	return false
 }
 
 // SetUpstreamProxy points every captured request at a global egress proxy
@@ -811,6 +838,9 @@ const unavailableMarker = "[original request unavailable]\n"
 // the background indexer (fts_queue.go). A failure rolls everything back, so
 // there is never a rewritten exchange without its trace.
 func (t *Traffic) recordViews(rq requestView, rs responseView, lines []rewrite.TraceLine) {
+	if t.forwarding() {
+		return
+	}
 	if job := t.writeViews(rq, rs, lines); job != nil {
 		t.ftsq.add(*job)
 	}
