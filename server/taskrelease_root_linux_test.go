@@ -374,3 +374,56 @@ func TestMountSweeperAsRoot(t *testing.T) {
 		t.Fatalf("sweep with a walk error: %v %v", clean, err)
 	}
 }
+
+// TestReleaseKeepsForeignEntriesAsRoot: a directory of A in /tmp holding a file
+// of B and one of root loses A's own file only; the directory, left non-empty,
+// quarantines the uid with its path. Once the foreign entries are gone the
+// start-up retry removes it and releases the uid.
+func TestReleaseKeepsForeignEntriesAsRoot(t *testing.T) {
+	f := newPerTaskFixture(t)
+	f.start()
+	r := f.releaseRoots()
+	ctx := context.Background()
+	uidA, uidB := f.uid(f.taskA), f.uid(f.taskB)
+	dir := filepath.Join(r.sysTmp, "a-dir")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(dir, int(uidA), int(uidA)); err != nil {
+		t.Fatal(err)
+	}
+	own := filepath.Join(dir, "own")
+	foreign := []string{filepath.Join(dir, "of-b"), filepath.Join(dir, "of-root")}
+	writeOwned(t, own, int(uidA), int(uidA), 0o600)
+	writeOwned(t, foreign[0], int(uidB), int(uidB), 0o600)
+	writeOwned(t, foreign[1], 0, 0, 0o600)
+
+	scopeA := db.TargetScopeRef{TaskID: f.taskA}
+	if err := f.m.releaseScopeIdentity(ctx, scopeA, "task deleted", nil); err == nil {
+		t.Fatal("release with foreign entries in a directory of A")
+	}
+	row := identityRow(t, f.m, uidA)
+	if row.State != db.ExecIdentityQuarantined || !strings.HasPrefix(row.Reason, "files: ") || !strings.Contains(row.Reason, dir+" (not removed: it holds entries of another owner)") {
+		t.Fatalf("row: %+v", row)
+	}
+	if exists(own) {
+		t.Error("A's own file in its directory was kept")
+	}
+	for _, p := range foreign {
+		if !exists(p) {
+			t.Errorf("foreign %s removed", p)
+		}
+	}
+	for _, p := range foreign {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.m.RunIdentityMaintenance(ctx)
+	if row := identityRow(t, f.m, uidA); row.State != db.ExecIdentityReleased {
+		t.Fatalf("row after the retry: %+v", row)
+	}
+	if exists(dir) {
+		t.Fatal("A's emptied directory was kept")
+	}
+}

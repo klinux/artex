@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -97,22 +96,32 @@ func FindOwned(ctx context.Context, w Walk, ids map[uint32]bool) ([]Owned, error
 			out = append(out, Owned{Path: path, UID: st.Uid, GID: st.Gid, Dir: st.Mode&unix.S_IFMT == unix.S_IFDIR})
 		}
 		return true, nil
-	})
+	}, nil)
 	return out, err
 }
 
-// RemoveOwned removes every inode of the walk owned by id (uid or gid): a
-// directory with everything it holds. Under the paths keep reports true for (the
-// data directory, whose files are handled by the layout) matching inodes are only
-// reported, in left. An inode that cannot be removed is reported in left with
-// its error. err is a failure of the walk itself.
+// RemoveOwned removes every inode of the walk owned by id (uid or gid), and
+// only those: ownership is checked at every level, so a directory of id is
+// emptied of id's entries only, and an entry of another owner inside it (a file
+// of another uid or of root, a hard link to a foreign inode, a mount point)
+// stays, which leaves the directory in place and reported in left. Under the
+// paths keep reports true for (the data directory, whose files are handled by
+// the layout) matching inodes are only reported, in left. An inode that cannot
+// be removed is reported in left with its error. err is a failure of the walk
+// itself.
 func RemoveOwned(ctx context.Context, w Walk, id uint32, keep func(path string) bool) (removed, left []Owned, err error) {
-	err = w.each(ctx, func(dir int, name, path string, st *unix.Stat_t) (bool, error) {
-		if st.Uid != id && st.Gid != id {
-			return true, nil
+	mine := func(st *unix.Stat_t) bool { return st.Uid == id || st.Gid == id }
+	owned := func(path string, st *unix.Stat_t) Owned {
+		return Owned{Path: path, UID: st.Uid, GID: st.Gid, Dir: st.Mode&unix.S_IFMT == unix.S_IFDIR}
+	}
+	// removable is whether a matching inode at path may be removed at all.
+	removable := func(dir int, path string) bool { return dir >= 0 && (keep == nil || !keep(path)) }
+	visit := func(dir int, name, path string, st *unix.Stat_t) (bool, error) {
+		if !mine(st) {
+			return true, nil // a foreign directory may still hold entries of id
 		}
-		o := Owned{Path: path, UID: st.Uid, GID: st.Gid, Dir: st.Mode&unix.S_IFMT == unix.S_IFDIR}
-		if dir < 0 || (keep != nil && keep(path)) {
+		o := owned(path, st)
+		if !removable(dir, path) {
 			// A walk root itself (a mount point) is never removed.
 			if dir < 0 {
 				o.Err = errors.New("a mount point is owned by the uid")
@@ -122,24 +131,98 @@ func RemoveOwned(ctx context.Context, w Walk, id uint32, keep func(path string) 
 			left = append(left, o)
 			return true, nil
 		}
-		if rerr := removeAt(dir, name, st.Dev); rerr != nil {
+		if o.Dir {
+			return true, nil // emptied of id's entries first, then removed in leave
+		}
+		if rerr := unlinkOwned(dir, name, st, mine); rerr != nil {
 			o.Err = rerr
 			left = append(left, o)
 			return false, nil
 		}
 		removed = append(removed, o)
 		return false, nil
-	})
+	}
+	leave := func(dir int, name, path string, st *unix.Stat_t) {
+		if !mine(st) || !removable(dir, path) {
+			return
+		}
+		o := owned(path, st)
+		if rerr := rmdirOwned(dir, name, st, mine); rerr != nil {
+			o.Err = rerr
+			left = append(left, o)
+			return
+		}
+		removed = append(removed, o)
+	}
+	err = w.each(ctx, visit, leave)
 	return removed, left, err
+}
+
+// errChanged is an entry replaced by another inode, or given to another owner,
+// between its look-up and its removal: it is left alone.
+var errChanged = errors.New("changed during the sweep: left alone")
+
+// sameOwned re-reads the entry name of dir, without following a symlink, and
+// reports whether it is still the inode st and still owned by the uid.
+func sameOwned(dir int, name string, st *unix.Stat_t, mine func(*unix.Stat_t) bool) (bool, error) {
+	var now unix.Stat_t
+	if err := unix.Fstatat(dir, name, &now, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return false, err
+	}
+	if now.Dev != st.Dev || now.Ino != st.Ino || !mine(&now) {
+		return false, errChanged
+	}
+	return true, nil
+}
+
+// unlinkOwned unlinks the non-directory entry name of dir if it is still the
+// inode st of the uid. A symlink is removed itself, never followed.
+func unlinkOwned(dir int, name string, st *unix.Stat_t, mine func(*unix.Stat_t) bool) error {
+	if _, err := sameOwned(dir, name, st, mine); err != nil {
+		if gone(err) {
+			return nil
+		}
+		return err
+	}
+	if err := unix.Unlinkat(dir, name, 0); err != nil && !gone(err) {
+		return err
+	}
+	return nil
+}
+
+// rmdirOwned removes the directory entry name of dir, already emptied of the
+// uid's entries, if it is still the inode st of the uid. A directory that is
+// not empty holds entries of another owner (or a mount point): it stays.
+func rmdirOwned(dir int, name string, st *unix.Stat_t, mine func(*unix.Stat_t) bool) error {
+	if _, err := sameOwned(dir, name, st, mine); err != nil {
+		if gone(err) {
+			return nil
+		}
+		return err
+	}
+	err := unix.Unlinkat(dir, name, unix.AT_REMOVEDIR)
+	switch {
+	case err == nil || gone(err):
+		return nil
+	case errors.Is(err, unix.ENOTEMPTY) || errors.Is(err, unix.EEXIST):
+		return errors.New("not removed: it holds entries of another owner")
+	case errors.Is(err, unix.EBUSY):
+		return errors.New("not removed: a mount point")
+	}
+	return err
 }
 
 // visitFn sees one inode: dir is the open parent (-1 for a walk root), name the
 // entry in it. It returns whether to descend into a directory.
 type visitFn func(dir int, name, path string, st *unix.Stat_t) (bool, error)
 
-func (w Walk) each(ctx context.Context, visit visitFn) error {
+// leaveFn sees a directory entered by the walk once everything in it was
+// visited, with its parent still open (dir -1 for a walk root).
+type leaveFn func(dir int, name, path string, st *unix.Stat_t)
+
+func (w Walk) each(ctx context.Context, visit visitFn, leave leaveFn) error {
 	for _, root := range w.Roots {
-		if err := w.walkRoot(ctx, root, visit); err != nil {
+		if err := w.walkRoot(ctx, root, visit, leave); err != nil {
 			return err
 		}
 	}
@@ -148,7 +231,7 @@ func (w Walk) each(ctx context.Context, visit visitFn) error {
 
 func gone(err error) bool { return errors.Is(err, unix.ENOENT) }
 
-func (w Walk) walkRoot(ctx context.Context, root string, visit visitFn) error {
+func (w Walk) walkRoot(ctx context.Context, root string, visit visitFn, leave leaveFn) error {
 	var st unix.Stat_t
 	if err := unix.Lstat(root, &st); err != nil {
 		if gone(err) {
@@ -167,13 +250,19 @@ func (w Walk) walkRoot(ctx context.Context, root string, visit visitFn) error {
 		}
 		return fmt.Errorf("open %s: %w", root, err)
 	}
-	return w.walkDir(ctx, fd, root, st.Dev, visit)
+	if err := w.walkDir(ctx, fd, root, st.Dev, visit, leave); err != nil {
+		return err
+	}
+	if leave != nil {
+		leave(-1, "", root, &st)
+	}
+	return nil
 }
 
 // walkDir walks the open directory fd (and closes it). Every entry is looked up
 // relative to its open parent without following a symlink, and only entries of
 // the same filesystem are entered.
-func (w Walk) walkDir(ctx context.Context, fd int, path string, dev uint64, visit visitFn) error {
+func (w Walk) walkDir(ctx context.Context, fd int, path string, dev uint64, visit visitFn, leave leaveFn) error {
 	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
 	names, err := f.Readdirnames(-1)
@@ -212,58 +301,12 @@ func (w Walk) walkDir(ctx context.Context, fd int, path string, dev uint64, visi
 			}
 			return fmt.Errorf("open %s: %w", child, err)
 		}
-		if err := w.walkDir(ctx, cfd, child, dev, visit); err != nil {
+		if err := w.walkDir(ctx, cfd, child, dev, visit, leave); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-// removeAt removes the entry name of the open directory dir; a directory is
-// emptied first, relative to its own descriptor, without following a symlink
-// and without leaving the filesystem dev.
-func removeAt(dir int, name string, dev uint64) error {
-	var st unix.Stat_t
-	if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		if gone(err) {
-			return nil
+		if leave != nil {
+			leave(fd, name, child, &st)
 		}
-		return err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		if err := unix.Unlinkat(dir, name, 0); err != nil && !gone(err) {
-			return err
-		}
-		return nil
-	}
-	if st.Dev != dev {
-		return fmt.Errorf("%s is another filesystem", name)
-	}
-	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		if gone(err) {
-			return nil
-		}
-		return err
-	}
-	f := os.NewFile(uintptr(fd), name)
-	names, err := f.Readdirnames(-1)
-	if err != nil {
-		f.Close()
-		return err
-	}
-	var errs []string
-	for _, n := range names {
-		if err := removeAt(fd, n, dev); err != nil {
-			errs = append(errs, n+": "+err.Error())
-		}
-	}
-	f.Close()
-	if len(errs) > 0 {
-		return fmt.Errorf("cannot empty it: %s", strings.Join(errs, "; "))
-	}
-	if err := unix.Unlinkat(dir, name, unix.AT_REMOVEDIR); err != nil && !gone(err) {
-		return err
 	}
 	return nil
 }

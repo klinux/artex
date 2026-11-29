@@ -71,7 +71,7 @@ func TestRemoveOwnedTree(t *testing.T) {
 		names = append(names, strings.TrimPrefix(r.Path, tree+"/"))
 	}
 	sort.Strings(names)
-	if strings.Join(names, " ") != "a link top" {
+	if strings.Join(names, " ") != "a a/b a/b/f link top" {
 		t.Fatalf("removed %v", names)
 	}
 	// The walk root (a mount point in production) and the kept tree are reported.
@@ -99,6 +99,105 @@ func TestRemoveOwnedTree(t *testing.T) {
 		if _, err := FindOwned(t.Context(), Walk{Roots: []string{tree}}, map[uint32]bool{me: true}); err == nil {
 			t.Fatal("unreadable directory passed the search")
 		}
+	}
+}
+
+// TestRemoveOwnedMixedOwnersAsRoot: a directory tree of uid A holding entries
+// of B and of root (a file, a directory of B with a file of A inside, a hard
+// link to a foreign inode, a symlink pointing elsewhere) loses A's inodes only.
+// The directories of A left non-empty by foreign entries stay and are reported.
+func TestRemoveOwnedMixedOwnersAsRoot(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	const a, b = 61001, 61002
+	base := t.TempDir()
+	tree := filepath.Join(base, "tree")
+	outside := filepath.Join(base, "outside")
+	p := func(parts ...string) string { return filepath.Join(append([]string{tree}, parts...)...) }
+	mk := func(path string, uid, gid int, dir bool) {
+		t.Helper()
+		var err error
+		if dir {
+			err = os.Mkdir(path, 0o755)
+		} else {
+			err = os.WriteFile(path, []byte("x"), 0o644)
+		}
+		if err == nil {
+			err = os.Lchown(path, uid, gid)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk(tree, 0, 0, true)
+	mk(outside, 0, 0, true)
+	mk(filepath.Join(outside, "victim"), 0, 0, false)
+	mk(filepath.Join(outside, "foreign"), b, b, false)
+	mk(p("adir"), a, a, true)
+	mk(p("adir", "bfile"), b, b, false)
+	mk(p("adir", "rootfile"), 0, 0, false)
+	mk(p("adir", "afile"), a, a, false)
+	mk(p("adir", "agid"), 0, a, false) // the uid's gid on root's file: the uid's
+	mk(p("adir", "asub"), a, a, true)
+	mk(p("adir", "asub", "bdir"), b, b, true)
+	mk(p("adir", "asub", "bdir", "afile"), a, a, false)
+	mk(p("adir", "asub", "bdir", "bfile"), b, b, false)
+	if err := os.Symlink(filepath.Join(outside, "victim"), p("adir", "asub", "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Lchown(p("adir", "asub", "link"), a, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(outside, "foreign"), p("adir", "hardlink")); err != nil {
+		t.Fatal(err)
+	}
+	mk(p("aonly"), a, a, true)
+	mk(p("aonly", "sub"), a, a, true)
+	mk(p("aonly", "sub", "f"), a, a, false)
+	mk(p("bdir"), b, b, true)
+	mk(p("bdir", "afile"), a, a, false)
+	if err := os.Chmod(p("adir", "asub"), 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, left, err := RemoveOwned(t.Context(), Walk{Roots: []string{tree}}, a, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel := func(list []Owned) string {
+		var names []string
+		for _, o := range list {
+			names = append(names, strings.TrimPrefix(o.Path, tree+"/"))
+		}
+		sort.Strings(names)
+		return strings.Join(names, " ")
+	}
+	if got, want := rel(removed), "adir/afile adir/agid adir/asub/bdir/afile adir/asub/link aonly aonly/sub aonly/sub/f bdir/afile"; got != want {
+		t.Fatalf("removed %q, want %q", got, want)
+	}
+	if got, want := rel(left), "adir adir/asub"; got != want {
+		t.Fatalf("left %q, want %q", got, want)
+	}
+	for _, o := range left {
+		if o.Err == nil || !strings.Contains(o.Err.Error(), "another owner") {
+			t.Fatalf("left %s without the reason: %v", o.Path, o.Err)
+		}
+	}
+	for _, keep := range []string{p("adir", "bfile"), p("adir", "rootfile"), p("adir", "hardlink"),
+		p("adir", "asub", "bdir", "bfile"), p("bdir"), filepath.Join(outside, "victim"), filepath.Join(outside, "foreign")} {
+		if _, err := os.Lstat(keep); err != nil {
+			t.Errorf("foreign %s removed: %v", keep, err)
+		}
+	}
+	var st unix.Stat_t
+	if err := unix.Stat(filepath.Join(outside, "foreign"), &st); err != nil || st.Nlink != 2 {
+		t.Fatalf("the foreign inode lost its link: %+v %v", st, err)
+	}
+	// Nothing of A is left but the two directories that hold foreign entries.
+	found, err := FindOwned(t.Context(), Walk{Roots: []string{tree}}, map[uint32]bool{a: true})
+	if err != nil || rel(found) != "adir adir/asub" {
+		t.Fatalf("inodes of A after: %q %v", rel(found), err)
 	}
 }
 
