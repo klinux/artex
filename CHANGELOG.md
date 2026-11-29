@@ -23,6 +23,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- **Target gate on by default for new tasks**: `target_gate` omitted from `POST /api/tasks` now means on (only an explicit `false` creates an ungated task), the column default for new rows is `true`, and the task form has a **Target approval gate** checkbox, checked by default. Existing tasks keep their stored value; orchestration children follow the gate of the task that spawns them. Conversations are unchanged (opt-in).
+- **`[hardening]` approval rules seeded by the application**: a new install starts with the five rules enabled and the `third-party-code-review` skill visible to the executor agents. An existing install without them gets them seeded disabled, and one that already applied them is not touched; the seed runs once (`intercept_hardening_rules_v1`). `hardening/apply-intercept-rules.sh` still enables them.
 - **egress-guard: OAST servers opt-in, gist removed**: `gist.githubusercontent.com` and bare `archive.org` (its S3 upload API) leave the base allowlist (`web.archive.org` stays), and the Interactsh/OAST servers move to `lists/oast-domains.txt`, loaded only with `EGRESS_ALLOW_OAST=1`. Without it, nuclei's out-of-band checks cannot call back.
 
 ### Fixed

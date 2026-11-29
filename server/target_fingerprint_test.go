@@ -153,7 +153,8 @@ func TestTargetFingerprintFactAndWarningsTableDriven(t *testing.T) {
 				targetURL = strings.Replace(targetURL, "http://", "http://alice:secret@", 1)
 			}
 
-			task, err := m.CreateTaskWithOptions("fp-"+tc.name, tc.goal+targetURL, db.TaskCreateOptions{})
+			gateOff := false // the target gate (on by default) is not under test here
+			task, err := m.CreateTaskWithOptions("fp-"+tc.name, tc.goal+targetURL, db.TaskCreateOptions{TargetGate: &gateOff})
 			if err != nil {
 				t.Fatal(err)
 			}

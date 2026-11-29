@@ -291,7 +291,7 @@ worker remains confined to the intent it claimed.
   construction (`["git","push"]` covers `git push --force`, but `git -C /repo push` matches
   nothing). Each approval records who decided: `human`, `rule`, `model` or `system`.
 - **Scope and target gate**: scope rows define the coverage denominator; assets outside the
-  declared scope are not explored. The target gate (off by default, API-only) can refuse
+  declared scope are not explored. The target gate (on by default for new tasks) can refuse
   destinations that were not approved.
 - **Budgets**: `ARTEX_TASK_BUDGET_TOKENS` / `ARTEX_TASK_BUDGET_TURNS` cap a whole task (planner and
   workers); `ARTEX_INTENT_BUDGET_TOKENS` / `ARTEX_INTENT_BUDGET_TURNS` cap one worker run. Near the
@@ -685,6 +685,21 @@ wrap-up reserve does not get another worker: only that reserve remains, and the 
 Chat, goal decomposition, and side questions are stored on the same task and are not counted.
 The per-worker average is not restored (usage rows have no run boundary), so the estimate starts
 from the defaults until a worker finishes in this process.
+
+**Target gate (on by default for new tasks)**: before a tool call reaches a target host that has
+not been approved, the agent waits for an operator decision under Intercept. New tasks are created
+with it on; turn it off per task with the **Target approval gate** checkbox in the task form, with
+`"target_gate": false` in `POST /api/tasks`, or mid-run with `PATCH /api/tasks/{id}`
+`{"target_gate": false}`. Tasks created before this default keep their stored value (off), and
+orchestration children follow the gate of the task that spawns them.
+
+**`[hardening]` approval rules (on for new installs)**: five intercept rules ask the operator before
+the agent downloads code from code/exploit hosts, runs `git clone`, installs a package, or pipes
+remote content into a shell, and deny reading the server keys or the DSN (see
+[hardening/README.md](hardening/README.md)). A new install seeds them enabled. An existing install
+that never applied them gets them seeded **disabled** (no silent behaviour change): enable them in
+Intercept, or run `./hardening/apply-intercept-rules.sh`. Rules already present are not touched.
+Disable or delete them in Intercept to turn them off; the seed runs once and never brings them back.
 
 **Common flags**: `./start.sh -addr :8787 -proxy :8788` (`-addr` frontend/API, `-proxy` traffic
 recording proxy).
