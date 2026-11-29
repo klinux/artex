@@ -744,6 +744,30 @@ func TestPerTaskRevertLayoutAsRoot(t *testing.T) {
 	if err := server.Release(); err != nil {
 		t.Fatal(err)
 	}
+	// An unfinished release (draining or quarantined) refuses the revert, which
+	// lists the uids and points to the retry; nothing changes.
+	stale := uidA + 50
+	if _, err := f.m.pg.Exec(`INSERT INTO exec_identities(uid,task_id,state,allocated_epoch,quarantined_at,state_reason) VALUES ($1,987654,'quarantined',$2,now(),'files: 1 inode(s) left')`, int64(stale), string(f.epoch)); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{db.ExecIdentityQuarantined, db.ExecIdentityDraining} {
+		if _, err := f.m.pg.Exec(`UPDATE exec_identities SET state=$1, draining_at=now() WHERE uid=$2`, state, int64(stale)); err != nil {
+			t.Fatal(err)
+		}
+		err := RevertTaskLayout(context.Background(), f.m.pg, execid.ModeOff, f.priv, f.data)
+		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("uid %d of task 987654 (%s", stale, state)) || !strings.Contains(err.Error(), "/api/isolation/identities/<uid>/retry") {
+			t.Fatalf("revert with a %s uid: %v", state, err)
+		}
+		if s, _ := f.m.pg.ExecLayout(); s.Layout != string(execid.LayoutPerTask) {
+			t.Fatalf("layout changed by a revert refused for a %s uid: %+v", state, s)
+		}
+		if row := identityRow(t, f.m, uidA); row.State != db.ExecIdentityActive {
+			t.Fatalf("uid A changed by a refused revert: %+v", row)
+		}
+	}
+	if _, err := f.m.pg.Exec(`UPDATE exec_identities SET state='released', released_epoch=$2 WHERE uid=$1`, int64(stale), string(f.epoch)); err != nil {
+		t.Fatal(err)
+	}
 	if err := RevertTaskLayout(context.Background(), f.m.pg, execid.ModeOff, f.priv, f.data); err != nil {
 		t.Fatal(err)
 	}

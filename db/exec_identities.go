@@ -403,9 +403,9 @@ func (d *DB) ExecIdentityByUID(ctx context.Context, uid uint32) (ExecIdentity, b
 // ReleaseAllExecIdentities marks every active uid released in epoch
 // (revert-layout). The rows stay, so none of those uids is handed out again
 // before the sweep of a later epoch proves it clean. It returns the uids. A
-// draining or quarantined uid is not released: draining ones become quarantined
-// (no release runs while revert-layout holds the instance lock) and stay so
-// until a start with the per-task layout retries them.
+// draining or quarantined uid is not released (revert-layout refuses to run
+// while there is one); draining ones become quarantined (no release runs while
+// revert-layout holds the instance lock).
 func (d *DB) ReleaseAllExecIdentities(ctx context.Context, epoch string) ([]uint32, error) {
 	if epoch == "" {
 		return nil, errors.New("exec identity release needs an epoch")
