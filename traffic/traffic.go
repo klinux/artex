@@ -304,6 +304,9 @@ type Traffic struct {
 	attributor atomic.Pointer[Attributor]
 	// clientAttrs holds the attribution of each live MITM client connection.
 	clientAttrs sync.Map // ClientConn.Id -> *clientAttr
+	// gate decides the connections of attributed owners (gate.go); nil
+	// while isolation does not enforce.
+	gate atomic.Pointer[Gate]
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -380,6 +383,9 @@ func Open(dir, addr string) (*Traffic, error) {
 	// applies its configuration with SetProxyAuth.
 	t.SetProxyAuth(ProxyAuth{Mode: ProxyAuthOn})
 	p.SetAuthProxy(t.authorize)
+	// Every direct upstream connection goes through the dial hook (gate.go):
+	// a plain dial until a Gate is installed.
+	p.SetUpstreamDialer(t.upstreamDial)
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
 	t.sweeping.Go(t.sweepSnapshots) // stops on t.closed; Close waits for it

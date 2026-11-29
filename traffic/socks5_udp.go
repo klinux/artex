@@ -160,6 +160,8 @@ func (s udpObserveSet) shouldObserve(dest string) bool {
 // TODO(P2b): the relay accepts datagrams from the client's IP; a datagram of
 // another uid on the same address could join the association. Check the
 // owner of the datagram's source socket (sock_diag, UDP) before pinning it.
+// With a Gate installed (gate.go), each datagram's destination is decided
+// for the owner.
 func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost string, reqPort int, attr Attribution, looked bool) {
 	// 1. Enforce max concurrent sessions before allocating UDP sockets.
 	select {
@@ -340,7 +342,7 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 
 			// Enforce per-datagram destination policy (target gate + egress governor)
 			// BEFORE forwarding. A denied destination drops that datagram cleanly.
-			dstUDPAddr, err := s.resolveAndPaceUDP4(assocCtx, targetAddr)
+			dstUDPAddr, err := s.resolveAndPaceUDP4(assocCtx, targetAddr, attr, looked)
 			if err != nil {
 				continue
 			}
@@ -447,11 +449,24 @@ func (s *socks5Server) acceptClientUDPSource(from *net.UDPAddr, expectedIP net.I
 	return (*pinned).IP.Equal(fromIP4) && (*pinned).Port == from.Port
 }
 
-func (s *socks5Server) resolveAndPaceUDP4(assocCtx context.Context, targetAddr string) (*net.UDPAddr, error) {
+func (s *socks5Server) resolveAndPaceUDP4(assocCtx context.Context, targetAddr string, attr Attribution, looked bool) (*net.UDPAddr, error) {
 	// 1. Target gate + fresh DNS resolution (IPv4).
 	resCtx, resCancel := context.WithTimeout(assocCtx, s.cfg.DialTimeout)
 	defer resCancel()
-	dstAddr, err := s.cfg.ResolveUDP4(resCtx, targetAddr)
+	var dstAddr *net.UDPAddr
+	var err error
+	if g := s.t.currentGate(); gates(g, attr, looked) {
+		var a Admission
+		if a, err = admitConn(resCtx, g, ConnSOCKSUDP, attr, looked, targetAddr, false); err == nil {
+			if a.UDP4 == nil {
+				err = errSOCKS5UDPBadDestination
+			} else {
+				dstAddr, err = a.UDP4()
+			}
+		}
+	} else {
+		dstAddr, err = s.cfg.ResolveUDP4(resCtx, targetAddr)
+	}
 	if err != nil {
 		return nil, err
 	}

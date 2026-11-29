@@ -334,7 +334,8 @@ func (s *transparentServer) handleConn(client net.Conn) {
 	// Task attribution (attribution.go). The client socket of a redirected
 	// connection is connected to the original destination, not to this
 	// listener, so that is the address its owner is looked up with.
-	// TODO(P2b): refuse an unknown or unattributed policed owner here.
+	// With a Gate installed (gate.go) the connection is decided for the
+	// owner in dialTarget.
 	var attr Attribution
 	var looked bool
 	if ip, ok := netip.AddrFromSlice(origIP.To4()); ok {
@@ -472,6 +473,13 @@ func (s *transparentServer) dialTarget(targetAddr string, attr Attribution, look
 	return egress.Do(egress.Current(), govCtx, targetURL, func() (net.Conn, error) {
 		dialCtx, dialCancel := context.WithTimeout(stopCtx, s.cfg.DialTimeout)
 		defer dialCancel()
+		if g := s.t.currentGate(); gates(g, attr, looked) {
+			a, err := admitConn(dialCtx, g, ConnTransparent, attr, looked, targetAddr, false)
+			if err != nil {
+				return nil, err
+			}
+			return a.dial(dialCtx, "tcp")
+		}
 		return s.cfg.DialContext(dialCtx, "tcp", targetAddr)
 	})
 }
