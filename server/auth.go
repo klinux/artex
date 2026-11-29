@@ -28,8 +28,20 @@ const (
 	jwtKeyFilename    = "jwt.key"
 	authPassKey       = "auth.password_hash"
 	authPwdVersionKey = "auth.password_version"
-	jwtTTL            = 7 * 24 * time.Hour
-	keyChars          = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	// jwtTTL is the lifetime of a console session (cookie and bearer alike).
+	// Short on purpose: the server keeps no session list, so a token stays valid
+	// until it expires or the password changes.
+	jwtTTL = 12 * time.Hour
+	// ingestTokenTTL is the lifetime of an ingest-scoped token (scopeIngest),
+	// the credential the browser extension sends. It can only add traffic, so
+	// it may outlive a session; a password change still revokes it.
+	ingestTokenTTL = 30 * 24 * time.Hour
+	// scopeIngest marks a token that requireAuth accepts only on
+	// POST /api/traffic/ingest. A session token has no scope.
+	scopeIngest = "ingest"
+	// sessionCookie is the HttpOnly cookie that carries the console session.
+	sessionCookie = "artex_token"
+	keyChars      = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
 	// The lower bound matches the setup page's frontend validation — validation that
 	// lives only in the frontend is as good as none: hitting the API directly bypasses
@@ -175,32 +187,46 @@ func samePath(a, b string) bool {
 // sessionClaims carries the password version the token was signed under.
 // Two changes in the same second get different versions, so a cutoff based on
 // the issued-at second cannot leave the older token valid.
+//
+// Scope is empty for a console session. A scoped token (scopeIngest) is not a
+// session: sessionOK rejects it, and requireAuth lets it reach only the one
+// route its scope names.
 type sessionClaims struct {
-	Pwd int64 `json:"pwd"`
+	Pwd   int64  `json:"pwd"`
+	Scope string `json:"scope,omitempty"`
 	jwt.RegisteredClaims
 }
 
-// signJWT issues a 7-day HS256 token for user ARTEX at password version 0.
+// signJWT issues a session token (jwtTTL) for user ARTEX at password version 0.
 func signJWT(key []byte) (string, error) {
 	return signJWTVersion(key, 0)
 }
 
-// signJWTVersion issues a 7-day HS256 token bound to a password version.
+// signJWTVersion issues a session token (jwtTTL) bound to a password version.
 func signJWTVersion(key []byte, version int64) (string, error) {
+	return signScopedJWT(key, version, "", jwtTTL)
+}
+
+// signScopedJWT issues an HS256 token with the given scope and lifetime, bound
+// to a password version.
+func signScopedJWT(key []byte, version int64, scope string, ttl time.Duration) (string, error) {
+	now := time.Now()
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, sessionClaims{
-		Pwd: version,
+		Pwd:   version,
+		Scope: scope,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   "ARTEX",
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
+			IssuedAt:  jwt.NewNumericDate(now),
 		},
 	}).SignedString(key)
 }
 
-// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
-// version 0 means no password change is stored yet, and any valid token is
-// accepted. A later version requires the token's pwd claim to equal it.
-func verifyJWT(tokenStr string, key []byte, version int64) bool {
+// parseJWT returns the claims of tokenStr when it is a valid, non-expired
+// HS256 token for the password version. version 0 means no password change
+// is stored yet, and any valid token is accepted. A later version requires
+// the token's pwd claim to equal it.
+func parseJWT(tokenStr string, key []byte, version int64) (*sessionClaims, bool) {
 	claims := &sessionClaims{}
 	t, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
@@ -209,22 +235,76 @@ func verifyJWT(tokenStr string, key []byte, version int64) bool {
 		return key, nil
 	})
 	if err != nil || !t.Valid {
-		return false
+		return nil, false
 	}
 	if version > 0 && claims.Pwd != version {
-		return false
+		return nil, false
 	}
-	return true
+	return claims, true
 }
 
-// sessionOK reports whether token is still a session for the password version
-// this process has loaded. A failed version read rejects every token until
-// login reads the counter again.
-func (s *Server) sessionOK(token string) bool {
+// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token of
+// any scope for the password version (see parseJWT).
+func verifyJWT(tokenStr string, key []byte, version int64) bool {
+	_, ok := parseJWT(tokenStr, key, version)
+	return ok
+}
+
+// tokenClaims parses token against the password version this process has
+// loaded. A failed version read rejects every token until login reads the
+// counter again.
+func (s *Server) tokenClaims(token string) (*sessionClaims, bool) {
 	if s.pwdState.Load() == pwdUnreadable {
-		return false
+		return nil, false
 	}
-	return verifyJWT(token, s.jwtKey, s.pwdVersion.Load())
+	return parseJWT(token, s.jwtKey, s.pwdVersion.Load())
+}
+
+// sessionOK reports whether token is still a console session: valid for the
+// loaded password version and without a scope. A scoped token is never a
+// session, so every handler that checks sessionOK refuses it.
+func (s *Server) sessionOK(token string) bool {
+	c, ok := s.tokenClaims(token)
+	return ok && c.Scope == ""
+}
+
+// scopeAllows reports whether a token of the given non-empty scope may make
+// request r. The ingest scope allows only POST /api/traffic/ingest.
+func scopeAllows(scope string, r *http.Request) bool {
+	return scope == scopeIngest && r.Method == http.MethodPost && r.URL.Path == "/api/traffic/ingest"
+}
+
+// setSessionCookie hands tok to the browser as an HttpOnly cookie, so no
+// script on the console (including injected script rendering hostile target
+// data) can read the session. SameSite=Strict: the console never needs the
+// cookie on a request another site starts; pages are served without it and
+// load their data with same-origin fetches, which do carry it. Secure follows
+// how the request arrived (isHTTPS: TLS, or X-Forwarded-Proto from a trusted
+// proxy), so plain-HTTP localhost keeps working.
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, tok string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    tok,
+		Path:     "/",
+		MaxAge:   int(jwtTTL / time.Second),
+		HttpOnly: true,
+		Secure:   s.isHTTPS(r),
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// clearSessionCookie expires the session cookie with the attributes it was
+// set with.
+func (s *Server) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookie,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   s.isHTTPS(r),
+		SameSite: http.SameSiteStrictMode,
+	})
 }
 
 func (s *Server) passwordHashKey() string {
@@ -279,7 +359,7 @@ func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
 	}
-	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
+	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
 		return c.Value
 	}
 	return ""
@@ -292,7 +372,7 @@ func cookieAuthenticated(r *http.Request) bool {
 	if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
 		return false
 	}
-	c, err := r.Cookie("artex_token")
+	c, err := r.Cookie(sessionCookie)
 	return err == nil && c.Value != ""
 }
 
@@ -365,6 +445,8 @@ func isLoopbackHost(host string) bool {
 // A state-changing request whose session is the cookie must be same-origin
 // (see sameOrigin), so that a foreign page cannot act with the operator's
 // session. Requests that carry a bearer token, and GET and HEAD, are not checked.
+// A scoped token (see sessionClaims) passes only where scopeAllows says so,
+// and an invalid cookie is cleared so the browser stops sending it.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
@@ -377,8 +459,16 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			writeErr(w, 401, "Unauthorized")
 			return
 		}
-		if !s.sessionOK(tok) {
+		claims, ok := s.tokenClaims(tok)
+		if !ok {
+			if cookieAuthenticated(r) {
+				s.clearSessionCookie(w, r)
+			}
 			writeErr(w, 401, "token is invalid or expired")
+			return
+		}
+		if claims.Scope != "" && !scopeAllows(claims.Scope, r) {
+			writeErr(w, 403, "this token is scoped to "+claims.Scope+" and cannot call this endpoint")
 			return
 		}
 		switch r.Method {
@@ -561,6 +651,9 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "token generation failed")
 		return
 	}
+	// The cookie is the browser's session; the body keeps the token for
+	// bearer clients (scripts, curl). The web UI ignores it.
+	s.setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
 
@@ -625,6 +718,14 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	s.passwordChangeReset(r)
 	s.applyPasswordVersion(version)
+	// Every token from before the change is now revoked, including this
+	// request's. A browser session gets a fresh cookie so the operator who
+	// changed the password stays signed in; bearer callers log in again.
+	if cookieAuthenticated(r) {
+		if tok, err := signJWTVersion(s.jwtKey, version); err == nil {
+			s.setSessionCookie(w, r, tok)
+		}
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -707,5 +808,61 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 		writeErr(w, 500, "token generation failed")
 		return
 	}
+	// The cookie is the browser's session; the body keeps the token for
+	// bearer clients (scripts, curl). The web UI ignores it.
+	s.setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"token": tok})
+}
+
+// POST /api/auth/logout — expires the session cookie. It needs no valid token
+// (an expired or revoked cookie must still be clearable), and a forged request
+// can do no more than log the operator out. The token itself is not revoked:
+// it never left the HttpOnly cookie, and it expires with jwtTTL.
+func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
+	s.clearSessionCookie(w, r)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// GET /api/auth/session — tells the web UI whether the request carries a
+// valid console session, since the UI cannot read the HttpOnly cookie. Always
+// 200: a 401 would make the UI treat the check itself as an expired session.
+// An invalid cookie is cleared.
+func (s *Server) authSession(w http.ResponseWriter, r *http.Request) {
+	tok := extractToken(r)
+	c, ok := s.tokenClaims(tok)
+	if !ok || c.Scope != "" {
+		if cookieAuthenticated(r) {
+			s.clearSessionCookie(w, r)
+		}
+		writeJSON(w, 200, map[string]any{"authenticated": false})
+		return
+	}
+	out := map[string]any{"authenticated": true, "subject": c.Subject}
+	if c.ExpiresAt != nil {
+		out["expires_at"] = c.ExpiresAt.Unix()
+	}
+	writeJSON(w, 200, out)
+}
+
+// POST /api/traffic/ingest-token — mints an ingest-scoped token for the
+// browser extension, which cannot read the HttpOnly session cookie. The token
+// is good only for POST /api/traffic/ingest (scopeAllows), for ingestTokenTTL,
+// and until the password changes. requireAuth has already checked the caller's
+// session; a scoped token cannot reach this route.
+func (s *Server) mintIngestToken(w http.ResponseWriter, r *http.Request) {
+	if s.pwdState.Load() == pwdUnreadable {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	tok, err := signScopedJWT(s.jwtKey, s.pwdVersion.Load(), scopeIngest, ingestTokenTTL)
+	if err != nil {
+		writeErr(w, 500, "token generation failed")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, 200, map[string]any{
+		"token":      tok,
+		"scope":      scopeIngest,
+		"expires_at": time.Now().Add(ingestTokenTTL).Unix(),
+	})
 }
