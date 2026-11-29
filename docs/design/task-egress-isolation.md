@@ -202,7 +202,8 @@ Additional findings that shape the design:
   row, or the uid would look never used (migration `0020_exec_identities.sql`).
 - The range is validated at start-up: it must stay below 65534 (nobody and the
   16-bit map), above the system ids 0-999, and clear of the legacy executor uid
-  and gid; an active uid outside a changed range refuses the start.
+  and gid; a retained uid (active, draining or quarantined: each may still have
+  processes and files) outside a changed range refuses the start (P1c).
 
 **Reuse policy (D1): no reuse during the container's lifetime.** A uid's traces
 are not all enumerable. Files can sit in any writable mount (`<data>`, `/tmp`,
@@ -243,7 +244,10 @@ drops to the uid and calls `kill(-1, SIGKILL)` until `ESRCH` (kill -1 reaches
 exactly that uid's processes, forks included), then verifies no `/proc/<pid>`
 has that real, effective or saved uid; (3) cleanup (P1c: mandatory, verified,
 and a failure quarantines the uid; see "P1c status" in 5.11): remove SysV objects owned by the uid (`/proc/sysvipc/{shm,sem,msg}` +
-`IPC_RMID`), its `/dev/shm` entries and its files in `/tmp` and `/var/tmp`;
+`IPC_RMID`), and its inodes under the *disposable roots* only (`/tmp`,
+`/var/tmp`, `/dev/shm`, the mqueue mounts, and the uid's own home, temp and
+script directories); every other writable mount is scan-only, and an inode of
+the uid there quarantines the release instead of being deleted;
 (4) run dirs removed, or re-owned `root:root` on archive; (5) state `released`
 with the current epoch. A task that is merely paused keeps its uid.
 
@@ -525,7 +529,7 @@ leave their directories (`root:T 0750`, files `T:T`) unreadable to the agents.
 |---|---|---|
 | shared/off → audit or on | yes | one-time layout migration, then the new mode |
 | per-task: off ↔ audit ↔ on | yes, at restart | enforcement changes only; nothing is re-owned |
-| per-task → shared | only via `artex isolation revert-layout` | requires no running task; reaps all task uids, re-owns run dirs, spill, homes and profiles to the 10001 layout (`shareRunDirs`, `execpriv_unix.go:466`), clears `exec_identities`, sets `exec_layout=shared`; refuses while the flag is not `off` |
+| per-task → shared | only via `artex isolation revert-layout` | requires no running task and no draining or quarantined uid (P1c); reaps all task uids, re-owns run dirs, spill, homes and profiles to the 10001 layout (`shareRunDirs`, `execpriv_unix.go:466`), clears `exec_identities`, sets `exec_layout=shared`; refuses while the flag is not `off` |
 | per-task + older binary | no | an older binary does not know the layout: run `revert-layout` before a downgrade; the new binary records the layout version so the refusal is explicit |
 
 `on` refuses to start if the prerequisites in section 5.10 are missing.
@@ -618,9 +622,11 @@ allocation. Clarifications and deviations found while implementing:
   left outside the data directory.
 - Mutual exclusion of `revert-layout` and servers: a Postgres session-level
   advisory lock (key 7337741012) on a connection kept out of the pool. Every
-  server takes it *shared* at start-up, before the isolation state is read, and
-  holds it for its lifetime (several servers may share one database, as other
-  parts of ARTEX allow); `revert-layout` takes it *exclusively* with
+  server takes it at start-up, before the isolation state is read, and holds
+  it for its lifetime: *shared* only with the shared layout and isolation
+  `off` (several servers may share one database, as other parts of ARTEX
+  allow), *exclusively* otherwise (P1c, see "Several servers" below);
+  `revert-layout` takes it *exclusively* with
   `pg_try_advisory_lock` before anything else, so it fails fast with "a server
   is running against this database" while any server is up, and a server does
   not start while `revert-layout` runs. A lock file in the data directory was
@@ -677,11 +683,38 @@ never released.
   `exec-tmp/<uid>`, `exec-scripts/<uid>` removed; the scope's directories made
   root-only (`disownScope`, the P1b re-owner with its hard-link rules: a restore
   takes them over with a fresh uid); then one walk of every writable mount
-  removes every inode owned by the uid or its gid (a directory with all it
-  holds; relative to open parents, no symlink followed, no filesystem crossed).
-  Inside the data directory nothing is removed by that walk: an inode of the
-  uid left there (outside the dirs above) fails the step, as does anything not
-  removable. (6) `released` with the epoch.
+  applies the destructive policy below. (6) `released` with the epoch.
+- Destructive policy (owner review of PR #17). The release deletes only under
+  roots that are explicitly disposable and controlled by ARTEX; the list is
+  `execid.DisposablePaths` plus the mqueue mounts (`execid.DisposableRoots`):
+  - `exec-homes/<uid>`, `exec-tmp/<uid>`, `exec-scripts/<uid>` of the data
+    directory: made by ARTEX for that uid alone (`<uid> 0700`, `<uid> 0700`,
+    `root:<uid> 0750` under root-owned parents), so only the uid and the server
+    can have put anything there; removed whole.
+  - `/tmp` and `/var/tmp`: the world-writable sticky scratch directories of the
+    container, where any uid can leave files and nothing of the operator is
+    kept.
+  - `/dev/shm`: the tmpfs of POSIX shared memory, volatile scratch.
+  - every writable `mqueue` mount: POSIX message queues are files of their
+    creator there, kernel objects rather than data.
+
+  `/tmp`, `/var/tmp` and `/dev/shm` count only when the filesystem holding them
+  (their own mount, or the mount they lie in) is the container's root
+  filesystem or a writable tmpfs: a `/tmp` bind-mounted from a host or operator
+  volume, or `/var/tmp` on a volume mounted at `/var`, is an operator mount and
+  so scan-only. A disposable root itself is never removed, only what it holds.
+  Under them only inodes owned by the uid or its gid are removed, ownership
+  checked at every level (relative to open parents, `AT_SYMLINK_NOFOLLOW`, no
+  filesystem crossed, each entry re-read before its unlink): a file of another
+  uid or of root inside a directory of the uid, a hard link to a foreign inode,
+  a mount point, all stay, and a directory of the uid left non-empty by them is
+  not removed and fails the step with its path. Every *other* writable mount
+  (the data directory, `skills`, the keys, any operator or unknown volume, the
+  rest of the writable layer) is *scan-only*: an inode of the uid or its gid
+  there fails the step, naming the path, and is neither deleted (that would
+  hide the incident) nor chowned to root (that would legitimise content
+  nobody approved; owner's decision for `skills`). The operator reviews it,
+  deals with it, and retries.
 - Refusals. `EnsureTaskIdentity` refuses a releasing scope (in-process) and a
   draining or quarantined one (`ExecIdentityHeldError`, from the allocation
   itself), and `TaskIdentity` returns no uid for them, so every admission path
@@ -697,6 +730,20 @@ never released.
   or archive that fails after step 1 (agents still running past the drain
   timeout, a database error) quarantines the uid with the cause: a retried
   delete or archive takes it over (quarantined → draining).
+- Range change. A start whose `ARTEX_TASK_UID_RANGE` would leave a retained
+  uid (active, draining or quarantined) outside it is refused, listing the uids
+  and their states: a draining or quarantined uid is a release not finished and
+  may still have processes, which the firewall of the new range would not
+  police.
+- Several servers. The release only reaches the local PID namespace and
+  filesystem, so until servers coordinate a server holds the instance lock
+  *exclusively* whenever the per-task layout is stored (an unknown layout
+  included) or the mode is `audit` or `on`: a second server, in any mode, fails
+  to start ("a server must be the only one on its database"), and so does a
+  per-task server next to running shared/off servers. With a shared lock the
+  layout is read again once held, and the lock retaken exclusively if a
+  per-task server migrated it in between. `revert-layout` still needs the lock
+  exclusively and so refuses while any server runs.
 - Quarantine visibility and retry. Logged with the reason; `GET
   /api/isolation/identities[?state=quarantined]` lists every uid with scope,
   state, reason, timestamps and attempts; `POST
@@ -723,9 +770,11 @@ never released.
   only. The terminal task states (`done`, `failed`, `timeout`) keep their uid:
   a finished task can be resumed or have goals reopened, and the uid is then
   needed for its files. Pausing keeps the uid, as before.
-- `revert-layout` reaps active, draining and quarantined uids, releases the
-  active ones and leaves the others quarantined (a draining one becomes
-  quarantined), for a later per-task start to retry.
+- `revert-layout` refuses while any uid is draining or quarantined, listing
+  each (uid, scope, state, reason) and pointing to the start-up retry and to
+  `POST /api/isolation/identities/{uid}/retry`: the rollback would leave those
+  releases unfinished with no per-task server to finish them. Otherwise it
+  reaps the active uids and releases them.
 - Norma output, without changing `third_party/norma`: around
   `agentcore.NewSession` the server makes `<TMPDIR>/norma` `root:root 0711`
   (anything an agent uid put at that path first is removed: the server writes
@@ -736,9 +785,8 @@ never released.
 - Not covered and left for P2/P3: step (1) of the release list above (close the
   network: `RenderTaskRemove`, connection registry, conntrack) does not exist
   yet; it goes between stop-and-join and the reap. Several servers sharing one
-  database are not supported by the release: the reap reaches only the local
-  PID namespace, and a server starting while another one drains a uid
-  quarantines that release (the retry then completes it). The walk of every
+  database with per-task isolation are refused at start (exclusive instance
+  lock, above) rather than coordinated. The walk of every
   writable mount runs at every release; on a large data volume that is slow
   (it runs in the background, the uid stays draining). The shared browser is
   not told when the reap kills its process (unchanged from P1b).
@@ -794,11 +842,17 @@ To add during implementation:
   process; a released uid is never re-allocated in the same epoch (also after
   many allocations); after a simulated new epoch, a uid with a file left in a
   writable mount (`/var/tmp`, the writable layer, the data volume) stays
-  `released` and one with none becomes `free`; best-effort cleanup removes the
-  uid's SysV shm/sem/msg and `/dev/shm` entries; exhaustion refuses new runs.
+  `released` and one with none becomes `free`; the release cleanup removes the
+  uid's SysV shm/sem/msg and its inodes under the disposable roots only (a
+  nested tree of mixed owners loses the uid's inodes only and quarantines), an
+  inode of the uid in skills, keys or an operator volume quarantines and stays
+  untouched; exhaustion refuses new runs; a narrowed range is refused while an
+  active, draining or quarantined uid lies outside it; a second server with
+  per-task isolation fails to start.
 - Rollback: shared → on migrates; on → off keeps identities and agents still
   read their run dirs; off → on restores enforcement without re-owning;
-  `revert-layout` refuses while a task runs or the flag is not off, and afterwards
+  `revert-layout` refuses while a task runs, a uid is draining or quarantined, or
+  the flag is not off, and afterwards
   `off` behaves exactly like today (existing isolation tests pass).
 - Root tests (`*_root_linux_test.go`, existing pattern): per-task uid applied by the
   bash shim, drop shim, custom tool, MCP, browser; file tools refuse another

@@ -1095,7 +1095,8 @@ func refuseUnfinishedReleases(rows []pgdb.ExecIdentity) error {
 // interrupted run is simply run again.
 //
 // It holds the instance lock exclusively for its whole run, so it refuses to run
-// while a server holds the lock (every server does, shared, for its lifetime).
+// while a server holds the lock (every server does for its lifetime: shared
+// with the shared layout and isolation off, exclusively otherwise).
 //
 // Deviation from the design, recorded there: the exec_identities rows are marked
 // released instead of deleted, so the uids keep the no-reuse guarantee of 5.1.
