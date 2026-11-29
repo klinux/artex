@@ -24,26 +24,44 @@ var diagSeq atomic.Uint32
 // NETLINK_SOCK_DIAG socket (one per lookup: no shared state between
 // concurrent lookups, and nothing stale to read from a previous one).
 func socketOwner(src, dst netip.AddrPort) (uint32, error) {
-	seq := diagSeq.Add(1)
-	req, err := encodeDiagRequest(src, dst, seq)
+	answers, err := diagLookup(src, dst, ipprotoTCP)
 	if err != nil {
 		return 0, err
 	}
+	return ownerFromAnswers(answers, src, dst)
+}
+
+// udpSocketOwner asks for the UDP socket a datagram relay -> client reaches.
+func udpSocketOwner(client, relay netip.AddrPort) (uint32, error) {
+	answers, err := diagLookup(relay, client, ipprotoUDP)
+	if err != nil {
+		return 0, err
+	}
+	return udpOwnerFromAnswers(answers, client, relay)
+}
+
+// diagLookup sends one exact sock_diag request and collects its answers.
+func diagLookup(src, dst netip.AddrPort, proto uint8) ([]diagAnswer, error) {
+	seq := diagSeq.Add(1)
+	req, err := encodeDiagRequestProto(src, dst, seq, proto)
+	if err != nil {
+		return nil, err
+	}
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_SOCK_DIAG)
 	if err != nil {
-		return 0, fmt.Errorf("sock_diag socket: %w", err)
+		return nil, fmt.Errorf("sock_diag socket: %w", err)
 	}
 	defer unix.Close(fd)
 	tv := unix.NsecToTimeval(diagTimeout.Nanoseconds())
 	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
-		return 0, fmt.Errorf("sock_diag timeout: %w", err)
+		return nil, fmt.Errorf("sock_diag timeout: %w", err)
 	}
 	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
-		return 0, fmt.Errorf("sock_diag bind: %w", err)
+		return nil, fmt.Errorf("sock_diag bind: %w", err)
 	}
 	kernel := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
 	if err := unix.Sendto(fd, req, 0, kernel); err != nil {
-		return 0, fmt.Errorf("sock_diag send: %w", err)
+		return nil, fmt.Errorf("sock_diag send: %w", err)
 	}
 	buf := make([]byte, 8192)
 	var answers []diagAnswer
@@ -53,7 +71,7 @@ func socketOwner(src, dst netip.AddrPort) (uint32, error) {
 			if errors.Is(err, unix.EINTR) {
 				continue
 			}
-			return 0, fmt.Errorf("sock_diag receive: %w", err)
+			return nil, fmt.Errorf("sock_diag receive: %w", err)
 		}
 		// Only the kernel (port id 0) answers; anything else is ignored.
 		if nl, ok := from.(*unix.SockaddrNetlink); !ok || nl.Pid != 0 {
@@ -61,14 +79,14 @@ func socketOwner(src, dst netip.AddrPort) (uint32, error) {
 		}
 		got, done, err := decodeDiagReply(buf[:n], seq)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
 		answers = append(answers, got...)
 		if done {
 			break
 		}
 	}
-	return ownerFromAnswers(answers, src, dst)
+	return answers, nil
 }
 
 func probeSocketOwner() error {
@@ -103,6 +121,27 @@ func probeSocketOwner() error {
 	}
 	if want := uint32(os.Geteuid()); uid != want {
 		return fmt.Errorf("socket owner probe: own socket reported as uid %d, want %d", uid, want)
+	}
+	return nil
+}
+
+func probeUDPSocketOwner() error {
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return fmt.Errorf("UDP socket owner probe: listen on loopback: %w", err)
+	}
+	defer relay.Close()
+	cl, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return fmt.Errorf("UDP socket owner probe: client socket: %w", err)
+	}
+	defer cl.Close()
+	uid, err := UDPSocketOwner(cl.LocalAddr().(*net.UDPAddr).AddrPort(), relay.LocalAddr().(*net.UDPAddr).AddrPort())
+	if err != nil {
+		return fmt.Errorf("UDP socket owner probe (NETLINK_SOCK_DIAG; is udp_diag available?): %w", err)
+	}
+	if want := uint32(os.Geteuid()); uid != want {
+		return fmt.Errorf("UDP socket owner probe: own socket reported as uid %d, want %d", uid, want)
 	}
 	return nil
 }

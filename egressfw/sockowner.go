@@ -35,6 +35,26 @@ func SocketOwner(peer, dst netip.AddrPort) (uint32, error) {
 	return socketOwner(peer, dst)
 }
 
+// UDPSocketOwner returns the owner uid of the UDP socket that sent a
+// datagram from client (the datagram's source address) to relay (a local UDP
+// socket of the caller). The kernel is asked which socket a datagram from
+// relay to client would be delivered to: the sender's socket, connected or
+// not (udp_diag, an exact lookup like SocketOwner's). It fails closed in the
+// same way: an answer whose local port is not the client's, or whose local
+// address is neither the client's nor the wildcard, whose peer is neither
+// the relay nor unset, an orphan, or several answers are errors.
+//
+// A UDP port can be shared with SO_REUSEADDR by sockets that all set it; the
+// kernel then names one of them. The SOCKS5 relay pins the source address of
+// an association, so a socket that joins a shared port of another uid is
+// only possible when the other socket opted into sharing it.
+func UDPSocketOwner(client, relay netip.AddrPort) (uint32, error) {
+	return udpSocketOwner(client, relay)
+}
+
+// ProbeUDPSocketOwner checks that UDPSocketOwner works here (udp_diag).
+func ProbeUDPSocketOwner() error { return probeUDPSocketOwner() }
+
 // ProbeSocketOwner checks that SocketOwner works here: it opens a loopback
 // connection and looks up its own client socket, which must be owned by the
 // calling process's uid. Start-up runs it once so a missing kernel facility
@@ -56,6 +76,7 @@ const (
 	afInet            = 2
 	afInet6           = 10
 	ipprotoTCP        = 6
+	ipprotoUDP        = 17
 	diagRequestLength = nlmsgHdrLen + inetDiagReqV2Len
 )
 
@@ -79,6 +100,13 @@ var clientStates = map[uint8]string{
 // once unmapped; an IPv4 pair is asked as AF_INET, which the kernel matches
 // against IPv4 sockets and dual-stack IPv6 sockets with v4-mapped addresses.
 func encodeDiagRequest(src, dst netip.AddrPort, seq uint32) ([]byte, error) {
+	return encodeDiagRequestProto(src, dst, seq, ipprotoTCP)
+}
+
+// encodeDiagRequestProto is encodeDiagRequest for protocol proto. For UDP the
+// kernel reads src as the source of a datagram and dst as its destination
+// (udp_dump_one); for TCP src is the socket's local address.
+func encodeDiagRequestProto(src, dst netip.AddrPort, seq uint32, proto uint8) ([]byte, error) {
 	src = netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
 	dst = netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
 	if !src.IsValid() || !dst.IsValid() {
@@ -102,7 +130,7 @@ func encodeDiagRequest(src, dst netip.AddrPort, seq uint32) ([]byte, error) {
 	if src.Addr().Is4() {
 		r[0] = afInet
 	}
-	r[1] = ipprotoTCP
+	r[1] = proto
 	r[2] = 0                        // idiag_ext: no attributes
 	r[3] = 0                        // pad
 	ne.PutUint32(r[4:], ^uint32(0)) // idiag_states: ignored by the exact lookup
@@ -246,6 +274,38 @@ func ownerFromAnswers(answers []diagAnswer, src, dst netip.AddrPort) (uint32, er
 		// A socket without an inode (orphaned, closed by its process) has no
 		// owner left to attribute.
 		return 0, fmt.Errorf("%w: the socket of %s -> %s has no inode (orphaned)", ErrNoSocket, src, dst)
+	}
+	return a.uid, nil
+}
+
+// UDP socket states as udp_diag reports them: TCP_ESTABLISHED for a connected
+// socket, TCP_CLOSE for an unconnected one.
+var udpStates = map[uint8]string{1: "ESTABLISHED", 7: "UNCONNECTED"}
+
+// udpOwnerFromAnswers applies the fail-closed rules to the answers of the
+// lookup of the socket of client that sent to relay.
+func udpOwnerFromAnswers(answers []diagAnswer, client, relay netip.AddrPort) (uint32, error) {
+	client = netip.AddrPortFrom(client.Addr().Unmap(), client.Port())
+	relay = netip.AddrPortFrom(relay.Addr().Unmap(), relay.Port())
+	switch len(answers) {
+	case 0:
+		return 0, ErrNoSocket
+	case 1:
+	default:
+		return 0, fmt.Errorf("sock_diag: %d UDP sockets answer %s", len(answers), client)
+	}
+	a := answers[0]
+	if a.src.Port() != client.Port() || (a.src.Addr() != client.Addr() && !a.src.Addr().IsUnspecified()) {
+		return 0, fmt.Errorf("%w: the kernel answered the UDP socket %s for %s", ErrNoSocket, a.src, client)
+	}
+	if a.dst.Port() != 0 && a.dst != relay {
+		return 0, fmt.Errorf("%w: the UDP socket %s is connected to %s, not %s", ErrNoSocket, client, a.dst, relay)
+	}
+	if _, ok := udpStates[a.state]; !ok {
+		return 0, fmt.Errorf("%w: the UDP socket %s is in state %d", ErrNoSocket, client, a.state)
+	}
+	if a.inode == 0 {
+		return 0, fmt.Errorf("%w: the UDP socket %s has no inode (orphaned)", ErrNoSocket, client)
 	}
 	return a.uid, nil
 }
