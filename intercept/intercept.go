@@ -719,7 +719,7 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 		return storeUnreadableDecision(), true
 	}
 	for _, r := range rules {
-		matched, unparsed := ruleMatch(r, toolName, input)
+		matched, unparsed := ruleMatchCall(r, toolName, input)
 		if matched || unparsed {
 			msg := r.Message
 			if msg == "" {
@@ -765,7 +765,7 @@ func (i *Interceptor) MatchBuiltin(toolName string, input []byte) (Decision, boo
 	if !loaded && i.db == nil {
 		return Decision{}, false
 	}
-	if !i.IsToolEnabled(toolName) {
+	if !i.IsCallEnabled(toolName, input) {
 		return Decision{}, false
 	}
 	rules, err := i.rules()
@@ -819,8 +819,38 @@ func (i *Interceptor) SetRulesForTest(rules []db.InterceptRule) {
 // ruleMatches is the conservative yes/no form of ruleMatch: a deny/ask argv rule
 // that could not be evaluated because the command did not parse counts as a match.
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {
-	matched, unparsed := ruleMatch(r, toolName, input)
+	matched, unparsed := ruleMatchCall(r, toolName, input)
 	return matched || unparsed
+}
+
+// ruleMatchCall is ruleMatch over both views of a call: as sent, and for an
+// ExecuteExtraTool wrapper also as the inner tool it runs (tool_name + params),
+// so a rule written against the inner tool name or its input still applies when
+// the tool is dispatched through the wrapper. A rule written against the
+// wrapper keeps matching.
+func ruleMatchCall(r compiledRule, toolName string, input []byte) (matched, unparsed bool) {
+	matched, unparsed = ruleMatch(r, toolName, input)
+	if matched {
+		return true, false
+	}
+	if inner, params, ok := UnwrapExtraTool(toolName, input); ok {
+		m, u := ruleMatch(r, inner, params)
+		if m {
+			return true, false
+		}
+		unparsed = unparsed || u
+	}
+	return false, unparsed
+}
+
+// IsCallEnabled reports whether a call enters the rule system: its tool is
+// enabled, or it is an ExecuteExtraTool wrapper whose inner tool is enabled.
+func (i *Interceptor) IsCallEnabled(toolName string, input []byte) bool {
+	if i.IsToolEnabled(toolName) {
+		return true
+	}
+	inner, _, ok := UnwrapExtraTool(toolName, input)
+	return ok && i.IsToolEnabled(inner)
 }
 
 // ruleMatch reports whether r matches the call. unparsed is set (with matched
