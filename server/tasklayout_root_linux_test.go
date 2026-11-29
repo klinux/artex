@@ -688,6 +688,23 @@ func TestPerTaskReapKillsOnlyOneUIDAsRoot(t *testing.T) {
 	}
 }
 
+// TestPerTaskUnverifiedReapKeepsUIDAsRoot: when /proc cannot be read after the
+// reap (here: permission denied on a status), the reap is not verified, so the
+// release fails and the uid stays active.
+func TestPerTaskUnverifiedReapKeepsUIDAsRoot(t *testing.T) {
+	f := newPerTaskFixture(t)
+	f.start()
+	uidA := f.uid(f.taskA)
+	withProc(t, fakeProc{names: []string{"20"}, errs: map[string]error{"20": syscall.EACCES}})
+	scope := db.TargetScopeRef{TaskID: f.taskA}
+	if err := f.m.releaseScopeIdentity(context.Background(), scope); err == nil || !strings.Contains(err.Error(), "verify the reap") {
+		t.Fatalf("release with an unreadable /proc: %v", err)
+	}
+	if uid, ok, err := f.m.pg.ExecIdentityForScope(context.Background(), scope); err != nil || !ok || uid != uidA {
+		t.Fatalf("uid after an unverified reap: %d %v %v, want %d still active", uid, ok, err, uidA)
+	}
+}
+
 func TestPerTaskRevertLayoutAsRoot(t *testing.T) {
 	f := newPerTaskFixture(t)
 	f.start()

@@ -3,7 +3,6 @@
 package server
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -937,7 +936,10 @@ func runReapShim(args []string) {
 		}
 		live, err := processesOfUID(uint32(uid))
 		if err != nil {
-			shimFail(err)
+			// The dropped uid may not read every status (hidepid): leave the
+			// verdict to the server, which checks /proc as root after this exit
+			// and runs the reap again while a process is left.
+			os.Exit(0)
 		}
 		if len(live) == 0 || (len(live) == 1 && live[0] == self) {
 			os.Exit(0)
@@ -947,23 +949,62 @@ func runReapShim(args []string) {
 	shimFail(fmt.Errorf("uid %d keeps creating processes", uid))
 }
 
+// procReader reads the process table for the reap verification; tests inject a
+// fake one.
+type procReader interface {
+	// Names lists the entries of /proc.
+	Names() ([]string, error)
+	// Status returns the whole of /proc/<pid>/status.
+	Status(pid string) ([]byte, error)
+}
+
+type osProc struct{}
+
+func (osProc) Names() ([]string, error) {
+	f, err := os.Open("/proc")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Readdirnames(-1)
+}
+
+func (osProc) Status(pid string) ([]byte, error) {
+	return os.ReadFile(filepath.Join("/proc", pid, "status"))
+}
+
+var procFS procReader = osProc{}
+
 // processesOfUID lists the live processes whose real, effective or saved uid is
 // uid. Zombies are not counted: they run nothing and hold no resource but their
 // pid until their parent reaps them.
+//
+// It fails closed: only a process that is gone (ENOENT, ESRCH: it exited between
+// the listing and the read) is skipped. Any other error (a permission error, an
+// I/O error) and a status without its Pid, State or full Uid line, or whose Pid is
+// not the directory's, is an error, so the reap counts as not verified and the uid
+// is not released.
 func processesOfUID(uid uint32) ([]int, error) {
-	entries, err := os.ReadDir("/proc")
+	names, err := procFS.Names()
 	if err != nil {
 		return nil, fmt.Errorf("no /proc to verify against: %w", err)
 	}
 	var out []int
-	for _, e := range entries {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil {
+	for _, name := range names {
+		pid, err := strconv.Atoi(name)
+		if err != nil || pid <= 0 || strconv.Itoa(pid) != name {
 			continue
 		}
-		match, err := procStatusUID(filepath.Join("/proc", e.Name(), "status"), uid)
-		if err != nil {
+		data, err := procFS.Status(name)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
 			continue // gone meanwhile
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read the status of pid %d: %w", pid, err)
+		}
+		match, err := procStatusUID(data, pid, uid)
+		if err != nil {
+			return nil, fmt.Errorf("status of pid %d: %w", pid, err)
 		}
 		if match {
 			out = append(out, pid)
@@ -972,36 +1013,45 @@ func processesOfUID(uid uint32) ([]int, error) {
 	return out, nil
 }
 
-func procStatusUID(path string, uid uint32) (bool, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	want := uidName(uid)
+// procStatusUID reports whether the /proc/<pid>/status content data is a live
+// process with uid as its real, effective or saved uid. data must carry the
+// process's Pid, its State and its four Uid fields.
+func procStatusUID(data []byte, pid int, uid uint32) (bool, error) {
 	var ids []string
-	state := ""
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := sc.Text()
+	state, gotPid := "", ""
+	seenState, seenUID := false, false
+	for _, line := range strings.Split(string(data), "\n") {
 		if v, ok := strings.CutPrefix(line, "State:"); ok {
-			state = strings.TrimSpace(v)
+			state, seenState = strings.TrimSpace(v), true
 		} else if v, ok := strings.CutPrefix(line, "Uid:"); ok {
-			ids = strings.Fields(v)
+			ids, seenUID = strings.Fields(v), true
+		} else if v, ok := strings.CutPrefix(line, "Pid:"); ok {
+			gotPid = strings.TrimSpace(v)
 		}
 	}
-	if err := sc.Err(); err != nil {
-		return false, err
+	if gotPid != strconv.Itoa(pid) {
+		return false, fmt.Errorf("Pid line %q does not match", gotPid)
+	}
+	if !seenState || state == "" {
+		return false, errors.New("no State line")
+	}
+	if !seenUID || len(ids) != 4 {
+		return false, fmt.Errorf("malformed Uid line %q", strings.Join(ids, " "))
+	}
+	want := uidName(uid)
+	match := false
+	for i, id := range ids {
+		if _, err := strconv.ParseUint(id, 10, 32); err != nil {
+			return false, fmt.Errorf("malformed Uid line %q", strings.Join(ids, " "))
+		}
+		if i < 3 && id == want {
+			match = true
+		}
 	}
 	if strings.HasPrefix(state, "Z") || strings.HasPrefix(state, "X") {
 		return false, nil
 	}
-	for i, id := range ids {
-		if i < 3 && id == want {
-			return true, nil
-		}
-	}
-	return false, nil
+	return match, nil
 }
 
 // RevertTaskLayout is `artex isolation revert-layout` (design 5.11): from the

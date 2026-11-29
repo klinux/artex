@@ -595,7 +595,12 @@ allocation. Clarifications and deviations found while implementing:
 - Release (P1b part): task delete, task archive and conversation delete reap the
   uid (`__artex-exec-reap`: drop to the uid, `kill(-1, SIGKILL)` until only
   zombies or nothing is left, then `/proc` is checked for a live process with that
-  real, effective or saved uid) and mark it released. If the reap cannot be
+  real, effective or saved uid) and mark it released. The `/proc` check fails
+  closed: only a process gone meanwhile (`ENOENT`, `ESRCH`) is skipped; a
+  permission or I/O error, or a status without its `Pid` (matching the
+  directory), `State` or four-field `Uid` line, makes the reap unverified (the
+  reap child, which may not read every status as the dropped uid, leaves that
+  verdict to the server's check as root). If the reap cannot be
   verified the uid stays active (bound to a gone scope, never reused). Completed
   tasks keep their uid: they can be resumed. The IPC, `/dev/shm` and temp cleanup
   and the writable-mount sweep are P1c.
