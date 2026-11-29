@@ -1020,7 +1020,57 @@ start-up still refuses.
   `socks5Server.dialTarget`, `resolveAndPaceUDP4` and
   `transparentServer.dialTarget` (registry entries keyed by
   `Attribution.Scope`); removing a recon source must close what it admitted
-  (`TODO(P2c)` in `server/recon_sources.go`). P3: the firewall, then `on`.
+  (`TODO(P2c-2)` in `server/recon_sources.go`). P3: the firewall, then `on`.
+
+P2c-1 status (implemented; `traffic/flows.go`, `traffic/gate.go`,
+`server/trafficgate.go`, `server/taskrelease.go`). The connection registry
+core and the coarse triggers.
+
+- Registry (`flowRegistry`): every admission of the gate gets a handle at the
+  decision, before anything is dialled: recording proxy CONNECT (intercepted
+  and passthrough) and plain HTTP, a destination decided at the dial hook or
+  the upstream proxy lookup, SOCKS5 CONNECT, each destination of a SOCKS5
+  UDP association, a transparent connection. Entry: scope, kind,
+  destination, opened at; it holds the client connection (for UDP the
+  association's close: control connection and relay sockets) and every
+  upstream connection the admission dials.
+- Pending admissions: `Admission.Dial` / `UDP4` check the handle and refuse
+  once it is revoked; a connection dialled while the revocation runs is
+  closed when attached; through the egress proxy (dialled by the library)
+  the upstream proxy lookup checks it; a UDP datagram is checked again after
+  its pacing. A decision in flight during a revocation is caught by the
+  scope's epoch (read before the gate is asked, compared at registration)
+  and refused.
+- Lifecycle: register (decision) -> attach (each dial) -> release (client
+  connection forgotten, relay or association ended) or revoke (closes all,
+  refuses every later dial). A keep-alive re-admission of the same
+  destination takes over the earlier handle's connections.
+- API: `Traffic.RevokeScope(scope, reason)`, `RevokeWhere(scope, predicate,
+  reason)` (bumps the scope's epoch: decisions in flight are refused even
+  when the predicate would not match them; fail closed), `Flows(scope)`.
+  Each revocation is logged with its reason.
+- Triggers wired (`Manager.revokeScopeFlows`): task paused, task terminal
+  (`SetTaskStatus`/`SetTaskStatusGuarded`), task deleted or archived and
+  conversation deleted (all through `beginScopeRelease`, right after the uid
+  is marked draining, before the work is stopped), and the uid release
+  (`releaseDrainingUID`, before the reap; also the retry path).
+- Tests: a rewritten host is decided by the gate (pins 0423ced); per path
+  (plain-HTTP keep-alive, intercepted and passthrough CONNECT, SOCKS5 TCP,
+  SOCKS5 UDP, transparent) an open flow is closed by its scope's
+  revocation, another scope's keeps working, a pending admission dials
+  nothing, the registry is empty afterwards; the release closes the scope's
+  flows while draining.
+- Left for P2c-2: the fine-grained triggers of 5.7.1 (pin revoked or
+  superseded with other IPs, exemption or recon source removed, block or
+  scope rule changed: re-check each entry) through `RevokeWhere`; for that
+  `FlowInfo` needs the pin or exemption that admitted the flow and the
+  upstream IPs (the gate's `Admission` must report them), and a reused
+  keep-alive upstream connection keeps the decision it was dialled for;
+  isolation turned off; the approval UI report of what was closed; the
+  direct-flow teardown (conntrack, `SOCK_DESTROY`) is P3. Residual: through
+  the egress proxy, an upstream connection the library dialled for a
+  separate-client request is not attached (it ends with the client
+  connection, which is closed).
 
 Before `on` (checklist; `isolationEnforcementAvailable` stays false until
 every item is done):
@@ -1029,7 +1079,8 @@ every item is done):
   covering pending admissions: the registry entry or a revocable generation
   exists from the gate's decision, so an admission that has not dialled yet
   (a trickled body, pacing, a client waiting out the revocation) cannot dial
-  after the revocation.
+  after the revocation. P2c-1 done (registry, pending admissions, scope
+  triggers); P2c-2 open (fine-grained triggers).
 - [ ] SOCKS5 UDP owner check without the `SO_REUSEADDR` ambiguity: enumerate
   every candidate socket bound to the datagram's source address and port
   and fail closed when there is more than one (or when their owners
