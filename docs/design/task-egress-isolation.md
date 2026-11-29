@@ -836,7 +836,10 @@ agent traffic is refused on it yet, except at the CDP proxy.
   reported again. No go-mitmproxy patch was needed for this:
   `ClientConn.Conn` exposes both addresses (the dial hook of D5 is still
   P2b). SOCKS5 CONNECT and UDP ASSOCIATE (the owner of the control
-  connection; each new destination of an association reported once) and the
+  connection; each new destination of an association reported once, from a
+  seen-set of 256 destinations; past that, every datagram to a destination
+  not in the set is reported, the audit log's rate limit folding the repeats,
+  so no forwarded datagram goes unobserved) and the
   transparent listener put the attribution in the dial / association context
   (`traffic.WithAttribution`). The transparent listener looks the owner up
   with the *original* destination: a redirected client socket is connected to

@@ -132,9 +132,29 @@ func (s *socks5Server) newUDPAssociationID(started time.Time) string {
 	return fmt.Sprintf("udpa-%d-%04d", started.UnixMilli(), n%10000)
 }
 
-// maxObservedUDPDests bounds the destinations of one association reported
-// to the attributor (each is reported once).
+// maxObservedUDPDests bounds the destinations of one association remembered
+// as already reported to the attributor.
 const maxObservedUDPDests = 256
+
+// udpObserveSet decides which datagrams of one association are reported to
+// the attributor. A destination is reported at its first datagram and then
+// remembered, up to maxObservedUDPDests destinations; once the set is full,
+// every datagram to a destination not in it is reported (the audit logger
+// folds the repeats), so no datagram ever goes unobserved while the memory
+// stays bounded.
+type udpObserveSet map[string]struct{}
+
+// shouldObserve reports whether a datagram to dest must be observed, and
+// remembers dest while there is room.
+func (s udpObserveSet) shouldObserve(dest string) bool {
+	if _, seen := s[dest]; seen {
+		return false
+	}
+	if len(s) < maxObservedUDPDests {
+		s[dest] = struct{}{}
+	}
+	return true
+}
 
 // The association belongs to the owner of its TCP control connection (attr).
 // TODO(P2b): the relay accepts datagrams from the client's IP; a datagram of
@@ -295,7 +315,7 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 	go func() {
 		defer wg.Done()
 		buf := make([]byte, DefaultSOCKS5UDPMaxDatagramSize)
-		observed := map[string]bool{} // destinations reported to the attributor
+		observed := udpObserveSet{} // destinations already reported to the attributor
 		for {
 			n, from, err := relayConn.ReadFromUDP(buf)
 			if err != nil {
@@ -314,8 +334,7 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 			// Copy payload before forwarding/recording so buf can be reused safely.
 			payloadCopy := append([]byte(nil), payload...)
 			targetAddr := net.JoinHostPort(dstHost, strconv.Itoa(dstPort))
-			if looked && !observed[targetAddr] && len(observed) < maxObservedUDPDests {
-				observed[targetAddr] = true
+			if looked && observed.shouldObserve(targetAddr) {
 				s.t.observe(ConnSOCKSUDP, targetAddr, attr, looked)
 			}
 
