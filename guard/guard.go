@@ -160,10 +160,10 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event, cmd string) h
 		}
 	}
 	scope, gated := g.gateScope(ctx)
-	rules := !g.targetOnly && g.interceptor != nil && g.interceptor.IsToolEnabled(ev.ToolName)
+	rules := !g.targetOnly && g.interceptor != nil && g.interceptor.IsCallEnabled(ev.ToolName, ev.Input)
 	// Persistence tools (custom tools, MCP servers, skills) always meet their built-in
 	// approval, in the target-only guard too; see intercept.MatchPersistence.
-	persist := g.interceptor != nil && intercept.IsPersistenceTool(ev.ToolName)
+	persist := g.interceptor != nil && intercept.IsPersistenceCall(ev.ToolName, ev.Input)
 	if !rules && !gated && !persist {
 		return hook.Result{}
 	}

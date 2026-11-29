@@ -18,7 +18,16 @@ var alwaysAllowDenylist = func() map[string]bool {
 	for _, group := range []string{
 		// interpreters and shells
 		"sh bash zsh dash ksh fish csh tcsh ash mksh rbash pwsh powershell python pypy ipython perl ruby irb " +
-			"node deno bun php lua luajit rscript tclsh wish expect awk gawk mawk nawk sed jshell osascript",
+			"node deno bun php lua luajit rscript tclsh wish expect awk gawk mawk nawk sed jshell osascript " +
+			"yash posh lksh oksh loksh rksh rzsh elvish nu xonsh ld.so",
+		// terminal multiplexers, job schedulers and editors with a command mode:
+		// run a command string or shell escape (tmux new 'cmd', at, ex -c '!cmd')
+		"tmux screen byobu dtach abduco at batch ed red ex view rvim rview gvim vimdiff",
+		// file writers: with free destination arguments they overwrite dotfiles,
+		// authorized_keys, cron or binaries on PATH
+		"cp mv tee ln install cpio patch",
+		// exploitation frameworks that run their own command/resource scripts
+		"msfconsole msfrpcd",
 		// launchers: run their arguments (or a flag's value) as a command
 		"env command builtin exec eval source . nohup timeout nice ionice stdbuf setsid chroot unshare nsenter " +
 			"systemd-run su sudo doas pkexec runuser setpriv sg watch busybox toybox xargs parallel make gmake " +
@@ -66,7 +75,76 @@ func argvProgramName(tok string) string {
 // ArgvAllowDenied reports whether an argv allow rule whose first token is
 // program is refused by the denylist.
 func ArgvAllowDenied(program string) bool {
-	return alwaysAllowDenylist[argvProgramName(program)]
+	name := argvProgramName(program)
+	return alwaysAllowDenylist[name] || isDynamicLoader(name)
+}
+
+// isDynamicLoader reports whether a normalised program name is the ELF dynamic
+// loader (/lib64/ld-linux-x86-64.so.2, /lib/ld-musl-x86_64.so.1, ld.so), which
+// runs any binary passed as its argument.
+func isDynamicLoader(name string) bool {
+	return name == "ld.so" || strings.HasPrefix(name, "ld-linux") || strings.HasPrefix(name, "ld-musl") ||
+		(strings.HasPrefix(name, "ld-") && strings.Contains(name, ".so"))
+}
+
+// argvAllowDangerousOptions lists, per program, the long options that turn an
+// otherwise allowable tool into a code runner: nmap NSE scripts (--script loads
+// Lua from any path; --datadir swaps the script directory) and sqlmap's OS /
+// file-write takeover and Python hooks. An argv allow rule for the program never
+// matches a call carrying one of them, so the call falls through to the
+// remaining rules and the judge.
+var argvAllowDangerousOptions = map[string][]string{
+	"nmap": {"script", "script-args", "script-args-file", "script-trace", "script-updatedb", "datadir", "servicedb", "versiondb"},
+	"sqlmap": {"os-shell", "os-cmd", "os-pwn", "os-smbrelay", "os-bof", "priv-esc", "file-write", "file-dest",
+		"eval", "tamper", "preprocess", "postprocess", "sql-shell", "sql-query", "sql-file", "reg-add", "reg-del", "shell"},
+}
+
+// argvAllowBenignOptions are real options that are also abbreviations of a
+// dangerous one (nmap --data / --version vs --datadir / --versiondb): an exact
+// match selects them, not the dangerous option.
+var argvAllowBenignOptions = map[string]map[string]bool{
+	"nmap": {"data": true, "version": true},
+}
+
+// argvAllowArgsDenied reports whether the argv of a call contains an option
+// that argvAllowDangerousOptions forbids for its program. Both programs accept
+// unambiguous abbreviations (nmap getopt_long_only also takes a single dash),
+// so a word that is a prefix (3+ characters) of a listed option also counts,
+// and a non-literal word that looks like an option is refused outright.
+func argvAllowArgsDenied(words []argvWord) bool {
+	if len(words) == 0 {
+		return false
+	}
+	prog := argvProgramName(words[0].Value)
+	opts := argvAllowDangerousOptions[prog]
+	if len(opts) == 0 {
+		return false
+	}
+	for _, w := range words[1:] {
+		if !strings.HasPrefix(w.Value, "-") {
+			if !w.Literal && w.Value != "" && strings.ContainsRune("*?[", rune(w.Value[0])) {
+				return true // a leading glob can expand to a file named like an option
+			}
+			continue
+		}
+		if !w.Literal {
+			return true
+		}
+		name := strings.TrimLeft(w.Value, "-")
+		if i := strings.IndexByte(name, '='); i >= 0 {
+			name = name[:i]
+		}
+		name = strings.ToLower(name)
+		if argvAllowBenignOptions[prog][name] {
+			continue
+		}
+		for _, opt := range opts {
+			if name == opt || (len(name) >= 3 && strings.HasPrefix(opt, name)) || strings.HasPrefix(name, opt) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // CheckArgvAllow returns the error shown when an allow rule (manual or from

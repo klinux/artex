@@ -2,6 +2,7 @@ package intercept
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -175,8 +176,6 @@ func TestArgvDenyAndAskCompoundAndWrapped(t *testing.T) {
 		{"eval opaque leading arg", "eval $CMD nmap"},
 		{"opaque command token", "$CMD -p 80 x"},
 		{"nested payload depth 4 exceeds limit", `bash -c "sh -c \"bash -c 'eval \\\"nmap -p 80 x\\\"'\""`},
-		{"unparsable single quote", "nmap 'unterminated"},
-		{"unparsable subst", "nmap $("},
 		{"empty command", ""},
 	}
 
@@ -256,11 +255,6 @@ func TestArgvCompoundMalformedInputDoesNotPanic(t *testing.T) {
 		[]byte(``),
 		[]byte(`not json`),
 		[]byte(`{}`),
-		bashInput(`nmap 'unterminated`),
-		bashInput(`nmap $(`),
-		bashInput(`if then fi; (( (`),
-		bashInput(`bash -c "unterminated`),
-		bashInput(`eval "((("`),
 	}
 	for _, action := range []string{"deny", "ask", "allow"} {
 		for _, in := range inputs {
@@ -268,6 +262,44 @@ func TestArgvCompoundMalformedInputDoesNotPanic(t *testing.T) {
 				t.Errorf("%s matched malformed input %q: %+v", action, string(in), dec)
 			}
 		}
+	}
+}
+
+// A Bash command that does not parse (top level or in a reached nested payload)
+// cannot be evaluated by a deny/ask argv rule. bash still runs the lines before a
+// syntax error ("nmap x\n'"), so the rule fails closed to ask instead of
+// missing. Allow rules never match it.
+func TestArgvUnparseableCommandFailsClosedToAsk(t *testing.T) {
+	cmds := []string{
+		"nmap 'unterminated",
+		"nmap $(",
+		"if then fi; (( (",
+		`bash -c "unterminated`,
+		`eval "((("`,
+		"rm -rf /tmp/x\n'",
+		`bash -c 'echo ok; (('`,
+	}
+	for _, action := range []string{"deny", "ask"} {
+		for _, cmd := range cmds {
+			dec, ok := matchSingleArgvRule(action, `["nmap"]`, "Bash", bashInput(cmd))
+			if !ok || dec.Action != "ask" || !strings.Contains(dec.Message, "could not be parsed") {
+				t.Errorf("%s [\"nmap\"] on unparseable %q: ok=%v %+v, want ask", action, cmd, ok, dec)
+			}
+		}
+	}
+	for _, cmd := range cmds {
+		if dec, ok := matchSingleArgvRule("allow", `["nmap"]`, "Bash", bashInput(cmd)); ok {
+			t.Errorf("allow matched unparseable %q: %+v", cmd, dec)
+		}
+	}
+	// A genuine match still wins with the rule's own action, even when another
+	// part of the command fails to parse.
+	if dec, ok := matchSingleArgvRule("deny", `["nmap"]`, "Bash", bashInput(`nmap -p 80 x; bash -c "(("`)); !ok || dec.Action != "deny" {
+		t.Errorf("genuine deny lost to the parse failure: ok=%v %+v", ok, dec)
+	}
+	// Parseable commands that do not match stay a miss.
+	if dec, ok := matchSingleArgvRule("deny", `["nmap"]`, "Bash", bashInput("echo 'nmap'")); ok {
+		t.Errorf("parseable non-match matched: %+v", dec)
 	}
 }
 

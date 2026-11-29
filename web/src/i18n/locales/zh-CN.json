@@ -2787,5 +2787,11 @@
   "The shared browser starts when an agent first uses a browser tool. Start it now to sign in to the target before a task runs.": "共享浏览器会在智能体首次使用浏览器工具时启动。现在启动它，可在任务运行前先登录目标。",
   "Start browser": "启动浏览器",
   "Click and type in the view. Agent browser tools are paused until you press Hand back.": "在视图中点击和输入。在您点击“交还”之前，智能体的浏览器工具会暂停。",
-  "Clicking or typing in the view takes control from the agent.": "在视图中点击或输入会从智能体手中接管控制。"
+  "Clicking or typing in the view takes control from the agent.": "在视图中点击或输入会从智能体手中接管控制。",
+  "Token generation failed: {error}": "令牌生成失败：{error}",
+  "Copy failed": "复制失败",
+  "Browser extension token": "浏览器插件令牌",
+  "Paste this token into the ARTEX Traffic Capture extension. It can only upload captured traffic (POST /api/traffic/ingest), is valid for 30 days, and is revoked when the password changes. It is shown once; generate a new one if you lose it.": "将此令牌粘贴到 ARTEX Traffic Capture 插件中。它只能上传捕获的流量（POST /api/traffic/ingest），有效期 30 天，修改密码后即被吊销。令牌只显示一次；丢失后请重新生成。",
+  "Generate extension token": "生成插件令牌",
+  "Expires {date}": "过期时间 {date}"
 }

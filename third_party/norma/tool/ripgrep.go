@@ -17,14 +17,22 @@ import (
 // implementation otherwise. Resolution runs once:
 //
 //  1. an `rg` already on PATH is used as-is;
-//  2. otherwise a best-effort `npm install -g @vscode/ripgrep` runs (npm is
-//     assumed present) and the installed binary is located;
-//  3. on any failure — no npm, install error, binary not found — the pure-Go
-//     grep is used, so search always works.
+//  2. otherwise, only when the host opted in with NORMA_RIPGREP_INSTALL=1, a
+//     best-effort `npm install -g @vscode/ripgrep@<ripgrepNpmVersion>` runs
+//     (pinned: an unpinned install would run whatever the registry serves
+//     today, postinstall script included) and the installed binary is located;
+//  3. otherwise, and on any failure — no npm, install error, binary not
+//     found — the pure-Go grep is used, so search always works.
 //
 // Env controls:
 //   - NORMA_DISABLE_RIPGREP=1     force the pure-Go implementation (also used by tests)
-//   - NORMA_RIPGREP_NO_INSTALL=1  use an existing rg but never auto-install
+//   - NORMA_RIPGREP_INSTALL=1     opt in to the npm auto-install when rg is missing
+//     (off by default; NORMA_RIPGREP_NO_INSTALL, its former opt-out, is still
+//     honored and wins)
+
+// ripgrepNpmVersion is the @vscode/ripgrep release the opt-in auto-install
+// pins.
+const ripgrepNpmVersion = "1.15.9"
 
 var (
 	rgOnce     sync.Once
@@ -32,7 +40,7 @@ var (
 )
 
 // RipgrepPath returns the resolved ripgrep binary path, or "" when the pure-Go
-// grep should be used. The heavy resolution (detect + optional npm install) runs
+// grep should be used. The heavy resolution (detect + opt-in npm install) runs
 // at most once per process.
 func RipgrepPath() string {
 	if os.Getenv("NORMA_DISABLE_RIPGREP") != "" {
@@ -51,17 +59,29 @@ func resolveRipgrep() string {
 	if p, err := exec.LookPath("rg"); err == nil {
 		return p
 	}
-	if os.Getenv("NORMA_RIPGREP_NO_INSTALL") != "" {
+	if !ripgrepInstallAllowed() {
 		return ""
 	}
 	return installRipgrepViaNpm()
+}
+
+// ripgrepInstallAllowed reports whether the npm auto-install was opted in to.
+func ripgrepInstallAllowed() bool {
+	if os.Getenv("NORMA_RIPGREP_NO_INSTALL") != "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("NORMA_RIPGREP_INSTALL"))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 func installRipgrepViaNpm() string {
 	if _, err := exec.LookPath("npm"); err != nil {
 		return "" // no npm → Go fallback
 	}
-	cmd := exec.Command("npm", "install", "-g", "@vscode/ripgrep")
+	cmd := exec.Command("npm", "install", "-g", "@vscode/ripgrep@"+ripgrepNpmVersion)
 	if err := cmd.Run(); err != nil {
 		return ""
 	}

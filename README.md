@@ -228,6 +228,12 @@ worker remains confined to the intent it claimed.
 
 - **Recording MITM proxy** (`:8788`) with a generated CA: every Bash/HTTP tool call is traced, and
   request/response evidence can be bound to a finding.
+  The proxy asks for Proxy-Authorization (Basic) from every client outside the container's loopback:
+  ARTEX passes a per-boot credential to its own agents and tools. To use it from a browser or tool on
+  the host, set `ARTEX_PROXY_PASSWORD` and configure `http://artex:<password>@127.0.0.1:8788` (any
+  user name). `ARTEX_PROXY_AUTH=strict` asks loopback clients too (the browser MCP and shared browser
+  then cannot use it), `off` restores the unauthenticated proxy — do not combine `off` with a
+  published or host-networked port 8788.
 - **Browser extension** (`extension/`) for authenticated targets: log in once (captcha, email OTP,
   2FA included), capture the session, and the requests/responses land in the same traffic store.
 
@@ -235,7 +241,10 @@ worker remains confined to the intent it claimed.
   <summary>Using the traffic capture extension</summary>
 
   - Load the unpacked extension from `extension/` (Chrome/Edge: Developer Mode → Load unpacked);
-  - In the popup, set your ARTEX URL and token, then press **Start capture** on the tab you are
+  - In ARTEX, open System → Settings → **Browser extension token** and press **Generate extension
+    token**. The token is shown once, can only call `POST /api/traffic/ingest`, is valid for 30 days,
+    and is revoked when the admin password changes;
+  - In the popup, set your ARTEX URL and that token, then press **Start capture** on the tab you are
     browsing;
   - Use the site normally; text requests/responses are batched to `POST /api/traffic/ingest`
     (authenticated). Binary bodies (images, fonts) are skipped, bodies are truncated at 256 KiB,

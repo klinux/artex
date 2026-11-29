@@ -104,6 +104,27 @@ func agentProcessEnv(p ExecPrivilege) []string {
 	return executorEnv(os.Environ(), nil)
 }
 
+// execKeepEnv returns base followed by extra. For an enabled drop it adds
+// envExecKeep naming extra's variables, so the drop shim keeps them when it
+// rebuilds the environment from the allowlist (a custom tool's session env and
+// TOOL_<NAME> parameters).
+func execKeepEnv(p ExecPrivilege, base, extra []string) []string {
+	env := append(append(make([]string, 0, len(base)+len(extra)+1), base...), extra...)
+	if !p.Enabled || len(extra) == 0 {
+		return env
+	}
+	seen := map[string]bool{}
+	names := make([]string, 0, len(extra))
+	for _, kv := range extra {
+		if name, _, ok := strings.Cut(kv, "="); ok && name != "" && name != envExecKeep && !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return append(env, envExecKeep+"="+strings.Join(names, ","))
+}
+
 // withExecKeep adds envExecKeep to the configured environment of an MCP stdio
 // server that runs as the executor, so the drop shim keeps those variables.
 func withExecKeep(p ExecPrivilege, env map[string]string) map[string]string {

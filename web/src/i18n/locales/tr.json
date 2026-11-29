@@ -2787,5 +2787,11 @@
   "The shared browser starts when an agent first uses a browser tool. Start it now to sign in to the target before a task runs.": "Paylaşılan tarayıcı, bir ajan ilk kez bir tarayıcı aracı kullandığında başlar. Bir görev çalışmadan önce hedefte oturum açmak için şimdi başlatın.",
   "Start browser": "Tarayıcıyı başlat",
   "Click and type in the view. Agent browser tools are paused until you press Hand back.": "Görünümde tıklayın ve yazın. Geri ver'e basana kadar ajanın tarayıcı araçları duraklatılır.",
-  "Clicking or typing in the view takes control from the agent.": "Görünümde tıklamak veya yazmak kontrolü ajandan alır."
+  "Clicking or typing in the view takes control from the agent.": "Görünümde tıklamak veya yazmak kontrolü ajandan alır.",
+  "Token generation failed: {error}": "Token oluşturulamadı: {error}",
+  "Copy failed": "Kopyalanamadı",
+  "Browser extension token": "Tarayıcı eklentisi tokenı",
+  "Paste this token into the ARTEX Traffic Capture extension. It can only upload captured traffic (POST /api/traffic/ingest), is valid for 30 days, and is revoked when the password changes. It is shown once; generate a new one if you lose it.": "Bu tokenı ARTEX Traffic Capture eklentisine yapıştırın. Yalnızca yakalanan trafiği yükleyebilir (POST /api/traffic/ingest), 30 gün geçerlidir ve parola değiştiğinde iptal edilir. Yalnızca bir kez gösterilir; kaybederseniz yenisini oluşturun.",
+  "Generate extension token": "Eklenti tokenı oluştur",
+  "Expires {date}": "Bitiş: {date}"
 }

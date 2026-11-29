@@ -112,6 +112,8 @@ Recon may only be declared complete when all of the following hold:
 | Verification | Use `wc -l`, `ls \| wc -l`; do not Read whole directories |
 | Regex first probes | Optional, ≤1 time, only on ≤50KB small chunks or HTML; official static results come from harvest |
 | reference | Recipes/templates/troubleshooting live in [reference.md](reference.md); do not inline the full text repeatedly |
+| TLS | The scripts **verify TLS certificates** by default (system store, or `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS`, which ARTEX points at its recording proxy CA). Only for a self-signed/internal target whose certificate fails: `harvest_static.py --insecure …`, `spider_mpa.py … --insecure`, `"insecure": true` in `config.json`, or `API_RECON_INSECURE=1` for all three. Say in the report that verification was off |
+| Credential replay | `runtime_harvest.js` attaches the `config.json` cookies and the page's credential headers (`Cookie`, `Authorization`, `X-API-Key`, CSRF/token headers) **only** to requests for the `baseUrl` host and the hosts in `"authHosts"` (exact name or `*.domain`). Other hosts matching `apiPattern` are replayed without them (`unauth: true` in `runtime_api.json`). Add an API host of the target (e.g. `api.target`) to `authHosts`; never a third party |
 
 ---
 
@@ -148,7 +150,7 @@ Fetch the entry HTML and **create `OUTDIR`** (do not modify the skill's `scripts
 - **MPA**: SSR + `<form>`, no endpoint bundle → after gate A:
 
 ```bash
-python3 recon/spider_mpa.py <BASE_URL> <OUTDIR> [--cookie "session=..."] [--max 300] [--depth 5] [--exclude "logout|delete|destroy"]
+python3 recon/spider_mpa.py <BASE_URL> <OUTDIR> [--cookie "session=..."] [--max 300] [--depth 5] [--exclude "logout|delete|destroy"] [--insecure]
 ```
 
 Produces `forms.txt`, `links.txt`, `api_inline.txt`. For an SPA, if forms ≈ 0 → switch to Phase 1.
@@ -160,7 +162,7 @@ Produces `forms.txt`, `links.txt`, `api_inline.txt`. For an SPA, if forms ≈ 0 
 Follow [Scripts and gates](#scripts-and-gates) · [Tooling and output constraints](#tooling-and-output-constraints).
 
 ```bash
-python3 recon/harvest_static.py <BASE_URL> <OUTDIR>
+python3 recon/harvest_static.py [--insecure] <BASE_URL> <OUTDIR>
 ```
 
 harvest: parse HTML scripts → webpack/Vite manifest → download all lazy chunks → produce `js/`, `api_static.txt`, `routes.txt`, `chunkmap.txt`.

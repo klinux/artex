@@ -19,12 +19,23 @@ import (
 // PaceUser is the user and password of the marker userinfo.
 const PaceUser = "artex-pace"
 
-// MarkProxyURL returns raw with the marker userinfo. raw is returned unchanged
-// when it does not parse or already carries a userinfo.
+// MarkProxyURL returns raw with the marker userinfo. The recording proxy checks
+// only the password of its credential (traffic/proxyauth.go), so a URL that
+// already carries user:password keeps the password and gets PaceUser as the
+// user. raw is returned unchanged when it does not parse, or carries a user
+// without a password.
 func MarkProxyURL(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.User != nil {
+	if err != nil || u.Host == "" {
 		return raw
+	}
+	if u.User != nil {
+		pw, ok := u.User.Password()
+		if !ok {
+			return raw
+		}
+		u.User = url.UserPassword(PaceUser, pw)
+		return u.String()
 	}
 	u.User = url.UserPassword(PaceUser, PaceUser)
 	return u.String()

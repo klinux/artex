@@ -276,6 +276,9 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// auth is the recording proxy's client authentication (proxyauth.go). Nil
+	// on the zero value, which authorizes every client.
+	auth atomic.Pointer[ProxyAuth]
 	// rewriteRules is the compiled snapshot of the rewrite rules, replaced as a
 	// whole by SetRewriteRules and applied by the sink (rewrite_flow.go).
 	rewriteRules atomic.Pointer[rewrite.Set]
@@ -368,6 +371,10 @@ func Open(dir, addr string) (*Traffic, error) {
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
 		return !t.tunneling(hostOnly(req.Host))
 	})
+	// Client authentication (proxyauth.go): safe default until the caller
+	// applies its configuration with SetProxyAuth.
+	t.SetProxyAuth(ProxyAuth{Mode: ProxyAuthOn})
+	p.SetAuthProxy(t.authorize)
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
 	t.sweeping.Go(t.sweepSnapshots) // stops on t.closed; Close waits for it
@@ -505,11 +512,18 @@ func hostOnly(hostport string) string {
 
 // ProxyAddr returns the address workers should set as HTTP(S)_PROXY. A bare
 // ":port" means "bind all interfaces" (legacy default), so map it to loopback.
+// While authentication is on it carries the proxy credential as userinfo, so
+// it must not be logged or shown as is: see RedactProxyURL.
 func (t *Traffic) ProxyAddr() string {
-	if strings.HasPrefix(t.addr, ":") {
-		return "http://127.0.0.1" + t.addr
+	host := t.addr
+	if strings.HasPrefix(host, ":") {
+		host = "127.0.0.1" + host
 	}
-	return "http://" + t.addr
+	u := url.URL{Scheme: "http", Host: host}
+	if a := t.auth.Load(); a != nil && a.Mode != ProxyAuthOff && a.Password != "" {
+		u.User = url.UserPassword(ProxyAuthUser, a.Password)
+	}
+	return u.String()
 }
 
 // SetUpstreamProxy points every captured request at a global egress proxy

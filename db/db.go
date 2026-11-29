@@ -361,6 +361,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		return fmt.Errorf("seed intercept rules v4: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -455,7 +458,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[built-in] Recursive force delete rm -rf",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`,
+			pattern:  rmRecursiveForcePattern,
 			action:   "deny",
 			message:  "Recursive force delete is forbidden (rm -rf / rm --recursive); it can permanently damage the system or the target machine environment",
 			priority: 100,
@@ -509,7 +512,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[built-in] Kill all processes",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `\bkill\s+-9\s+-1\b|\bkillall\s+-9\b`,
+			pattern:  killAllPattern,
 			action:   "deny",
 			message:  "kill -9 -1 or killall -9 is forbidden (kills all processes)",
 			priority: 100,
@@ -527,7 +530,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[built-in] Flush firewall rules",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `\biptables\s+(?:-F|--flush)\b|\bnft\s+flush\s+ruleset\b`,
+			pattern:  firewallFlushPattern,
 			action:   "deny",
 			message:  "Flushing firewall rules is forbidden (iptables -F / nft flush)",
 			priority: 100,
@@ -622,6 +625,43 @@ ON CONFLICT DO NOTHING`,
 		}
 	}
 	return d.SetSetting("intercept_default_rules_v1", "done")
+}
+
+// Hardened v1 patterns (v4). The original v1 regexes only matched one flag
+// spelling: rm needed r and f in the same cluster (rm -r -f, rm -R --force
+// slipped through), kill only -9 (not -KILL / -s 9), iptables only a -F right
+// after the program name (iptables -t nat -F slipped through). Tokens must start
+// after whitespace or a quote so file names like my-file are not read as flags.
+const (
+	rmRecursiveForcePattern = `(?i)\brm\b[^;&|]{0,120}?(?:[\s"']-[a-z]*(?:r[a-z]*f|f[a-z]*r)|--recursive|--no-preserve-root|[\s"']-[a-z]*r[a-z]*\b[^;&|]{0,80}?[\s"'](?:-[a-z]*f|--force)|[\s"'](?:-[a-z]*f[a-z]*|--force)\b[^;&|]{0,80}?[\s"']-[a-z]*r)`
+	killAllPattern          = `\bkill\s+(?:-9|-KILL|-SIGKILL|-s\s*(?:9|KILL|SIGKILL)|-n\s*9)\s+(?:--\s+)?-1\b|\bkillall\s+(?:-9|-KILL|-SIGKILL|-s\s*(?:9|KILL|SIGKILL))\b`
+	firewallFlushPattern    = `\bip6?tables(?:-legacy|-nft)?\b[^;&|\n]{0,80}?\s(?:-F|--flush)\b|\bnft\s+flush\s+ruleset\b`
+)
+
+// v1Pattern* are the original seeds, used only to upgrade untouched rows in v4.
+const (
+	v1RmRecursiveForcePattern = `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`
+	v1KillAllPattern          = `\bkill\s+-9\s+-1\b|\bkillall\s+-9\b`
+	v1FirewallFlushPattern    = `\biptables\s+(?:-F|--flush)\b|\bnft\s+flush\s+ruleset\b`
+)
+
+// seedDefaultInterceptRulesV4 upgrades the v1 rm/kill/iptables built-in rules to
+// the hardened patterns on DBs that already ran v1. Only rows whose pattern is
+// still the original seed are touched, so an operator's edit is never overwritten.
+func (d *DB) seedDefaultInterceptRulesV4() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
+		return nil
+	}
+	for _, u := range []struct{ name, old, new string }{
+		{"[built-in] Recursive force delete rm -rf", v1RmRecursiveForcePattern, rmRecursiveForcePattern},
+		{"[built-in] Kill all processes", v1KillAllPattern, killAllPattern},
+		{"[built-in] Flush firewall rules", v1FirewallFlushPattern, firewallFlushPattern},
+	} {
+		if _, err := d.Exec(`UPDATE intercept_rules SET pattern = $3 WHERE name = $1 AND pattern = $2`, u.name, u.old, u.new); err != nil {
+			return fmt.Errorf("rule %q: %w", u.name, err)
+		}
+	}
+	return d.SetSetting("intercept_default_rules_v4", "done")
 }
 
 // seedDefaultInterceptRulesV2 migrates the two safety patterns that used to be

@@ -26,13 +26,17 @@
  *   "stubs": [ {"match":"permission|menu|role", "body": { ...full-feature menu... }} ],
  *   "routes": ["/dashboard","/device", ...],   // from routes.txt or the forged menu
  *   "apiPattern": "/api/|/rest/|/graphql",      // what counts as an API call to record
+ *   "authHosts": ["api.target"],               // extra hosts (exact, or "*.target") that get the
+ *                                               // config cookies + the page's auth headers on replay;
+ *                                               // the baseUrl host always does, no other host ever does
+ *   "insecure": false,                          // true (or env API_RECON_INSECURE=1): skip TLS
+ *                                               // verification of the replayed requests
  *   "proxy": "http://127.0.0.1:8080",           // optional; also HTTP_PROXY / HTTPS_PROXY
  *   "waitUntil": "domcontentloaded",            // prefer over networkidle2 for large SPAs
  *   "routeTimeout": 12000,
  *   "waitMs": 1200, "perRouteMs": 900, "headless": true
  * }
  */
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 const fs = require('fs');
 const path = require('path');
 
@@ -58,8 +62,24 @@ function loadCfg(p) {
   c.respMax = c.respMax || 600;                       // truncation length for captured bodies
   c.proxy = c.proxy || process.env.HTTP_PROXY || process.env.HTTPS_PROXY || '';
   (c.stubs || []).forEach(s => s._re = new RegExp(s.match));
+  c.authHosts = (c.authHosts || []).map(h => String(h).toLowerCase());
+  c.insecure = c.insecure === true || /^(1|true|yes|on)$/i.test(process.env.API_RECON_INSECURE || '');
   return c;
 }
+
+// authHost reports whether a replayed request to url may carry the config
+// cookies and the page's credential headers: same host as baseUrl, or listed in
+// authHosts (exact name, or "*.domain" for its subdomains). Anything else (a
+// CDN, analytics, a third-party API that matches apiPattern) gets neither.
+function authHost(url, host, allowed) {
+  let h;
+  try { const p = new URL(url); if (p.protocol !== 'http:' && p.protocol !== 'https:') return false; h = p.hostname.toLowerCase(); }
+  catch (e) { return false; }
+  if (h === host.toLowerCase()) return true;
+  return allowed.some(a => a.startsWith('*.') ? h.endsWith(a.slice(1)) : h === a);
+}
+
+const CREDENTIAL_HEADERS = ['cookie', 'authorization', 'proxy-authorization', 'x-api-key', 'x-auth-token', 'x-access-token', 'x-csrf-token', 'x-xsrf-token'];
 
 function cookieValue(v) {
   if (typeof v === 'string' && v.startsWith('b64json:'))
@@ -90,6 +110,10 @@ function neutralize(txt, n) {
   const ws = [];            // {url,dir,data}  WebSocket frames
   const sse = new Set();    // SSE (text/event-stream) endpoints
 
+  if (cfg.insecure) {
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+    console.log('[!] TLS verification OFF for replayed requests (insecure)');
+  }
   if (cfg.proxy) {
     process.env.HTTP_PROXY = cfg.proxy;
     process.env.HTTPS_PROXY = cfg.proxy;
@@ -168,7 +192,13 @@ function neutralize(txt, n) {
     // forward real request, then rewrite the unauthorized code field
     try {
       const headers = Object.assign({}, req.headers());
-      if (cfg.cookies) headers.cookie = cfg.cookies.map(c => `${c.name}=${cookieValue(c.value)}`).join('; ');
+      if (authHost(u, host, cfg.authHosts)) {
+        if (cfg.cookies) headers.cookie = cfg.cookies.map(c => `${c.name}=${cookieValue(c.value)}`).join('; ');
+      } else {
+        // not the target: no config cookies, and the page's credential headers are dropped
+        for (const k of Object.keys(headers)) if (CREDENTIAL_HEADERS.includes(k.toLowerCase())) delete headers[k];
+        entry.unauth = true;
+      }
       const r = await fetch(u, { method: m, headers, body: (m !== 'GET' && m !== 'HEAD') ? req.postData() : undefined });
       const t = await r.text();
       if (cfg.captureResponses) { entry.resp = t.slice(0, cfg.respMax); entry.ct = r.headers.get('content-type') || ''; }

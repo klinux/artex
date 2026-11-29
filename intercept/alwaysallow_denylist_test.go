@@ -113,3 +113,67 @@ func TestArgvDenylistAtMatching(t *testing.T) {
 		t.Errorf("find: %+v %v, want the argv ask", dec, ok)
 	}
 }
+
+func TestArgvAllowDenylistRunnersAndWriters(t *testing.T) {
+	for _, prog := range []string{
+		"tmux", "screen", "at", "batch", "ed", "ex", "vim", "vi", "view", "rvim", "nohup", "setsid", "timeout",
+		"stdbuf", "nice", "ionice", "chroot", "unshare", "nsenter", "busybox", "cp", "/bin/cp", "mv", "tee", "ln",
+		"install", "dd", "sh", "dash", "zsh", "ksh", "ksh93", "mksh", "yash", "/lib64/ld-linux-x86-64.so.2",
+		"/lib/ld-linux-aarch64.so.1", "/lib/ld-musl-x86_64.so.1", "ld.so", "msfconsole",
+	} {
+		if !ArgvAllowDenied(prog) {
+			t.Errorf("%q is not denied", prog)
+		}
+		if CheckArgvAllow([]string{prog}) == nil {
+			t.Errorf("CheckArgvAllow(%q) accepted", prog)
+		}
+	}
+	for _, prog := range []string{"nmap", "sqlmap", "ldapsearch", "ld", "cpp", "ls"} {
+		if ArgvAllowDenied(prog) {
+			t.Errorf("%q is denied, want allowable", prog)
+		}
+	}
+}
+
+// An argv allow rule for nmap/sqlmap never covers the options that run code.
+func TestArgvAllowRefusesCodeRunningOptions(t *testing.T) {
+	argv := func(id int64, pattern string) db.InterceptRule {
+		return db.InterceptRule{ID: id, Name: "allow " + pattern, Enabled: true, Priority: -1000,
+			MatchTarget: "tool_input", MatchType: "argv", Pattern: pattern, Action: "allow"}
+	}
+	ic := New(nil)
+	ic.SetRulesForTest([]db.InterceptRule{argv(1, `["nmap"]`), argv(2, `["sqlmap"]`)})
+	blocked := []string{
+		"nmap --script /tmp/x.nse 10.0.0.1",
+		"nmap --script=http-title 10.0.0.1",
+		"nmap -script vuln 10.0.0.1",
+		"nmap --script-args a=b -sC t",
+		"nmap --datadir /tmp/evil -sC t",
+		"nmap --datad /tmp/evil -sC t",
+		"/usr/bin/nmap --SCRIPT x t",
+		`nmap "--scr"* t`,
+		"nmap * t",
+		"sqlmap -u http://t/?id=1 --os-shell",
+		"sqlmap -u http://t/?id=1 --os-cmd=id",
+		"sqlmap -u http://t/?id=1 --os-sh",
+		"sqlmap -u http://t/?id=1 --eval 'import os'",
+		"sqlmap -u http://t/?id=1 --tamper=/tmp/t.py",
+		"sqlmap -u http://t/?id=1 --file-write=/tmp/a --file-dest=/var/www/a.php",
+	}
+	for _, cmd := range blocked {
+		input, _ := json.Marshal(map[string]string{"command": cmd})
+		if dec, ok := ic.Match("Bash", input); ok {
+			t.Errorf("%q: allowed by %+v", cmd, dec)
+		}
+	}
+	allowed := []string{
+		"nmap -sV -p 80 10.0.0.1", "nmap -sC -A t", "nmap --data 0xdead t", "nmap --version",
+		"nmap --version-intensity 5 t", "sqlmap -u http://t/?id=1 --batch --dbs", "sqlmap -u http://t/?id=1 --os",
+	}
+	for _, cmd := range allowed {
+		input, _ := json.Marshal(map[string]string{"command": cmd})
+		if dec, ok := ic.Match("Bash", input); !ok || dec.Action != "allow" {
+			t.Errorf("%q: %+v %v, want the argv allow", cmd, dec, ok)
+		}
+	}
+}

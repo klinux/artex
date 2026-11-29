@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-harvest_static.py <BASE_URL> <OUTDIR>
+harvest_static.py [--insecure] <BASE_URL> <OUTDIR>
 
 Reference template — not a turnkey product. Adjust for the target site before running; common changes:
   - extract_endpoints regex (endpoint dialect)
@@ -14,12 +14,18 @@ Static SPA bundle harvester. Framework-agnostic; tuned for webpack + Vite.
      micro-frontend runtimes, each with its own publicPath.
   3. Extract API endpoints and route paths from all downloaded JS.
 
-Stdlib only. TLS verification is disabled (recon against self-signed/internal hosts).
+Stdlib only. TLS certificates are verified (system store, or SSL_CERT_FILE, which
+ARTEX points at its recording proxy CA). For a self-signed/internal host pass
+--insecure or set API_RECON_INSECURE=1 to skip verification.
 """
 import sys, os, re, ssl, json, urllib.request, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
-CTX = ssl.create_default_context(); CTX.check_hostname = False; CTX.verify_mode = ssl.CERT_NONE
+INSECURE = "--insecure" in sys.argv[1:] or os.environ.get("API_RECON_INSECURE", "").lower() in ("1", "true", "yes", "on")
+if "--insecure" in sys.argv: sys.argv = [a for a in sys.argv if a != "--insecure"]
+CTX = ssl.create_default_context()
+if INSECURE:
+    CTX.check_hostname = False; CTX.verify_mode = ssl.CERT_NONE
 UA = "Mozilla/5.0 (spa-api-recon)"
 
 def fetch(url, binary=False):
@@ -113,12 +119,12 @@ def extract_routes(js_text):
 # ---- main -------------------------------------------------------------------
 def main():
     if len(sys.argv) < 3:
-        print("usage: harvest_static.py <BASE_URL> <OUTDIR>"); sys.exit(1)
+        print("usage: harvest_static.py [--insecure] <BASE_URL> <OUTDIR>"); sys.exit(1)
     base, outdir = sys.argv[1], sys.argv[2]
     if not base.startswith("http"): base = "https://" + base
     jsdir = os.path.join(outdir, "js"); os.makedirs(jsdir, exist_ok=True)
 
-    print(f"[*] entry: {base}")
+    print(f"[*] entry: {base}" + ("  (TLS verification OFF: --insecure)" if INSECURE else ""))
     html, status = fetch(base)
     open(os.path.join(outdir, "index.html"), "w").write(html)
     origin = origin_of(base)

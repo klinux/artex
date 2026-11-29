@@ -10,8 +10,13 @@ export function useCurrentUser(): CurrentUser {
   const [user, setUser] = useState<CurrentUser>(FALLBACK);
 
   useEffect(() => {
-    const u = auth.getCurrentUser();
-    if (u) setUser(u);
+    let live = true;
+    void auth.currentUser().then((u) => {
+      if (live && u) setUser(u);
+    });
+    return () => {
+      live = false;
+    };
   }, []);
 
   return user;

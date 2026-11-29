@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-spider_mpa.py <BASE_URL> <OUTDIR> [--cookie "k=v; k2=v2"] [--max 200] [--depth 4]
+spider_mpa.py <BASE_URL> <OUTDIR> [--cookie "k=v; k2=v2"] [--max 200] [--depth 4] [--insecure]
 
 Reference template — not a turnkey product. Adjust --exclude, cookie, depth/max and other same-domain policies for the target before running.
 
@@ -13,12 +13,18 @@ the same origin and extracts:
   - api_inline.txt : url-ish strings found in inline <script> / onclick (fetch/ajax)
 
 Stdlib only. Same-origin, bounded, polite. Provide --cookie for an authed crawl.
+TLS certificates are verified (system store, or SSL_CERT_FILE, which ARTEX points
+at its recording proxy CA); --insecure or API_RECON_INSECURE=1 skips verification
+for a self-signed/internal host.
 """
 import sys, os, re, ssl, argparse, urllib.request, urllib.parse, time
 from html.parser import HTMLParser
 from collections import deque
 
-CTX = ssl.create_default_context(); CTX.check_hostname = False; CTX.verify_mode = ssl.CERT_NONE
+CTX = ssl.create_default_context()
+
+def set_insecure():
+    CTX.check_hostname = False; CTX.verify_mode = ssl.CERT_NONE
 UA = "Mozilla/5.0 (spa-api-recon spider)"
 SKIP_EXT = re.compile(r'\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf|pdf|zip|mp4|webp|js)(\?|$)', re.I)
 API_HINT = re.compile(r'/(?:api|rest|service|ajax|action|do|rpc|graphql|v\d|admin|backend)\b', re.I)
@@ -70,7 +76,11 @@ def main():
     ap.add_argument("--cookie", default=""); ap.add_argument("--max", type=int, default=200)
     ap.add_argument("--depth", type=int, default=4); ap.add_argument("--delay", type=float, default=0.1)
     ap.add_argument("--include", default=""); ap.add_argument("--exclude", default="logout|signout|delete|remove|destroy")
+    ap.add_argument("--insecure", action="store_true",
+                    help="skip TLS certificate verification (also API_RECON_INSECURE=1)")
     args = ap.parse_args()
+    if args.insecure or os.environ.get("API_RECON_INSECURE", "").lower() in ("1", "true", "yes", "on"):
+        set_insecure(); print("[!] TLS verification OFF (--insecure)", file=sys.stderr)
     base = args.base if args.base.startswith("http") else "https://" + args.base
     os.makedirs(args.outdir, exist_ok=True)
     origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlparse(base))

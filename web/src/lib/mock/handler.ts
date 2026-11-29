@@ -1060,6 +1060,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/auth/status") return { initialized: true };
   if (path === "/auth/login" || path === "/auth/init") return { token: "mock-demo" };
   if (path === "/auth/change-password") return { ok: true };
+  if (path === "/auth/session") return { authenticated: true, subject: "ARTEX" };
+  if (path === "/auth/logout") return undefined;
+  if (path === "/traffic/ingest-token") return { token: "mock-ingest-token", scope: "ingest", expires_at: 0 };
 
   // ── task cold archives ──
   if (path === "/task-archives" && m === "GET") {

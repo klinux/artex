@@ -66,9 +66,17 @@ access controls.
 
 ## 4. Key rotation
 
-- **`jwt.key`** — signing key for the 7-day HS256 session tokens. Replacing it
-  invalidates every existing session; all users must log in again. Existing key files
-  are never overwritten by startup (`loadOrCreateJWTKey`).
+- **`jwt.key`** — signing key for the HS256 tokens: 12-hour console sessions and the
+  30-day ingest-scoped tokens of the browser extension. Replacing it invalidates every
+  existing token; all users must log in again. Existing key files are never
+  overwritten by startup (`loadOrCreateJWTKey`).
+
+  The console keeps its session in an `HttpOnly; SameSite=Strict` cookie (`Secure`
+  when the request arrived over HTTPS, directly or via `X-Forwarded-Proto` from an
+  `ARTEX_TRUSTED_PROXIES` peer), so page script never sees it. `POST /api/auth/login`
+  still returns the token in its JSON body for bearer clients (scripts, `curl`).
+  `POST /api/auth/logout` expires the cookie; changing the password revokes every
+  token issued before the change.
 - **`secret.key`** (or `ARTEX_SECRET_KEY`) — AES-256-GCM key for API keys, MCP env,
   task credentials and captured auth headers. Startup never overwrites an existing key.
   If it changes, values sealed under the old key cannot be decrypted (the code returns

@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only token for every job unless a job asks for more.
+permissions:
+  contents: read
+
 jobs:
   # Which areas a pull request changes. Each job below runs only for its area;
   # pushes to main, and any failure of this job, run every job.
@@ -75,7 +79,9 @@ jobs:
           go-version-file: go.mod
       - name: gofmt
         run: |
-          files=$(gofmt -l $(git ls-files '*.go'))
+          # third_party/ is vendored as-is from its own repository (klinux/artex-norma);
+          # its formatting is checked there, not here.
+          files=$(gofmt -l $(git ls-files '*.go' ':!:third_party/**'))
           if [ -n "$files" ]; then echo "gofmt required:"; echo "$files"; exit 1; fi
       - run: go build ./...
       - run: go vet ./...
@@ -206,7 +212,8 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm ci
+      # No dependency install scripts on the runner (same as the Dockerfile).
+      - run: npm ci --ignore-scripts
       - run: npx tsc --noEmit
       - run: npm run test:polling
       - run: npm run test:replay
