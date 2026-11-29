@@ -96,6 +96,13 @@ jobs:
         # as rotating failures in the agent package). Serial package execution
         # keeps the database state deterministic.
         run: go test -p 1 ./...
+      - name: go-mitmproxy dial hook patch
+        # third_party/go-mitmproxy has its own go.mod, so ./... above leaves it
+        # out. Run the test of ARTEX's patch (the upstream dial hook) with the
+        # Go set up above; not ./...: upstream's own suite has a failure that
+        # predates the patch (x509 error text).
+        working-directory: third_party/go-mitmproxy
+        run: go test ./proxy -run '^TestUpstreamDialer$'
       - name: online index scripts
         # Apply and roll back scripts/sql on a database built here from
         # db/schema.sql and db/migrations. The job-level artextest database
@@ -167,6 +174,13 @@ jobs:
       # Same -p 1 reason as the pinned job: packages share the one postgres
       # service, so parallel package runs delete each other's rows.
       - run: go test -p 1 ./...
+      - name: go-mitmproxy dial hook patch
+        # third_party/go-mitmproxy has its own go.mod, so ./... above leaves it
+        # out. Run the test of ARTEX's patch (the upstream dial hook) with the
+        # Go set up above; not ./...: upstream's own suite has a failure that
+        # predates the patch (x509 error text).
+        working-directory: third_party/go-mitmproxy
+        run: go test ./proxy -run '^TestUpstreamDialer$'
 
   govulncheck:
     needs: changes
