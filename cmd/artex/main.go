@@ -248,13 +248,17 @@ func run() int {
 		log.Fatalf("open stores: %v", err)
 	}
 	defer mgr.Close()
-	// The instance lock, shared with any other server on this database, held
-	// until the process exits: `artex isolation revert-layout` takes it
-	// exclusively, so it cannot change the layout while a server allocates uids
-	// or starts agents, and a server does not start while it runs (design 5.11).
-	instanceLock, err := mgr.PG().HoldServerLock(ctx)
+	// The instance lock, held until the process exits (design 5.1, 5.11):
+	// `artex isolation revert-layout` takes it exclusively, so it cannot change
+	// the layout while a server allocates uids or starts agents, and a server
+	// does not start while it runs. A server takes it exclusively too once the
+	// per-task layout is stored or the mode is audit or on: a uid's release only
+	// reaches this server's processes and files, so no other server may share
+	// the database then. Shared (several servers) only with the shared layout and
+	// isolation off.
+	instanceLock, err := mgr.PG().HoldServerLockFor(ctx, isoMode)
 	if errors.Is(err, pgdb.ErrInstanceLockBusy) {
-		slog.Error("[isolation] `artex isolation revert-layout` is running against this database; start the server once it has finished")
+		slog.Error("[isolation] the server cannot start", "err", err)
 		return 1
 	}
 	if err != nil {
@@ -265,7 +269,7 @@ func run() int {
 	var instanceLockLost atomic.Bool
 	instanceLock.Keep(15*time.Second, func(err error) {
 		instanceLockLost.Store(true)
-		slog.Error("[isolation] the instance lock was lost to `artex isolation revert-layout`; shutting down", "err", err)
+		slog.Error("[isolation] the instance lock was lost to another server or to `artex isolation revert-layout`; shutting down", "err", err)
 		shutdown(agent.AbortShutdown)
 	})
 	// Before server.New restores any task: the flag, the persisted layout and

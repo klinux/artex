@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/execid"
 )
 
 func instanceLockDBs(t *testing.T) (*DB, *DB) {
@@ -69,6 +71,86 @@ func TestInstanceLock(t *testing.T) {
 	if err := s3.Release(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestServerLockPerTaskIsExclusive: with the per-task layout stored, or the mode
+// audit or on, a server holds the lock exclusively and a second one (in any mode)
+// is refused; with the shared layout and isolation off, servers share it.
+// revert-layout is refused while any server holds it.
+func TestServerLockPerTaskIsExclusive(t *testing.T) {
+	a, b := instanceLockDBs(t)
+	ctx := context.Background()
+	setLayout := func(l execid.Layout) {
+		t.Helper()
+		if err := a.SetExecLayout(l, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = a.Exec(`DELETE FROM settings WHERE key=$1 OR key=$2`, execid.SettingLayout, execid.SettingLayoutVersion)
+	})
+	release := func(l *InstanceLock) {
+		t.Helper()
+		if err := l.Release(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Shared layout (unset, then explicit), mode off: two servers.
+	for _, set := range []bool{false, true} {
+		if set {
+			setLayout(execid.LayoutShared)
+		}
+		s1, err := a.HoldServerLockFor(ctx, execid.ModeOff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2, err := b.HoldServerLockFor(ctx, execid.ModeOff)
+		if err != nil {
+			t.Fatalf("a second shared/off server: %v", err)
+		}
+		if _, err := b.TakeRevertLock(ctx); !errors.Is(err, ErrInstanceLockBusy) {
+			t.Fatalf("revert-layout while shared servers run: %v", err)
+		}
+		// A per-task-mode server cannot join them.
+		if _, err := b.HoldServerLockFor(ctx, execid.ModeAudit); !errors.Is(err, ErrInstanceLockBusy) {
+			t.Fatalf("an audit server next to shared ones: %v", err)
+		}
+		release(s1)
+		release(s2)
+	}
+
+	// Mode audit or on (shared layout, e.g. the first audit start that migrates),
+	// and the per-task layout in any mode: the second server is refused.
+	cases := []struct {
+		layout execid.Layout
+		first  execid.Mode
+	}{{execid.LayoutShared, execid.ModeAudit}, {execid.LayoutShared, execid.ModeOn}, {execid.LayoutPerTask, execid.ModeAudit}, {execid.LayoutPerTask, execid.ModeOff}}
+	for _, c := range cases {
+		setLayout(c.layout)
+		s1, err := a.HoldServerLockFor(ctx, c.first)
+		if err != nil {
+			t.Fatalf("%s/%s: first server: %v", c.layout, c.first, err)
+		}
+		for _, second := range []execid.Mode{execid.ModeOff, execid.ModeAudit, execid.ModeOn} {
+			if _, err := b.HoldServerLockFor(ctx, second); !errors.Is(err, ErrInstanceLockBusy) {
+				t.Fatalf("%s/%s: a second server (%s) started: %v", c.layout, c.first, second, err)
+			}
+		}
+		if _, err := b.TakeRevertLock(ctx); !errors.Is(err, ErrInstanceLockBusy) {
+			t.Fatalf("%s/%s: revert-layout while a per-task server runs: %v", c.layout, c.first, err)
+		}
+		release(s1)
+	}
+	// And a per-task server is refused while revert-layout runs.
+	rv, err := a.TakeRevertLock(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.HoldServerLockFor(ctx, execid.ModeAudit); !errors.Is(err, ErrInstanceLockBusy) {
+		t.Fatalf("a per-task server during revert-layout: %v", err)
+	}
+	release(rv)
 }
 
 func lockBackendPID(t *testing.T, l *InstanceLock) int {
