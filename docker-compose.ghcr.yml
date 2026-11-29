@@ -66,6 +66,11 @@ services:
       # Noise profile for target requests: off (default) | quiet | balanced | aggressive.
       ARTEX_NOISE_PROFILE: ${ARTEX_NOISE_PROFILE:-}
       ARTEX_TARGET_USER_AGENT: ${ARTEX_TARGET_USER_AGENT:-}
+      # Recording proxy (:8788) authentication: on (default; loopback clients exempt,
+      # others need Proxy-Authorization) | strict | off. Set a password to use the
+      # proxy from a browser or tool on the host; unset = random per boot. See README.
+      ARTEX_PROXY_AUTH: ${ARTEX_PROXY_AUTH:-}
+      ARTEX_PROXY_PASSWORD: ${ARTEX_PROXY_PASSWORD:-}
       # Hierarchical run budgets: unset or 0 = unlimited. See README.
       ARTEX_TASK_BUDGET_TOKENS: ${ARTEX_TASK_BUDGET_TOKENS:-}
       ARTEX_TASK_BUDGET_TURNS: ${ARTEX_TASK_BUDGET_TURNS:-}

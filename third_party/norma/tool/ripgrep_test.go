@@ -15,6 +15,25 @@ func TestRipgrepPathDisabled(t *testing.T) {
 	}
 }
 
+func TestRipgrepInstallIsOptIn(t *testing.T) {
+	for _, c := range []struct {
+		install, noInstall string
+		want               bool
+	}{
+		{"", "", false},
+		{"0", "", false},
+		{"1", "", true},
+		{"true", "", true},
+		{"1", "1", false}, // the former opt-out still wins
+	} {
+		t.Setenv("NORMA_RIPGREP_INSTALL", c.install)
+		t.Setenv("NORMA_RIPGREP_NO_INSTALL", c.noInstall)
+		if got := ripgrepInstallAllowed(); got != c.want {
+			t.Errorf("INSTALL=%q NO_INSTALL=%q: allowed = %v, want %v", c.install, c.noInstall, got, c.want)
+		}
+	}
+}
+
 func TestGrepViaRipgrepIfAvailable(t *testing.T) {
 	if _, err := exec.LookPath("rg"); err != nil {
 		t.Skip("rg not installed — skipping the ripgrep-backed path")

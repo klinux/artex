@@ -16,10 +16,10 @@ const paceWaitMax = 30 * time.Second
 
 // Requestheaders runs for every request the proxy sees: the CONNECT that opens
 // a tunnel, each request inside an intercepted tunnel, and each plain-HTTP
-// request. The recording proxy takes no credentials, so a Proxy-Authorization
-// header is only ever meant for it (clients send the proxy URL's userinfo
-// there): it is dropped here, before anything is forwarded, and never reaches
-// the target or the recording. When it carries the pace marker
+// request. A Proxy-Authorization header is only ever meant for the recording
+// proxy (clients send the proxy URL's userinfo there; the entry checked it,
+// proxyauth.go): it is dropped here, before anything is forwarded, and never
+// reaches the target or the recording. When it carries the pace marker
 // (egress.PaceUser), the client connection is marked; every request on it,
 // including those inside its tunnel, is then paced by the current noise
 // profile before it goes upstream. Unmarked connections are not paced here.

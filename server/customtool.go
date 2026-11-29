@@ -536,16 +536,11 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	c := exec.CommandContext(runCtx, interp, tmp)
-	c.Dir = workDir
-	// The allowlist as the executor (execenv_unix.go), then the session proxy env.
-	c.Env = append(agentProcessEnv(priv), sessionEnv...)
-	for k, v := range params { // scalar params mirrored as TOOL_<NAME>
-		if sv, ok := scalarStr(v); ok {
-			c.Env = append(c.Env, "TOOL_"+strings.ToUpper(k)+"="+sv)
-		}
+	c, err := customToolCommand(runCtx, priv, interp, tmp, sessionEnv, params)
+	if err != nil {
+		return "", err
 	}
-	applyExecCredential(c, priv) // after c.Env: it sets the executor's HOME there
+	c.Dir = workDir
 	pj, _ := json.Marshal(params)
 	c.Stdin = bytes.NewReader(pj) // parameter JSON goes via stdin
 	out, err := c.CombinedOutput()
@@ -556,6 +551,30 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 		body += "\n[exit: " + err.Error() + "]"
 	}
 	return body, nil
+}
+
+// customToolCommand builds the command that runs a custom script tool. With the
+// privilege drop enabled it goes through the drop shim (execDropCommand), like
+// an MCP stdio server: the shim sets PR_SET_NO_NEW_PRIVS on its thread, drops
+// to the executor and execs interp, so a setuid binary or file capability
+// cannot give the script root back. SysProcAttr.Credential, used before, sets
+// no such flag. The environment is the allowlist (execenv_unix.go), then the
+// session proxy env and the scalar params mirrored as TOOL_<NAME>, which the
+// shim is told to keep (envExecKeep).
+func customToolCommand(ctx context.Context, priv ExecPrivilege, interp, script string, sessionEnv []string, params map[string]any) (*exec.Cmd, error) {
+	extra := append([]string(nil), sessionEnv...)
+	for k, v := range params {
+		if sv, ok := scalarStr(v); ok {
+			extra = append(extra, "TOOL_"+strings.ToUpper(k)+"="+sv)
+		}
+	}
+	name, args, err := execDropCommand(priv, interp, []string{script})
+	if err != nil {
+		return nil, err
+	}
+	c := exec.CommandContext(ctx, name, args...)
+	c.Env = execKeepEnv(priv, agentProcessEnv(priv), extra)
+	return c, nil
 }
 
 // ---------- http: native request + proxy ----------

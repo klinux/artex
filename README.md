@@ -228,6 +228,12 @@ worker remains confined to the intent it claimed.
 
 - **Recording MITM proxy** (`:8788`) with a generated CA: every Bash/HTTP tool call is traced, and
   request/response evidence can be bound to a finding.
+  The proxy asks for Proxy-Authorization (Basic) from every client outside the container's loopback:
+  ARTEX passes a per-boot credential to its own agents and tools. To use it from a browser or tool on
+  the host, set `ARTEX_PROXY_PASSWORD` and configure `http://artex:<password>@127.0.0.1:8788` (any
+  user name). `ARTEX_PROXY_AUTH=strict` asks loopback clients too (the browser MCP and shared browser
+  then cannot use it), `off` restores the unauthenticated proxy — do not combine `off` with a
+  published or host-networked port 8788.
 - **Browser extension** (`extension/`) for authenticated targets: log in once (captcha, email OTP,
   2FA included), capture the session, and the requests/responses land in the same traffic store.
 
