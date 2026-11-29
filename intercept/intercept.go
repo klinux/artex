@@ -719,15 +719,24 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 		return storeUnreadableDecision(), true
 	}
 	for _, r := range rules {
-		if ruleMatches(r, toolName, input) {
+		matched, unparsed := ruleMatch(r, toolName, input)
+		if matched || unparsed {
 			msg := r.Message
 			if msg == "" {
 				msg = defaultMessage(r.Action, r.Name)
 			}
+			action := r.Action
+			if unparsed {
+				// The argv rule could not be evaluated: the command does not parse,
+				// yet bash runs the lines before a syntax error. Fail closed to a
+				// human instead of falling through to allow.
+				action = "ask"
+				msg = "the Bash command could not be parsed, so intercept rule [" + r.Name + "] cannot be evaluated; manual approval required"
+			}
 			configJSON, _ := json.Marshal(r.InterceptRule)
 			return Decision{
 				RuleName: r.Name, ConfigDigest: digestInput(configJSON),
-				Action:         r.Action,
+				Action:         action,
 				Message:        msg,
 				RuleID:         r.ID,
 				TimeoutEnabled: r.TimeoutEnabled,
@@ -807,9 +816,20 @@ func (i *Interceptor) SetRulesForTest(rules []db.InterceptRule) {
 	i.mu.Unlock()
 }
 
+// ruleMatches is the conservative yes/no form of ruleMatch: a deny/ask argv rule
+// that could not be evaluated because the command did not parse counts as a match.
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {
+	matched, unparsed := ruleMatch(r, toolName, input)
+	return matched || unparsed
+}
+
+// ruleMatch reports whether r matches the call. unparsed is set (with matched
+// false) when r is a deny/ask argv rule and the Bash command, or a nested payload,
+// could not be parsed: the rule cannot be evaluated, and bash would still run the
+// lines before the syntax error.
+func ruleMatch(r compiledRule, toolName string, input []byte) (matched, unparsed bool) {
 	if r.bad {
-		return true
+		return true, false
 	}
 	if r.MatchType == "argv" {
 		// Bash only, on the parsed command; match_target is always tool_input.
@@ -819,14 +839,14 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 		// and recursing into eval / shell -c payloads.
 		if r.Action == "allow" {
 			if CheckArgvAllow(r.argv) != nil {
-				return false
+				return false, false
 			}
-			return r.MatchTarget == "tool_input" && argvRuleMatches(r.argv, toolName, input)
+			return r.MatchTarget == "tool_input" && argvRuleMatches(r.argv, toolName, input), false
 		}
-		if r.Action == "deny" || r.Action == "ask" {
-			return r.MatchTarget == "tool_input" && argvCompoundMatches(r.argv, toolName, input)
+		if (r.Action == "deny" || r.Action == "ask") && r.MatchTarget == "tool_input" {
+			return argvCompoundMatches(r.argv, toolName, input)
 		}
-		return false
+		return false, false
 	}
 	var subject string
 	switch r.MatchTarget {
@@ -835,12 +855,12 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 	case "tool_input":
 		subject = string(input)
 	default:
-		return false
+		return false, false
 	}
 	if r.MatchType == "regex" {
-		return r.re != nil && r.re.MatchString(subject)
+		return r.re != nil && r.re.MatchString(subject), false
 	}
-	return strings.Contains(subject, r.Pattern)
+	return strings.Contains(subject, r.Pattern), false
 }
 
 func defaultMessage(action, name string) string {
