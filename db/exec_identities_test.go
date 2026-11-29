@@ -367,3 +367,35 @@ func withDatabase(t *testing.T, dsn, name string) string {
 	u.Path = "/" + name
 	return u.String()
 }
+
+func TestUnusedExecUIDsAndReleaseAll(t *testing.T) {
+	d := execIDsDB(t)
+	ctx := context.Background()
+	mustAlloc(t, d, taskScope(1), 21000, 21004, "e1")
+	mustAlloc(t, d, taskScope(2), 21000, 21004, "e1")
+	got, err := d.UnusedExecUIDs(ctx, 21000, 21004, 2)
+	if err != nil || fmt.Sprint(got) != "[21004 21003]" {
+		t.Fatalf("unused uids: %v %v", got, err)
+	}
+	released, err := d.ReleaseAllExecIdentities(ctx, "e1")
+	if err != nil || len(released) != 2 {
+		t.Fatalf("release all: %v %v", released, err)
+	}
+	rows, _ := d.ExecIdentities(ctx)
+	for _, r := range rows {
+		if r.State != ExecIdentityReleased || r.ReleasedEpoch != "e1" {
+			t.Fatalf("row after release all: %+v", r)
+		}
+	}
+	// Released rows still count as used: the probe never borrows them, and a new
+	// scope gets a never-used uid.
+	if got, _ := d.UnusedExecUIDs(ctx, 21000, 21001, 2); len(got) != 0 {
+		t.Fatalf("released uids offered as unused: %v", got)
+	}
+	if uid, _ := mustAlloc(t, d, taskScope(1), 21000, 21004, "e1"); uid != 21002 {
+		t.Fatalf("allocation after release all: %d", uid)
+	}
+	if _, err := d.ReleaseAllExecIdentities(ctx, ""); err == nil {
+		t.Fatal("release all without an epoch")
+	}
+}

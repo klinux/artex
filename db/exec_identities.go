@@ -163,6 +163,17 @@ RETURNING uid`, task, conv, epoch).Scan(&got)
 	return uint32(got), true, nil
 }
 
+// ReleaseAllExecIdentities marks every active uid released in epoch
+// (revert-layout). The rows stay, so none of those uids is handed out again
+// before the sweep of a later epoch proves it clean. It returns the uids.
+func (d *DB) ReleaseAllExecIdentities(ctx context.Context, epoch string) ([]uint32, error) {
+	if epoch == "" {
+		return nil, errors.New("exec identity release needs an epoch")
+	}
+	return d.execIdentityUIDs(ctx, `UPDATE exec_identities SET state='released', released_at=now(), released_epoch=$1
+WHERE state='active' RETURNING uid`, epoch)
+}
+
 // ReleasedExecIdentitiesBefore lists the uids released in an epoch other than
 // epoch, the candidates of the start-up sweep.
 func (d *DB) ReleasedExecIdentitiesBefore(ctx context.Context, epoch string) ([]uint32, error) {
@@ -192,6 +203,15 @@ WHERE uid=$1 AND state='released' AND released_epoch <> $2`, int64(uid), epoch)
 func (d *DB) ActiveExecIdentitiesOutside(ctx context.Context, low, high uint32) ([]uint32, error) {
 	return d.execIdentityUIDs(ctx, `SELECT uid FROM exec_identities
 WHERE state='active' AND (uid < $1 OR uid > $2) ORDER BY uid`, int64(low), int64(high))
+}
+
+// UnusedExecUIDs returns up to n uids of [low, high] that have no row at all
+// (never handed out), highest first: the isolation self-test borrows them for its
+// probes, as far as possible from the lowest-first allocation.
+func (d *DB) UnusedExecUIDs(ctx context.Context, low, high uint32, n int) ([]uint32, error) {
+	return d.execIdentityUIDs(ctx, `SELECT g FROM generate_series($1::int, $2::int) AS g
+WHERE NOT EXISTS (SELECT 1 FROM exec_identities e WHERE e.uid = g)
+ORDER BY g DESC LIMIT $3`, int64(low), int64(high), n)
 }
 
 // ExecIdentities returns every row, ordered by uid (tests, diagnostics).
