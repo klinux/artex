@@ -161,13 +161,23 @@ func TestAdmitTaskReconSourceExactOnly(t *testing.T) {
 }
 
 func TestValidateReconSource(t *testing.T) {
-	ok := map[string]string{"crt.sh": "crt.sh", "API.Example.COM.": "api.example.com", "198.51.100.20": "198.51.100.20"}
+	label63 := strings.Repeat("a", 63)
+	long := strings.Repeat(label63+".", 3) + strings.Repeat("b", 61) // 253
+	ok := map[string]string{
+		"crt.sh": "crt.sh", "API.Example.COM.": "api.example.com", "198.51.100.20": "198.51.100.20",
+		"a-b.example.com": "a-b.example.com", "_dmarc.example.com": "_dmarc.example.com",
+		label63 + ".com": label63 + ".com", long: long, "bücher.de": "xn--bcher-kva.de",
+	}
 	for in, want := range ok {
 		if got, err := ValidateReconSource(in, 443); err != nil || got != want {
 			t.Errorf("%q: %q %v", in, got, err)
 		}
 	}
-	for _, bad := range []string{"*.crt.sh", ".crt.sh", "crt.*", "10.0.0.0/8", "https://crt.sh", "localhost", "10.0.0.1", "127.0.0.1", "169.254.169.254", "", "a b.com"} {
+	for _, bad := range []string{"*.crt.sh", ".crt.sh", "crt.*", "10.0.0.0/8", "https://crt.sh", "localhost", "10.0.0.1", "127.0.0.1", "169.254.169.254", "", "a b.com",
+		// Invalid host names (validHostname, as for persisted exemptions).
+		"user@crt.sh", "crt@sh.com", "crt\x00.sh", "crt\n.sh", "crt\x7f.sh", "a..b", "crt.sh..", "a.b..",
+		"-crt.sh", "crt-.sh", "crt.-sh", "crt.sh-", strings.Repeat("a", 64) + ".com", long + "b", long + ".c",
+		"crt!.sh", "crt%2e.sh", "crt:sh.com"} {
 		if _, err := ValidateReconSource(bad, 443); err == nil {
 			t.Errorf("%q accepted", bad)
 		}

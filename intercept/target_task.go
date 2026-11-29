@@ -232,6 +232,12 @@ func ValidateReconSource(host string, port int) (string, error) {
 	if kind == TargetDomain && !strings.Contains(h, ".") {
 		return "", fmt.Errorf("%q is not a fully qualified name", host)
 	}
+	// The same hostname syntax as a persisted exemption: labels of 1-63
+	// letters, digits, '-' or '_', not starting or ending with '-', 253 in
+	// all (one trailing dot is dropped by the normalisation).
+	if kind == TargetDomain && !validHostname(h) {
+		return "", fmt.Errorf("%q is not a valid host name", host)
+	}
 	if kind == TargetIP {
 		if a, err := netip.ParseAddr(h); err != nil || IsNonPublicAddr(a) {
 			return "", fmt.Errorf("%s is not a public address; a recon source must be one", h)
