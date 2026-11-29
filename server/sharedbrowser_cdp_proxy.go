@@ -5,9 +5,12 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
@@ -32,21 +35,38 @@ import (
 // bypassed even if the token is read.
 //
 // With the per-task layout /proc/<pid>/cmdline stays world-readable (no hidepid),
-// so another task's uid can read the token too. TODO(P2, design 4 and 8): accept
-// a connection only when its socket owner (sock_diag SocketOwner) is the uid of
-// the token's holder, i.e. the scope the browser currently runs as.
+// so another task's uid can read the token too. The proxy therefore also checks
+// who connects (design 5.7, D10; P2a): with owner set (the per-task layout), a
+// request is served only when the kernel reports its client socket as owned by
+// root (the server) or by the uid the browser currently runs as, which must be
+// the uid the token was issued for. Any other owner, and a failed lookup, get
+// 403 even with a valid token.
 type cdpProxy struct {
 	b        *sharedBrowser
 	ln       net.Listener
 	srv      *http.Server
 	addr     string
 	upgrader websocket.Upgrader
+	// owner looks up the uid of a client socket (egressfw.SocketOwner); nil
+	// with the shared layout, where every agent process is one uid.
+	owner func(peer, dst netip.AddrPort) (uint32, error)
 
 	mu     sync.Mutex
-	tokens map[string]string // token -> holder
+	tokens map[string]cdpToken
+}
+
+// cdpToken is one per-run token: its holder and the uid the browser ran as
+// when it was issued.
+type cdpToken struct {
+	holder string
+	uid    uint32
 }
 
 func newCDPProxy(b *sharedBrowser) (*cdpProxy, error) {
+	return newCDPProxyWithOwner(b, b.cfg.SocketOwner)
+}
+
+func newCDPProxyWithOwner(b *sharedBrowser, owner func(peer, dst netip.AddrPort) (uint32, error)) (*cdpProxy, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("cdp proxy listen: %w", err)
@@ -55,7 +75,8 @@ func newCDPProxy(b *sharedBrowser) (*cdpProxy, error) {
 		b:      b,
 		ln:     ln,
 		addr:   ln.Addr().String(),
-		tokens: map[string]string{},
+		owner:  owner,
+		tokens: map[string]cdpToken{},
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1 << 16,
 			WriteBufferSize: 1 << 16,
@@ -75,17 +96,19 @@ func (p *cdpProxy) Close() {
 		return
 	}
 	p.mu.Lock()
-	p.tokens = map[string]string{}
+	p.tokens = map[string]cdpToken{}
 	p.mu.Unlock()
 	_ = p.srv.Close()
 }
 
-func (p *cdpProxy) IssueToken(holder string) (token string, endpoint string, revoke func()) {
+// IssueToken mints a token for holder, bound to uid, the identity the
+// browser runs as for that holder's run.
+func (p *cdpProxy) IssueToken(holder string, uid uint32) (token string, endpoint string, revoke func()) {
 	var raw [32]byte
 	_, _ = rand.Read(raw[:])
 	token = hex.EncodeToString(raw[:])
 	p.mu.Lock()
-	p.tokens[token] = holder
+	p.tokens[token] = cdpToken{holder: holder, uid: uid}
 	p.mu.Unlock()
 	endpoint = fmt.Sprintf("ws://%s/cdp/%s/devtools/browser", p.addr, token)
 	return token, endpoint, func() { p.RevokeToken(token) }
@@ -102,7 +125,7 @@ func (p *cdpProxy) RevokeToken(token string) {
 
 // authenticate extracts the bearer token from Authorization header or
 // /cdp/<token>/... path prefix and matches it in constant time.
-func (p *cdpProxy) authenticate(r *http.Request) (token, holder, restPath string, ok bool) {
+func (p *cdpProxy) authenticate(r *http.Request) (token string, tok cdpToken, restPath string, ok bool) {
 	path := r.URL.Path
 	if trimmed, hasPrefix := strings.CutPrefix(path, "/cdp/"); hasPrefix {
 		if idx := strings.IndexByte(trimmed, '/'); idx >= 0 {
@@ -117,30 +140,72 @@ func (p *cdpProxy) authenticate(r *http.Request) (token, holder, restPath string
 		restPath = path
 	}
 	if token == "" {
-		return "", "", "", false
+		return "", cdpToken{}, "", false
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var matchedHolder string
+	var matchedTok cdpToken
 	matched := false
 	for k, h := range p.tokens {
 		if len(k) == len(token) && subtle.ConstantTimeCompare([]byte(k), []byte(token)) == 1 {
-			matchedHolder = h
+			matchedTok = h
 			matched = true
 		}
 	}
 	if !matched {
-		return "", "", "", false
+		return "", cdpToken{}, "", false
 	}
-	return token, matchedHolder, restPath, true
+	return token, matchedTok, restPath, true
+}
+
+// checkOwner applies the socket-owner rule (see cdpProxy) to a request
+// authenticated with tok. nil owner (shared layout) admits every request.
+func (p *cdpProxy) checkOwner(r *http.Request, tok cdpToken) error {
+	if p.owner == nil {
+		return nil
+	}
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return fmt.Errorf("client address %q: %w", r.RemoteAddr, err)
+	}
+	la, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	ta, ok := la.(*net.TCPAddr)
+	if !ok || ta == nil {
+		return errors.New("no local address for the connection")
+	}
+	uid, err := p.owner(netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port()), netip.AddrPortFrom(ta.AddrPort().Addr().Unmap(), ta.AddrPort().Port()))
+	if err != nil {
+		return fmt.Errorf("owner of the client socket unknown: %w", err)
+	}
+	if uid == 0 {
+		return nil
+	}
+	p.b.mu.Lock()
+	serving := p.b.priv.UID
+	p.b.mu.Unlock()
+	if tok.uid != serving {
+		return fmt.Errorf("the token was issued for uid %d, the browser now runs as uid %d", tok.uid, serving)
+	}
+	if uid != serving {
+		return fmt.Errorf("client socket owned by uid %d, the browser serves uid %d", uid, serving)
+	}
+	return nil
 }
 
 func (p *cdpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	token, holder, rest, ok := p.authenticate(r)
+	token, tok, rest, ok := p.authenticate(r)
 	if !ok {
 		http.Error(w, "unauthorized: valid per-run CDP token required", http.StatusUnauthorized)
 		return
 	}
+	// The token is readable by other uids (/proc/<pid>/cmdline): who connects
+	// is checked too, from the kernel's answer.
+	if err := p.checkOwner(r, tok); err != nil {
+		log.Printf("[browser] CDP proxy refused a client: %v", err)
+		http.Error(w, "forbidden: this client may not drive the shared browser", http.StatusForbidden)
+		return
+	}
+	holder := tok.holder
 	// Enforce operator lock and active lease at the CDP proxy layer too so
 	// even a leaked per-run token cannot bypass operator control.
 	p.b.mu.Lock()
@@ -163,7 +228,7 @@ func (p *cdpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if websocket.IsWebSocketUpgrade(r) {
-		p.handleWS(w, r, token, holder, conn)
+		p.handleWS(w, r, token, tok, conn)
 		return
 	}
 
@@ -184,7 +249,8 @@ func (p *cdpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (p *cdpProxy) handleWS(w http.ResponseWriter, r *http.Request, token, holder string, conn *cdpConn) {
+func (p *cdpProxy) handleWS(w http.ResponseWriter, r *http.Request, token string, tok cdpToken, conn *cdpConn) {
+	holder := tok.holder
 	ws, err := p.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -238,8 +304,9 @@ func (p *cdpProxy) handleWS(w http.ResponseWriter, r *http.Request, token, holde
 		p.b.mu.Lock()
 		opActive := p.b.operatorActiveLocked(p.b.now())
 		leaseBlocked := p.b.lease.holder != "" && p.b.lease.holder != holder && p.b.lease.activeLocked(p.b.now())
+		switched := p.owner != nil && p.b.priv.UID != tok.uid
 		p.b.mu.Unlock()
-		if opActive || leaseBlocked {
+		if opActive || leaseBlocked || switched {
 			return
 		}
 		reply, err := conn.ForwardRaw(r.Context(), msg)

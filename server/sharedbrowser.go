@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -79,6 +80,9 @@ type sharedBrowserConfig struct {
 	OperatorLockTimeout time.Duration
 	// Now overrides the clock in tests; nil uses time.Now.
 	Now func() time.Time
+	// SocketOwner, when set (the per-task layout), makes the CDP proxy check
+	// the owner uid of each client socket (cdpProxy.checkOwner).
+	SocketOwner func(peer, dst netip.AddrPort) (uint32, error)
 }
 
 // sbPage is one open tab as the server tracks it.
@@ -404,7 +408,7 @@ func (b *sharedBrowser) IssueMCPEndpoint(holder string) (endpoint string, revoke
 		}
 		b.cdpProxy = p
 	}
-	_, ep, rev := b.cdpProxy.IssueToken(holder)
+	_, ep, rev := b.cdpProxy.IssueToken(holder, b.priv.UID)
 	return ep, rev, nil
 }
 
