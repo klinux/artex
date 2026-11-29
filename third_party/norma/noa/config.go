@@ -99,10 +99,16 @@ func DefaultConfig(modelContextLimit int) Config {
 			MaxContextLimitPct:    0.75,
 			MinContextLimitPct:    0.45,
 			EmergencyThresholdPct: 0.95,
-			GrowthRatio:           0.05,
-			GrowthFloor:           50_000,
+			// The growth unit is 40% of the window, clamped to [5K, 50K].
+			// Every window from 125K up lands on the cap (unit 50K, cadence
+			// step 22.5K — the calibrated large-window pacing, unchanged);
+			// smaller windows scale down instead of inheriting a 50K
+			// constant they cannot even hold. Floor and cap must differ or
+			// GrowthRatio has no effect at all.
+			GrowthRatio:           0.40,
+			GrowthFloor:           5_000,
 			GrowthCap:             50_000,
-			MinGrowthFloor:        20_000,
+			MinGrowthFloor:        5_000,
 			MinGrowthRatio:        0.45,
 			Tier2GrowthMultiplier: 1.5,
 		},

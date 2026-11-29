@@ -27,7 +27,7 @@ func nudgeAt(t *testing.T, tokenCount, t1Tokens int, mutate func(*CompressionSta
 
 func TestResolveAdaptiveGrowth(t *testing.T) {
 	n := DefaultConfig(200000).Nudge
-	// min(50000, max(50000, round(200000*0.05)=10000)) = 50000
+	// min(50000, max(5000, round(200000*0.40)=80000)) = 50000
 	if got := resolveAdaptiveGrowth(200000, n); got != 50000 {
 		t.Fatalf("adaptive growth for a 200k window = %d, want 50000", got)
 	}
@@ -38,7 +38,7 @@ func TestResolveAdaptiveGrowth(t *testing.T) {
 
 func TestGrowthFloor(t *testing.T) {
 	n := DefaultConfig(200000).Nudge
-	// max(20000, 0.45*50000=22500) = 22500
+	// max(5000, 0.45*50000=22500) = 22500
 	if got := growthFloorOf(50000, n); got != 22500 {
 		t.Fatalf("growth floor = %d, want 22500", got)
 	}
