@@ -21,8 +21,8 @@ import (
 //
 // It is installed only when isolation enforces (ARTEX_TASK_ISOLATION=on),
 // which the start-up still refuses (isolationEnforcementAvailable) until the
-// connection registry (P2c) and the firewall (P3) exist; tests install it
-// directly.
+// connection registry (P2c, closing on every trigger of 5.7.1) and the
+// firewall (P3) exist; tests install it directly.
 type taskGate struct {
 	scope func(pgdb.TargetScopeRef) (intercept.TargetScope, bool)
 	ic    *intercept.Interceptor
@@ -56,4 +56,19 @@ func (g *taskGate) Admit(ctx context.Context, kind string, attr traffic.Attribut
 		Dial: func(ctx context.Context, network string) (net.Conn, error) { return ic.DialAdmitted(ctx, network, a) },
 		UDP4: a.UDP4Addr,
 	}, nil
+}
+
+// revokeScopeFlows closes every flow the recording proxy, SOCKS5 and the
+// transparent listener admitted for scope, open or not dialled yet (design
+// 5.7.1, traffic.RevokeScope). Coarse triggers of P2c-1: the task paused or
+// terminal, deleted or archived, the conversation deleted, the uid release
+// (at the draining step, before the reap).
+// TODO(P2c-2): the fine-grained triggers (pin revoked or superseded,
+// exemption or recon source removed, block or scope rule changed) use
+// traffic.RevokeWhere with a predicate.
+func (m *Manager) revokeScopeFlows(scope pgdb.TargetScopeRef, why string) {
+	if m == nil || m.traffic == nil {
+		return
+	}
+	m.traffic.RevokeScope(scope, why)
 }

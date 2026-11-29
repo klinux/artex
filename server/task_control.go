@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
@@ -128,6 +129,9 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 				s.engine.Resume(t)
 			}
 			return out, err
+		}
+		if n, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+			s.m.revokeScopeFlows(db.TargetScopeRef{TaskID: n}, "task paused")
 		}
 		// Main Agent is independently cancellable. Only cancel its current turn
 		// after the persistent pause commits, so a failed control request is fully

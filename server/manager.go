@@ -1679,6 +1679,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status, endReason string) (won bool, 
 		})
 	}
 	m.mu.Unlock()
+	m.revokeScopeFlows(pgdb.TargetScopeRef{TaskID: n}, "task "+status)
 	m.extractLessons(n)
 	return true, nil
 }
@@ -1712,6 +1713,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 	}
 	m.mu.Unlock()
 	if pgdb.IsTerminal(status) {
+		m.revokeScopeFlows(pgdb.TargetScopeRef{TaskID: n}, "task "+status)
 		m.extractLessons(n)
 	}
 	return nil
