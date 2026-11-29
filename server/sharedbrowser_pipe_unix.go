@@ -36,7 +36,7 @@ func (b *sharedBrowser) startSharedBrowserCDP(_ context.Context, cmd *exec.Cmd, 
 		_ = inW.Close()
 		_ = outR.Close()
 		_ = outW.Close()
-		return nil, nil, fmt.Errorf("start %s: %w", cmd.Path, err)
+		return nil, nil, fmt.Errorf("start the browser: %w", err)
 	}
 	// Close the child ends in the parent so EOF propagates cleanly on exit.
 	_ = inR.Close()

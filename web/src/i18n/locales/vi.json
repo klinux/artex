@@ -2361,7 +2361,7 @@
   "The task is directly inherited by unarchived task #{id}; archive the dependent task first": "Tác vụ này được tác vụ chưa lưu trữ #{id} kế thừa trực tiếp; hãy lưu trữ tác vụ phụ thuộc trước",
   "The two new passwords do not match": "Hai mật khẩu mới không khớp",
   "The two passwords do not match": "Hai mật khẩu không khớp",
-  "The username is fixed as {username}. Enter the current password to verify; login tokens issued before the change stay valid until they expire.": "Tên người dùng cố định là {username}. Nhập mật khẩu hiện tại để xác minh; token đăng nhập cấp trước thay đổi vẫn hợp lệ cho tới khi hết hạn.",
+  "The username is fixed as {username}. Enter the current password to verify; the change signs out all other sessions, and this browser gets a new 12-hour session.": "Tên người dùng cố định là {username}. Nhập mật khẩu hiện tại để xác minh; thay đổi sẽ đăng xuất mọi phiên khác, còn trình duyệt này nhận một phiên mới có hiệu lực 12 giờ.",
   "Theme Mode": "Chế độ giao diện",
   "Theme Preset": "Giao diện đặt sẵn",
   "These task-level rules are prefilled when the template is applied (intercept/allow, effective only for new tasks, never global).": "Các quy tắc cấp tác vụ này được điền sẵn khi áp dụng mẫu (chặn/cho phép, chỉ hiệu lực với tác vụ mới, không bao giờ toàn cục).",
