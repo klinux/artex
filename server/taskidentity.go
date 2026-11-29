@@ -24,8 +24,12 @@ import (
 const (
 	// The shared -> per-task layout migration (design 5.3, ApplyTaskLayout).
 	layoutMigrationAvailable = true
-	// TODO(P1b-P3): per-task spawning, proxy gate and firewall; until then
-	// ARTEX_TASK_ISOLATION=on is refused at start-up (design 5.10).
+	// Per-task spawning (P1) and the proxy gate (P2b, taskGate) exist; the
+	// connection registry with teardown on revocation (P2c) and the firewall
+	// (P3) do not: without the registry an admitted flow would outlive a
+	// revocation, without the firewall a process can bypass the proxies. Until
+	// both land ARTEX_TASK_ISOLATION=on is refused at start-up (design 5.10,
+	// "P2b status" in 5.11); the enforcing paths run in tests only.
 	isolationEnforcementAvailable = false
 )
 
