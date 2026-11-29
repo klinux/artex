@@ -130,9 +130,13 @@ func TestResolveTaskIsolationRefusals(t *testing.T) {
 
 type cleanSweeper struct{ checked []uint32 }
 
-func (s *cleanSweeper) Clean(_ context.Context, uid uint32) (bool, error) {
-	s.checked = append(s.checked, uid)
-	return true, nil
+func (s *cleanSweeper) Sweep(_ context.Context, uids []uint32) (map[uint32]bool, error) {
+	clean := map[uint32]bool{}
+	for _, uid := range uids {
+		s.checked = append(s.checked, uid)
+		clean[uid] = true
+	}
+	return clean, nil
 }
 
 func TestTaskIdentityAuditAllocates(t *testing.T) {

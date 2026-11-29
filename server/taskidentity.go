@@ -136,14 +136,17 @@ func sweepReleasedIdentities(ctx context.Context, pg *pgdb.DB, epoch execid.Epoc
 	if err != nil {
 		return fmt.Errorf("read released exec identities: %w", err)
 	}
+	if len(cands) == 0 {
+		return nil
+	}
+	clean, err := sw.Sweep(ctx, cands)
+	if err != nil {
+		log.Printf("[isolation] start-up sweep failed, %d released uid(s) stay released: %v", len(cands), err)
+		return nil
+	}
 	freed := 0
 	for _, uid := range cands {
-		clean, err := sw.Clean(ctx, uid)
-		if err != nil {
-			log.Printf("[isolation] sweep of uid %d failed, it stays released: %v", uid, err)
-			continue
-		}
-		if !clean {
+		if !clean[uid] {
 			continue
 		}
 		ok, err := pg.MarkExecIdentityFree(ctx, uid, string(epoch))

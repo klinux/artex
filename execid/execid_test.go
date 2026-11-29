@@ -215,7 +215,7 @@ func TestEpoch(t *testing.T) {
 
 func TestNotCleanSweeper(t *testing.T) {
 	var s Sweeper = NotCleanSweeper{}
-	if ok, err := s.Clean(t.Context(), 20000); ok || err != nil {
-		t.Fatalf("NotCleanSweeper.Clean = %v, %v", ok, err)
+	if clean, err := s.Sweep(t.Context(), []uint32{20000}); len(clean) != 0 || err != nil {
+		t.Fatalf("NotCleanSweeper.Sweep = %v, %v", clean, err)
 	}
 }

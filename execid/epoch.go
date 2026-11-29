@@ -23,20 +23,18 @@ var ErrNoEpoch = errors.New("task isolation: cannot identify the container epoch
 // CurrentEpoch identifies the running container's lifetime.
 func CurrentEpoch() (Epoch, error) { return currentEpoch() }
 
-// Sweeper decides whether a uid released in an earlier epoch left anything
-// behind (design 5.1: every writable mount of /proc/self/mountinfo searched for
-// inodes owned by the uid or its gid). Clean must return true only when the
-// search completed and found nothing; any doubt is false.
+// Sweeper decides which uids released in an earlier epoch left nothing behind
+// (design 5.1: no inode owned by the uid or its gid in any writable mount of
+// /proc/self/mountinfo, no process, no IPC object). Sweep returns the uids it
+// proved clean; a uid it cannot vouch for is left out. An error means
+// nothing was proven and every uid stays released.
 type Sweeper interface {
-	Clean(ctx context.Context, uid uint32) (bool, error)
+	Sweep(ctx context.Context, uids []uint32) (clean map[uint32]bool, err error)
 }
 
-// NotCleanSweeper reports every uid as not clean, so no uid is ever reused.
-//
-// TODO(P1c): replace with the writable-mount sweep of design 5.1
-// (`find <mnt> -xdev \( -uid N -o -gid N \)` over the writable mounts, run at
-// start-up before any agent process, in the background for large volumes).
+// NotCleanSweeper proves no uid clean, so no uid is ever reused (the P1a
+// default; the server installs the writable-mount sweep).
 type NotCleanSweeper struct{}
 
-// Clean always reports false.
-func (NotCleanSweeper) Clean(context.Context, uint32) (bool, error) { return false, nil }
+// Sweep proves nothing.
+func (NotCleanSweeper) Sweep(context.Context, []uint32) (map[uint32]bool, error) { return nil, nil }
