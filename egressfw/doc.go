@@ -1,0 +1,26 @@
+// Package egressfw renders the nftables ruleset that confines the network
+// egress of ARTEX task executors. It is a prototype for the design in
+// docs/design/task-egress-isolation.md and is not wired into the server.
+//
+// Every agent process of a task runs as that task's own executor uid. The
+// root server installs one table (inet family) in the container's network
+// namespace. Its output chain sends every socket owned by a policed uid
+// (meta skuid) to a chain that accepts only:
+//
+//   - the ARTEX listeners on loopback (recording proxy, SOCKS5, CDP proxy,
+//     DNS stub), which apply the target gate per connection;
+//   - DNS to the configured resolvers (or, in redirect mode, every port-53
+//     packet is translated to the DNS stub before the filter sees it);
+//   - the addresses (and optionally protocol/port) the task's scope and pins
+//     allow, looked up in sets that belong to that task alone.
+//
+// Everything else is rejected, including an uid of the policed range that has
+// no chain yet: the ruleset fails closed. Per-task state lives in per-task
+// sets and a per-task chain reached through a uid → verdict map, so a task's
+// allow list can be replaced atomically (RenderTaskUpdate) without touching
+// any other task, and a task is removed without a window (RenderTaskRemove).
+//
+// The package only renders text for `nft -f -`; Apply runs it. SocketOwner
+// maps an accepted loopback connection to the uid of the client socket, the
+// kernel-backed task attribution the proxies need.
+package egressfw
