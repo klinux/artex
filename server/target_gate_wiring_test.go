@@ -233,7 +233,8 @@ func TestInterceptDecideRefusesEmptyPinOverHTTP(t *testing.T) {
 // is the task's, read on every call.
 func TestTaskGuardsRunTargetGate(t *testing.T) {
 	g := newGateServer(t)
-	task := g.newTask(t, db.TaskCreateOptions{})
+	off := false
+	task := g.newTask(t, db.TaskCreateOptions{TargetGate: &off})
 	scope := taskRef(t, task)
 	pg := g.m.pg
 	const fetch = `{"url":"http://203.0.113.7:8080/admin"}`
@@ -255,7 +256,7 @@ func TestTaskGuardsRunTargetGate(t *testing.T) {
 		return block, msg
 	}
 
-	// Gate off, the default: both guards pass the call and write nothing.
+	// Gate off (created with false): both guards pass the call and write nothing.
 	for name, hooks := range map[string]interface {
 		PreToolUse(context.Context, string, []byte) (bool, string, []byte)
 	}{"worker": task.Guard.Hooks(), "planner": task.TargetGuard.Hooks()} {

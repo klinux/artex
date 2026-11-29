@@ -614,12 +614,13 @@ func TestBypass_CustomScriptToolTargetNotGated(t *testing.T) {
 	}
 }
 
-// A task with the gate off (the default) runs as before: a worker's WebFetch
-// and the custom tools reach their targets, and the gate writes no row and
-// resolves no name.
+// A task with the gate switched off (an explicit false; new tasks default to
+// on) runs as before: a worker's WebFetch and the custom tools reach their
+// targets, and the gate writes no row and resolves no name.
 func TestGateOffTaskIsUnchanged(t *testing.T) {
 	g := newGateServer(t)
-	task := g.newTask(t, db.TaskCreateOptions{})
+	off := false
+	task := g.newTask(t, db.TaskCreateOptions{TargetGate: &off})
 	res := &countingResolver{answers: map[string][]string{"localhost": {"127.0.0.1"}}}
 	g.m.interceptor.SetResolver(res)
 	_, hits, _, port := countingServer(t)

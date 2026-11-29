@@ -93,8 +93,12 @@ func TestRunIntentSweepLoopEmitsGateConstantFactAndOperatorHandoff(t *testing.T)
 	}
 	t.Cleanup(func() { _ = m.pg.DeleteProfile(pid) })
 
+	// The target gate (on by default) is not under test here: the scripted
+	// curl calls must reach the local target without an approval.
+	gateOff := false
 	task, err := m.CreateTaskWithOptions("sweep handoff", "Audit "+target.URL, db.TaskCreateOptions{
 		LLMProfileIDs: []int64{pid},
+		TargetGate:    &gateOff,
 	})
 	if err != nil {
 		t.Fatal(err)

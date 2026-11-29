@@ -31,21 +31,21 @@ It was not a line-by-line read of the whole codebase. Large upstream dependencie
 
 ## Known weaknesses (backlog)
 
-Status after the `fix/security-hardening` merge is marked in bold. Still open: the target gate (High), approval opt-in by default, isolation between tasks, the egress-guard allowlist, and plain HTTP when ARTEX_BIND_ADDR is set without TLS.
+Status after the `fix/security-hardening` merge is marked in bold. Still open: the target gate's shell coverage (High), isolation between tasks, the egress-guard in-scope DNS allowance, and plain HTTP when ARTEX_BIND_ADDR is set without TLS.
 
 All of these look accidental or are design limits. None looks intentional.
 
 | Severity | Issue | Location |
 |---|---|---|
-| High | The target gate does not stop shell commands from reaching hosts outside scope. A bare hostname (`curl evil.com`) and names built at run time are not treated as targets. The only network limit is egress-guard, which ships in `monitor` mode. The gate itself is off by default. | `intercept/target_extract.go:57-66`, `db/schema.sql` |
-| Medium | Human approval is opt-in, and the default is allow. The default judge prompt allows calls it cannot classify. The planner and main agent get only the built-in deny rules. **PARTIAL: the judge now defaults to ASK and dumps/secret reads go to ASK; approval is still opt-in.** | `guard/guard.go:150-183`, `intercept/prompt.go` |
+| High | The target gate does not stop shell commands from reaching hosts outside scope. A bare hostname (`curl evil.com`) and names built at run time are not treated as targets. The only network limit is egress-guard, which ships in `monitor` mode. The gate itself is off by default. **PARTIAL: the gate is on by default for new tasks (tasks created earlier keep their value); bare hostnames in shell commands are still not treated as targets.** | `intercept/target_extract.go:57-66`, `db/schema.sql` |
+| Medium | Human approval is opt-in, and the default is allow. The default judge prompt allows calls it cannot classify. The planner and main agent get only the built-in deny rules. **PARTIAL: the judge now defaults to ASK and dumps/secret reads go to ASK; the `[hardening]` approval rules are seeded enabled on new installs (seeded disabled on existing installs that never applied them).** | `guard/guard.go:150-183`, `intercept/prompt.go` |
 | Medium | Deny and ask argv rules fail open when mvdan/sh cannot parse the command. The built-in deny regexes are easy to get around (`rm -r -f`). **FIXED: an unparseable command produces ask; the built-in rm/kill/iptables regexes handle reordered flags.** | `intercept/argv_compound.go:54-57`, `db/db.go:458` |
 | Medium | The always-allow denylist is incomplete: tmux, screen, at, ed/ex, nmap `--script`, cp/mv/tee/ln and ld.so are missing. **FIXED: runners, writers and loaders added; nmap/sqlmap allow rules ignore code-running options.** | `intercept/alwaysallow_denylist.go` |
 | Medium | Norma WebFetch retries without the proxy on proxy errors, unless the target gate is on. The request then leaves from the host IP and is not recorded. **FIXED: ARTEX always disables the direct retry.** | `third_party/norma/tool/webfetch.go:240-250`, `agent/webfetch.go:27-29` |
 | Medium | There is no isolation between tasks. All agents share one executor uid, so they can reach other tasks' run directories, processes and the shared browser profile. Server secrets stay protected. | `server/execpriv_unix.go`, `server/sharedbrowser_profile_unix.go` |
 | Medium | The session JWT is in localStorage and in a cookie without HttpOnly. There is no revocation beyond a password-version bump. **FIXED: HttpOnly SameSite=Strict cookie, 12h lifetime, logout, ingest-scoped token for the extension.** | `web/src/lib/auth.ts:21,24` |
 | Medium | The MITM proxy on :8788 has no authentication and binds all interfaces inside the container (`SslInsecure: true`). Compose limits it to 127.0.0.1. `docker run -p 8788:8788` or host networking makes it an open proxy. **FIXED: Proxy-Authorization required for non-loopback clients (ARTEX_PROXY_AUTH, ARTEX_PROXY_PASSWORD).** | `Dockerfile` CMD, `traffic/traffic.go:339` |
-| Medium | The egress-guard base allowlist includes github.com, gist.githubusercontent.com and oast.*. In-scope suffixes are allowed by DNS answer. | `egress-guard/lists/base-domains.txt` |
+| Medium | The egress-guard base allowlist includes github.com, gist.githubusercontent.com and oast.*. In-scope suffixes are allowed by DNS answer. **PARTIAL: gist.githubusercontent.com and bare archive.org removed; the OAST servers moved to lists/oast-domains.txt, loaded only with EGRESS_ALLOW_OAST=1. github.com stays (nuclei/bbot), and in-scope suffixes are still allowed by DNS answer.** | `egress-guard/lists/base-domains.txt` |
 | Low/Medium | Rules written against a deferred or MCP tool name do not match calls made through ExecuteExtraTool. **FIXED: rules match the inner tool of ExecuteExtraTool calls.** | `server/intercept.go:831`, `third_party/norma/tool/deferred.go:269` |
 | Low | Custom Python tools do not set no_new_privs. This is mitigated by stripping setuid and by compose `no-new-privileges`. **FIXED: custom tools start through the drop shim (the shared browser still does not).** | `server/customtool.go:539` |
 | Low | ARTEX_BIND_ADDR exposes the API over plain HTTP. Put TLS in front. | `docker-compose.yml` |
@@ -56,7 +56,7 @@ All of these look accidental or are design limits. None looks intentional.
 ## Operating guidance until fixed
 
 - Run only on a lab network or behind enforced egress control.
-- Enable the target gate and the `[hardening]` approval rules on every task.
+- Keep the target gate on (the default for new tasks) and the `[hardening]` approval rules enabled (the default on new installs; existing installs: enable them in Intercept or run `hardening/apply-intercept-rules.sh`).
 - Do not rely on the LLM judge as a security boundary.
 - Keep ports bound to 127.0.0.1, and use an SSH tunnel or a TLS reverse proxy.
 

@@ -2793,5 +2793,7 @@
   "Browser extension token": "Token tiện ích trình duyệt",
   "Paste this token into the ARTEX Traffic Capture extension. It can only upload captured traffic (POST /api/traffic/ingest), is valid for 30 days, and is revoked when the password changes. It is shown once; generate a new one if you lose it.": "Dán token này vào tiện ích ARTEX Traffic Capture. Nó chỉ có thể tải lên lưu lượng đã thu (POST /api/traffic/ingest), có hiệu lực 30 ngày và bị thu hồi khi đổi mật khẩu. Token chỉ hiển thị một lần; nếu làm mất, hãy tạo token mới.",
   "Generate extension token": "Tạo token tiện ích",
-  "Expires {date}": "Hết hạn {date}"
+  "Expires {date}": "Hết hạn {date}",
+  "Target approval gate": "Cổng phê duyệt mục tiêu",
+  "On by default: before a tool call reaches a new target host, the agent waits for an operator approval under Intercept. Turn it off only for targets you fully control.": "Bật theo mặc định: trước khi một lệnh gọi công cụ tiếp cận một máy chủ mục tiêu mới, agent chờ người vận hành phê duyệt trong mục Intercept. Chỉ tắt khi mục tiêu hoàn toàn do bạn kiểm soát."
 }

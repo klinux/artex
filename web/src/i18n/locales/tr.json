@@ -2793,5 +2793,7 @@
   "Browser extension token": "Tarayıcı eklentisi tokenı",
   "Paste this token into the ARTEX Traffic Capture extension. It can only upload captured traffic (POST /api/traffic/ingest), is valid for 30 days, and is revoked when the password changes. It is shown once; generate a new one if you lose it.": "Bu tokenı ARTEX Traffic Capture eklentisine yapıştırın. Yalnızca yakalanan trafiği yükleyebilir (POST /api/traffic/ingest), 30 gün geçerlidir ve parola değiştiğinde iptal edilir. Yalnızca bir kez gösterilir; kaybederseniz yenisini oluşturun.",
   "Generate extension token": "Eklenti tokenı oluştur",
-  "Expires {date}": "Bitiş: {date}"
+  "Expires {date}": "Bitiş: {date}",
+  "Target approval gate": "Hedef onay kapısı",
+  "On by default: before a tool call reaches a new target host, the agent waits for an operator approval under Intercept. Turn it off only for targets you fully control.": "Varsayılan olarak açık: bir araç çağrısı yeni bir hedef sunucuya ulaşmadan önce ajan, Intercept altında operatör onayını bekler. Yalnızca tamamen sizin kontrolünüzdeki hedefler için kapatın."
 }

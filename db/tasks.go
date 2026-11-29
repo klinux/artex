@@ -53,8 +53,9 @@ type Task struct {
 	// PlanQuietMode gates the planner quiet-mode (#86): edge-triggered rounds
 	// are skipped while work is in flight and the open-goal set is unchanged.
 	PlanQuietMode bool `json:"plan_quiet_mode"`
-	// TargetGate is the per-task opt-in of the approval gate for asset targets.
-	// false (default) = no gate, behaviour unchanged.
+	// TargetGate is the per-task approval gate for asset targets. New tasks get
+	// it on unless the creator passes false; tasks created before the default
+	// changed keep their stored value.
 	TargetGate bool `json:"target_gate"`
 	// CoverageEnabled is the master switch of the "asset coverage" feature (default true). When false:
 	// do not compute/show test coverage, do not auto-accumulate task_scope (source=auto), do not open
@@ -177,7 +178,8 @@ type TaskCreateOptions struct {
 	// chain instead of the single active head. nil = off (default), preserving
 	// the ordered-failover semantics.
 	LLMRotate *bool
-	// TargetGate opts the task into the approval gate for asset targets; nil = off.
+	// TargetGate is the approval gate for asset targets; nil = on (the default),
+	// false = off. Only an explicit false creates an ungated task.
 	TargetGate *bool
 }
 
@@ -258,7 +260,7 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		rotate = *opts.LLMRotate
 	}
 	t.LLMRotate = rotate
-	t.TargetGate = opts.TargetGate != nil && *opts.TargetGate
+	t.TargetGate = opts.TargetGate == nil || *opts.TargetGate
 	if err := tx.QueryRow(`
 INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, plan_quiet_mode, coverage_enabled, llm_rotate, target_gate)
 VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10,$11,$12)

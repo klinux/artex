@@ -108,7 +108,32 @@ if ! grep -q "artex-egress-bootstrap-deny" "$IP6_STATE"; then
 fi
 echo "PASS: dnsmasq --test failure keeps bootstrap-deny in place (fail-closed)"
 
-# Test 3: selftest.sh must exit non-zero when fail > 0
+# Test 3: OAST servers are allowed only with EGRESS_ALLOW_OAST=1; an invalid value fails.
+echo "base.example" > "$TMP/lists/base-domains.txt"
+echo "oast.example" > "$TMP/lists/oast-domains.txt"
+for want in 0 1; do
+  : > "$IP6_STATE"
+  set +e
+  PATH="$TMP/bin:$PATH" IPTABLES_BIN="$TMP/bin/iptables" IP6TABLES_BIN="$TMP/bin/ip6tables" \
+    DNSMASQ_STARTED_FILE="$TMP/started3" EGRESS_ALLOW_OAST="$want" \
+    EGRESS_MODE=monitor ARTEX_SUBNET=172.31.250.0/24 ARTEX_GATEWAY=172.31.250.1 \
+    bash "$TMP/entrypoint_test.sh" >"$TMP/t3.log" 2>&1
+  set -e
+  grep -q "ipset=/base.example/artex_allow" "$TMP/run/dnsmasq.conf" || { echo "FAIL: base list not loaded (EGRESS_ALLOW_OAST=$want)"; cat "$TMP/t3.log"; exit 1; }
+  if grep -q "ipset=/oast.example/artex_allow" "$TMP/run/dnsmasq.conf"; then got=1; else got=0; fi
+  [ "$got" = "$want" ] || { echo "FAIL: EGRESS_ALLOW_OAST=$want but OAST list loaded=$got"; exit 1; }
+done
+set +e
+PATH="$TMP/bin:$PATH" IPTABLES_BIN="$TMP/bin/iptables" IP6TABLES_BIN="$TMP/bin/ip6tables" \
+  DNSMASQ_STARTED_FILE="$TMP/started4" EGRESS_ALLOW_OAST=yes \
+  EGRESS_MODE=monitor ARTEX_SUBNET=172.31.250.0/24 ARTEX_GATEWAY=172.31.250.1 \
+  bash "$TMP/entrypoint_test.sh" >"$TMP/t3b.log" 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ] || { echo "FAIL: EGRESS_ALLOW_OAST=yes was accepted"; exit 1; }
+echo "PASS: OAST list loaded only with EGRESS_ALLOW_OAST=1"
+
+# Test 4: selftest.sh must exit non-zero when fail > 0
 if ! tail -n 3 "$DIR/selftest.sh" | grep -qE 'fail.*-eq 0|exit'; then
   echo "FAIL: selftest.sh does not exit non-zero when fail > 0"
   exit 1

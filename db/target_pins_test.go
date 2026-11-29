@@ -146,7 +146,7 @@ AND contype IN ('c','f','p','u') ORDER BY 1`,
 		t.Fatalf("schema changed on the second application:\n--- first\n%s--- second\n%s", first, second)
 	}
 	for _, want := range []string{
-		"tasks.target_gate boolean null=NO default=false",
+		"tasks.target_gate boolean null=NO default=true",
 		"conversations.target_gate boolean null=NO default=false",
 		"intercept_pending.target_key text null=YES default=",
 		"target_pins.name_only_effective boolean null=NO default=false",
@@ -747,19 +747,25 @@ func TestConversationBatchDeleteRevokesOnlyDeletedIds(t *testing.T) {
 	}
 }
 
-func TestTaskTargetGateDefaultsOff(t *testing.T) {
+// New tasks get the gate on unless the creator passes false; conversations
+// stay opt-in.
+func TestTaskTargetGateDefaultsOn(t *testing.T) {
 	d := openTargetDB(t)
 	task := targetTask(t, d, TaskCreateOptions{})
-	if task.TargetGate {
-		t.Fatal("a task created without the option has the gate on")
+	if !task.TargetGate {
+		t.Fatal("a task created without the option has the gate off")
 	}
 	got, err := d.GetTask(task.ID)
-	if err != nil || got == nil || got.TargetGate {
-		t.Fatalf("stored task = %+v, %v; want the gate off", got, err)
+	if err != nil || got == nil || !got.TargetGate {
+		t.Fatalf("stored task = %+v, %v; want the gate on", got, err)
 	}
 	off := false
-	if explicit := targetTask(t, d, TaskCreateOptions{TargetGate: &off}); explicit.TargetGate {
+	explicit := targetTask(t, d, TaskCreateOptions{TargetGate: &off})
+	if explicit.TargetGate {
 		t.Fatal("a task created with the option false has the gate on")
+	}
+	if stored, err := d.GetTask(explicit.ID); err != nil || stored == nil || stored.TargetGate {
+		t.Fatalf("stored task = %+v, %v; want the gate off", stored, err)
 	}
 	c := targetConversation(t, d)
 	if c.TargetGate {
@@ -837,14 +843,14 @@ func TestConversationTargetGateRoundTrip(t *testing.T) {
 // pins.
 func TestRetestConversationCopiesFlagNotPins(t *testing.T) {
 	d := openTargetDB(t)
-	on := true
+	on, off := true, false
 	for _, tc := range []struct {
 		name string
 		opts TaskCreateOptions
 		want bool
 	}{
 		{"gate on", TaskCreateOptions{TargetGate: &on}, true},
-		{"gate off", TaskCreateOptions{}, false},
+		{"gate off", TaskCreateOptions{TargetGate: &off}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			task := targetTask(t, d, tc.opts)

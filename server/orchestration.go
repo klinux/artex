@@ -337,13 +337,20 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			if pin != nil {
 				llmIDs = []int64{*pin}
 			}
-			// Target gate: a child spawned from a gated scope is gated too, and keeps
-			// the block rules of the calling task. Read from the caller's scope, never
-			// from parent_ref (optional and written by the model). Pins and allow rules
-			// are never copied. Gate-off caller or no scope: created as before.
+			// Target gate: a child follows the gate of the calling scope, and a gated
+			// child keeps the block rules of the calling task. Read from the caller's
+			// scope, never from parent_ref (optional and written by the model). Pins
+			// and allow rules are never copied. A caller whose gate the operator
+			// switched off spawns ungated children; no scope at all leaves gate nil,
+			// which is the default (on).
 			var gate *bool
 			var blockRules []db.TaskInterceptRuleInput
-			if scope, ok := intercept.TargetScopeFromContext(ctx); ok && scope.Enabled != nil && scope.Enabled() {
+			scope, hasScope := intercept.TargetScopeFromContext(ctx)
+			if hasScope && (scope.Enabled == nil || !scope.Enabled()) {
+				off := false
+				gate = &off
+			}
+			if hasScope && scope.Enabled != nil && scope.Enabled() {
 				on := true
 				gate = &on
 				if callerID, err := strconv.ParseInt(scope.TaskID, 10, 64); err == nil && callerID > 0 {
