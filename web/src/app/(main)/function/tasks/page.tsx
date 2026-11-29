@@ -3167,6 +3167,7 @@ function CreateTaskSheet({
   const [timeoutMin, setTimeoutMin] = React.useState(""); // task-level timeout (minutes); empty/0 = no limit
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner heartbeat (minutes); default 10, minimum 10 (matching the backend)
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // dispatch a seed intent at creation so the worker starts without waiting for the first planner round; off by default, standard plan-then-execute
+  const [targetGate, setTargetGate] = React.useState(true); // approval gate for asset targets; on by default (safe default), off = the agent reaches targets without a human approval
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // asset coverage feature; on by default. Off = no coverage computed/displayed, no scope accumulation, scope-related tools hidden (company links unaffected)
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // task-level asset intercept rules (this task only, never entering the global table)
   const [credentials, setCredentials] = React.useState<TaskCredentialInput[]>([]); // test accounts declared at creation (#3); an empty password = the agent registers that account and records it
@@ -3237,6 +3238,7 @@ function CreateTaskSheet({
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
+        targetGate,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3258,6 +3260,7 @@ function CreateTaskSheet({
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
+      setTargetGate(true);
       setInterceptRules([]);
       setCredentials([]);
       setUploadCount(0);
@@ -3538,6 +3541,17 @@ function CreateTaskSheet({
                   <p className="text-muted-foreground text-xs">
                     {t(
                       "When enabled, the \"description + goal\" is dispatched as one intent right at creation; the worker starts without waiting for the first planning round and the planner takes over afterwards to judge/follow up. Recommended for settings like CTF where one run usually solves it directly; disabled follows the standard plan-then-execute flow.",
+                    )}
+                  </p>
+                </div>
+                <div className="grid gap-2">
+                  <label htmlFor="target-gate" className="flex items-center gap-2 text-sm">
+                    <Checkbox id="target-gate" checked={targetGate} onCheckedChange={(v) => setTargetGate(!!v)} />
+                    {t("Target approval gate")}
+                  </label>
+                  <p className="text-muted-foreground text-xs">
+                    {t(
+                      "On by default: before a tool call reaches a new target host, the agent waits for an operator approval under Intercept. Turn it off only for targets you fully control.",
                     )}
                   </p>
                 </div>

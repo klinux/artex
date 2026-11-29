@@ -2361,7 +2361,7 @@
   "The task is directly inherited by unarchived task #{id}; archive the dependent task first": "Tác vụ này được tác vụ chưa lưu trữ #{id} kế thừa trực tiếp; hãy lưu trữ tác vụ phụ thuộc trước",
   "The two new passwords do not match": "Hai mật khẩu mới không khớp",
   "The two passwords do not match": "Hai mật khẩu không khớp",
-  "The username is fixed as {username}. Enter the current password to verify; login tokens issued before the change stay valid until they expire.": "Tên người dùng cố định là {username}. Nhập mật khẩu hiện tại để xác minh; token đăng nhập cấp trước thay đổi vẫn hợp lệ cho tới khi hết hạn.",
+  "The username is fixed as {username}. Enter the current password to verify; the change signs out all other sessions, and this browser gets a new 12-hour session.": "Tên người dùng cố định là {username}. Nhập mật khẩu hiện tại để xác minh; thay đổi sẽ đăng xuất mọi phiên khác, còn trình duyệt này nhận một phiên mới có hiệu lực 12 giờ.",
   "Theme Mode": "Chế độ giao diện",
   "Theme Preset": "Giao diện đặt sẵn",
   "These task-level rules are prefilled when the template is applied (intercept/allow, effective only for new tasks, never global).": "Các quy tắc cấp tác vụ này được điền sẵn khi áp dụng mẫu (chặn/cho phép, chỉ hiệu lực với tác vụ mới, không bao giờ toàn cục).",
@@ -2793,5 +2793,7 @@
   "Browser extension token": "Token tiện ích trình duyệt",
   "Paste this token into the ARTEX Traffic Capture extension. It can only upload captured traffic (POST /api/traffic/ingest), is valid for 30 days, and is revoked when the password changes. It is shown once; generate a new one if you lose it.": "Dán token này vào tiện ích ARTEX Traffic Capture. Nó chỉ có thể tải lên lưu lượng đã thu (POST /api/traffic/ingest), có hiệu lực 30 ngày và bị thu hồi khi đổi mật khẩu. Token chỉ hiển thị một lần; nếu làm mất, hãy tạo token mới.",
   "Generate extension token": "Tạo token tiện ích",
-  "Expires {date}": "Hết hạn {date}"
+  "Expires {date}": "Hết hạn {date}",
+  "Target approval gate": "Cổng phê duyệt mục tiêu",
+  "On by default: before a tool call reaches a new target host, the agent waits for an operator approval under Intercept. Turn it off only for targets you fully control.": "Bật theo mặc định: trước khi một lệnh gọi công cụ tiếp cận một máy chủ mục tiêu mới, agent chờ người vận hành phê duyệt trong mục Intercept. Chỉ tắt khi mục tiêu hoàn toàn do bạn kiểm soát."
 }

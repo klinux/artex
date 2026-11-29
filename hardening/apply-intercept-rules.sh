@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Applies the [hardening] intercept rules and skill visibility (idempotent),
-# then restarts the artex service so the interceptor reloads its rule cache.
+# Applies (enables) the [hardening] intercept rules and skill visibility
+# (idempotent). A new install already has them enabled; an existing install has
+# them seeded disabled until this script or the console enables them. Then restarts the artex service so the interceptor reloads its rule cache.
 #
 # This script does NOT source .env. Sourcing it (`set -a; . ./.env`) runs any
 # value containing $(...) as a command and expands $VARs, which can execute code

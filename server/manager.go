@@ -77,7 +77,8 @@ type Task struct {
 	notify               chan struct{}
 	lifecycleMu          sync.RWMutex
 	llmMu                sync.RWMutex
-	// targetGate is the task's opt-in to the approval gate for asset targets.
+	// targetGate is the task's approval gate for asset targets (on by default
+	// for new tasks, switchable through the API).
 	// Atomic: it is switched through the API while tool calls read it.
 	targetGate  atomic.Bool
 	interceptor *intercept.Interceptor // owner of the target gate, handed to the scope

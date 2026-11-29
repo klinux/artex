@@ -66,3 +66,7 @@ posture-runs/
 
 # benchmark runner output (one dir per run)
 benchmark-results/
+
+# Build outputs (cross-compiles land in the repo root)
+/artex.exe
+*.exe

@@ -1,7 +1,10 @@
 -- Operator approval before acquiring third-party code.
--- Opt-in: apply with hardening/apply-intercept-rules.sh (restarting the artex
--- service reloads the rule cache). Idempotent: re-running replaces the
--- [hardening] rules and the skill-visibility rows.
+-- The application seeds these rules on first start (enabled on a new install,
+-- disabled on an existing one: db/intercept_hardening_seed.go). This script
+-- (hardening/apply-intercept-rules.sh) turns them on or restores them; it is
+-- idempotent: re-running replaces the [hardening] rules with enabled copies and
+-- the skill-visibility rows. Keep in sync with db/intercept_hardening_seed.go
+-- (hardening/seed_sync_test.go checks it).
 --
 -- Priority: these rules sit BELOW the built-in safety denies on purpose.
 -- intercept.Match returns the first rule in priority-DESC order, and the

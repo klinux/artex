@@ -349,6 +349,10 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedBuiltinSkillVisibility(); err != nil {
 		return fmt.Errorf("seed skill visibility: %w", err)
 	}
+	// fresh: the first built-in rule seed has not run yet, so this start is a
+	// new install. Read before seedDefaultInterceptRules sets the flag.
+	v1, _, _ := d.GetSetting("intercept_default_rules_v1")
+	fresh := v1 != "done"
 	if err := d.seedDefaultInterceptRules(); err != nil {
 		return fmt.Errorf("seed intercept rules: %w", err)
 	}
@@ -369,6 +373,9 @@ ON CONFLICT (name) DO NOTHING`,
 	}
 	if err := d.seedTargetGateExemptions(); err != nil {
 		return fmt.Errorf("seed target-gate exemptions: %w", err)
+	}
+	if err := d.seedHardeningRules(fresh); err != nil {
+		return fmt.Errorf("seed hardening rules: %w", err)
 	}
 	return nil
 }

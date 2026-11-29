@@ -13,20 +13,22 @@ api.certspotter.com
 api.hackertarget.com
 api.threatminer.org
 web.archive.org
-archive.org
 otx.alienvault.com
 urlscan.io
 services.nvd.nist.gov
 api.osv.dev
 
 # --- Public code / advisories (downloads are still gated by the [hardening] approval rules) ---
+# Kept because nuclei (template updates), bbot (wordlists, modules) and release downloads
+# use them. github.com/api.github.com can receive data only with a token the agent should
+# not have. Gists (gist.githubusercontent.com), paste and file-drop sites are NOT listed:
+# add them to scope-domains.txt only for an engagement that needs them.
 github.com
 api.github.com
 raw.githubusercontent.com
 objects.githubusercontent.com
 release-assets.githubusercontent.com
 codeload.github.com
-gist.githubusercontent.com
 
 # --- Package registries (installs are gated by the approval rules) ---
 pypi.org
@@ -35,11 +37,6 @@ registry.npmjs.org
 proxy.golang.org
 deb.debian.org
 
-# --- Nuclei / Interactsh out-of-band testing (OAST). Remove if you do not use OAST checks:
-#     these servers accept arbitrary data, so they are also a possible exfiltration channel.
-oast.pro
-oast.live
-oast.site
-oast.online
-oast.fun
-oast.me
+# --- Nuclei / Interactsh out-of-band (OAST) servers are NOT here: they accept arbitrary
+#     data from anyone, so they are an exfiltration channel. They live in oast-domains.txt
+#     and are allowed only with EGRESS_ALLOW_OAST=1.

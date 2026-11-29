@@ -1,0 +1,10 @@
+# Nuclei / Interactsh out-of-band testing (OAST) servers. Loaded only when
+# EGRESS_ALLOW_OAST=1 (see egress-guard/README.md). These servers accept arbitrary
+# data from anyone, so allowing them also opens an exfiltration channel: enable
+# them only for engagements that need OOB checks (blind SSRF/XXE/RCE templates).
+oast.pro
+oast.live
+oast.site
+oast.online
+oast.fun
+oast.me

@@ -8,6 +8,8 @@
 #                         host/gateway (closes the host-proxy bypass). Off by default because
 #                         it edits the host INPUT chain. See README "Known gaps".
 #   UPSTREAM_DNS          comma-separated upstream resolvers; empty = host /etc/resolv.conf
+#   EGRESS_ALLOW_OAST     1 = also allow the OAST (interactsh) servers in lists/oast-domains.txt.
+#                         Off by default: they accept arbitrary data (an exfiltration channel).
 #   IPSET_TIMEOUT         seconds a resolved IP stays allowed after its last lookup (default 21600)
 #
 # Fail-closed (enforce): a blanket deny for the subnet's egress is installed BEFORE the allowlist
@@ -22,6 +24,7 @@ SUBNET="${ARTEX_SUBNET:?ARTEX_SUBNET required}"
 GW="${ARTEX_GATEWAY:?ARTEX_GATEWAY required}"
 SUBNET6="${ARTEX_SUBNET6:-}"
 FILTER_GW="${EGRESS_FILTER_GATEWAY:-0}"
+ALLOW_OAST="${EGRESS_ALLOW_OAST:-0}"
 TIMEOUT="${IPSET_TIMEOUT:-21600}"
 LISTS=/etc/egress-guard
 LOGDIR=/var/log/egress
@@ -39,6 +42,7 @@ V6_CMT="artex-egress-v6-deny"
 log() { echo "[egress-guard] $*"; }
 
 case "$MODE" in monitor|enforce|off) ;; *) log "invalid EGRESS_MODE=$MODE"; exit 1;; esac
+case "$ALLOW_OAST" in 0|1) ;; *) log "invalid EGRESS_ALLOW_OAST=$ALLOW_OAST (want 0 or 1)"; exit 1;; esac
 
 # Read a list file: strip comments/blank lines, lowercase, drop leading dots/wildcards.
 read_list() { [ -f "$1" ] || return 0; sed -e 's/#.*//' -e 's/[[:space:]]//g' "$1" | tr 'A-Z' 'a-z' | sed -e 's/^\*\.//' -e 's/^\.//' | grep -v '^$' || true; }
@@ -158,6 +162,14 @@ apply_rules() {
   log "firewall rules applied (mode=$MODE, subnet=$SUBNET)"
 }
 
+# The domain suffixes whose resolved IPs are allowed. OAST servers only on opt-in.
+allowed_domains() {
+  read_list "$LISTS/base-domains.txt"
+  read_list "$LISTS/scope-domains.txt"
+  [ "$ALLOW_OAST" = 1 ] && read_list "$LISTS/oast-domains.txt"
+  return 0
+}
+
 write_dnsmasq_conf() {
   mkdir -p "$(dirname "$CONF")" "$LOGDIR"
   {
@@ -175,8 +187,8 @@ write_dnsmasq_conf() {
     fi
   } > "$CONF"
   local n=0
-  while read -r d; do echo "ipset=/$d/artex_allow" >> "$CONF"; n=$((n+1)); done < <(read_list "$LISTS/base-domains.txt"; read_list "$LISTS/scope-domains.txt")
-  log "allowed domain suffixes: $n"
+  while read -r d; do echo "ipset=/$d/artex_allow" >> "$CONF"; n=$((n+1)); done < <(allowed_domains)
+  log "allowed domain suffixes: $n (OAST servers: $([ "$ALLOW_OAST" = 1 ] && echo allowed || echo not allowed))"
 }
 
 on_term() { log "stopping"; [ -n "${DNSMASQ_PID:-}" ] && kill "$DNSMASQ_PID" 2>/dev/null || true; cleanup_rules; exit 0; }

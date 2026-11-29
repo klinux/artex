@@ -418,10 +418,10 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 		return fmt.Errorf("browser profile: %w", err)
 	}
 
-	args := sharedBrowserArgs(profileDir, proxy, caSPKI, runtime.GOOS)
-	cmd := exec.Command(exe, args...)
-	cmd.Env = agentProcessEnv(b.cfg.Priv)
-	applyExecCredential(cmd, b.cfg.Priv) // after Env: runs as the executor, HOME in its home
+	cmd, err := sharedBrowserCommand(b.cfg.Priv, exe, sharedBrowserArgs(profileDir, proxy, caSPKI, runtime.GOOS))
+	if err != nil {
+		return err
+	}
 	cmd.Stdout = nil
 	stderr, _ := cmd.StderrPipe()
 	if stderr != nil {
@@ -449,6 +449,28 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	go b.captchaLoop(conn)
 	log.Printf("[browser] shared browser up (scope %s, profile %s, pipe=%v)", scope, profileDir, sharedBrowserUsesPipe)
 	return nil
+}
+
+// sharedBrowserCommand builds the command that starts Chromium. With the
+// privilege drop enabled it goes through the drop shim (execDropCommand), like a
+// custom script tool: the shim sets PR_SET_NO_NEW_PRIVS on its locked thread,
+// drops to the executor and execs Chromium in place, so the browser keeps the PID
+// the server waits on and kills, and a setuid binary or file capability reached
+// from it cannot give root back. SysProcAttr.Credential, used before, sets no such
+// flag. The shim execs with syscall.Exec, which keeps every descriptor without
+// close-on-exec: fds 3 and 4 of --remote-debugging-pipe (cmd.ExtraFiles) reach
+// Chromium unchanged, while what the shim's own runtime opens is close-on-exec
+// and lands above them. The environment is the allowlist (execenv_unix.go); the
+// shim rebuilds the same allowlist and sets HOME and XDG_CACHE_HOME to the
+// executor's home, so no keep list is needed.
+func sharedBrowserCommand(priv ExecPrivilege, exe string, args []string) (*exec.Cmd, error) {
+	name, argv, err := execDropCommand(priv, exe, args)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(name, argv...)
+	cmd.Env = agentProcessEnv(priv)
+	return cmd, nil
 }
 
 func drainBrowserLog(r interface{ Read([]byte) (int, error) }) {

@@ -27,6 +27,9 @@ services:
       ARTEX_SUBNET: 172.31.250.0/24
       ARTEX_GATEWAY: 172.31.250.1
       UPSTREAM_DNS: ${EGRESS_UPSTREAM_DNS:-}
+      # 1 = also allow the OAST (interactsh) servers in lists/oast-domains.txt, for
+      # nuclei out-of-band checks. Off by default: they are an exfiltration channel.
+      EGRESS_ALLOW_OAST: ${EGRESS_ALLOW_OAST:-0}
     volumes:
       - ./egress-guard/lists:/etc/egress-guard:ro
       - ./egress-guard/logs:/var/log/egress

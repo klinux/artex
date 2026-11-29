@@ -37,9 +37,9 @@ func execPrivilegeSupported() bool { return true }
 
 func serverIsRoot() bool { return os.Geteuid() == 0 }
 
-// applyExecCredential runs c as the executor identity without no_new_privs. The
-// shared browser uses it directly; custom tools and the Norma children go through
-// the shims, which also set no_new_privs. Call it
+// applyExecCredential runs c as the executor identity without no_new_privs. Only
+// tests use it now: custom tools, the shared browser and the Norma children go
+// through the shims, which also set no_new_privs. Call it
 // after c.Env is set: it points HOME and XDG_CACHE_HOME at the executor's home.
 func applyExecCredential(c *exec.Cmd, p ExecPrivilege) {
 	if !p.Enabled {
@@ -701,7 +701,7 @@ func runBashShim(argv []string) {
 // thread. The shims call this with their thread locked (runBashShim, runDropShim),
 // so the same thread goes on to exec the target and the flag is inherited by it and
 // everything it forks. Custom script tools go through the drop shim as well
-// (customToolCommand); the shared browser still takes SysProcAttr.Credential.
+// (customToolCommand), and so does the shared browser (sharedBrowserCommand).
 func enterExecutor(uid, gid int) error {
 	if err := setNoNewPrivsFn(); err != nil {
 		return fmt.Errorf("no_new_privs must be set before the executor identity is applied: %w", err)

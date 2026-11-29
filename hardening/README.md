@@ -1,19 +1,39 @@
 # hardening — operator approval for third-party code
 
-Opt-in intercept rules that pause the agent and ask the operator before it
+Intercept rules that pause the agent and ask the operator before it
 **acquires** third-party code — downloads from code/exploit hosts, `git clone`,
 package installs, and remote content piped straight into a shell — plus a
 `third-party-code-review` skill that tells the agent to hash, blocklist-check,
 read and summarize the code before running it.
 
-These rules are **not** seeded by the application; nothing changes until you
-apply them. Code the agent writes itself is not gated — only the point where
-untrusted code enters.
+Code the agent writes itself is not gated — only the point where untrusted
+code enters.
 
-Apply (idempotent; restarts the `artex` service so the interceptor reloads its
-rule cache):
+## Default: on for new installs
+
+The application seeds these rules once at startup (`db/intercept_hardening_seed.go`,
+settings flag `intercept_hardening_rules_v1`):
+
+| Install | What the seed does |
+|---|---|
+| New install (first start) | Inserts the rules **enabled** and makes the `third-party-code-review` skill visible to the executor agents. |
+| Existing install, no `[hardening]` rules | Inserts the rules **disabled**. There is no rule change log, so the seed cannot tell "never applied" from "applied and deleted"; it does not change behaviour silently. |
+| Existing install with `[hardening]` rules (you ran the script) | Touches nothing. |
+
+The seed runs once: a rule you disable or delete later is never brought back.
+
+**Turn on** (existing install, or to restore the shipped rules; idempotent,
+replaces the `[hardening]` rows with enabled copies and restarts the `artex`
+service so the interceptor reloads its rule cache):
 
     ./hardening/apply-intercept-rules.sh
+
+**Turn off**: disable or delete the `[hardening]` rules under Intercept → rules
+in the console. Deleting them all (`DELETE FROM intercept_rules WHERE name LIKE
+'[hardening]%'`) also works; the seed will not re-add them.
+
+`intercept-rules.sql` and the Go seed carry the same rules;
+`hardening/seed_sync_test.go` fails when they drift apart.
 
 Requests show up under Intercept → pending in the console. With no decision in
 30 minutes the request is denied (the agent gets the refusal and takes another
