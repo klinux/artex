@@ -31,7 +31,7 @@ It was not a line-by-line read of the whole codebase. Large upstream dependencie
 
 ## Known weaknesses (backlog)
 
-Status after the `fix/security-hardening` merge is marked in bold. Still open: the target gate (High), approval opt-in by default, isolation between tasks, the egress-guard allowlist, and plain HTTP when ARTEX_BIND_ADDR is set without TLS.
+Status after the `fix/security-hardening` merge is marked in bold. Still open: the target gate (High), approval opt-in by default, isolation between tasks, the egress-guard in-scope DNS allowance, and plain HTTP when ARTEX_BIND_ADDR is set without TLS.
 
 All of these look accidental or are design limits. None looks intentional.
 
@@ -45,7 +45,7 @@ All of these look accidental or are design limits. None looks intentional.
 | Medium | There is no isolation between tasks. All agents share one executor uid, so they can reach other tasks' run directories, processes and the shared browser profile. Server secrets stay protected. | `server/execpriv_unix.go`, `server/sharedbrowser_profile_unix.go` |
 | Medium | The session JWT is in localStorage and in a cookie without HttpOnly. There is no revocation beyond a password-version bump. **FIXED: HttpOnly SameSite=Strict cookie, 12h lifetime, logout, ingest-scoped token for the extension.** | `web/src/lib/auth.ts:21,24` |
 | Medium | The MITM proxy on :8788 has no authentication and binds all interfaces inside the container (`SslInsecure: true`). Compose limits it to 127.0.0.1. `docker run -p 8788:8788` or host networking makes it an open proxy. **FIXED: Proxy-Authorization required for non-loopback clients (ARTEX_PROXY_AUTH, ARTEX_PROXY_PASSWORD).** | `Dockerfile` CMD, `traffic/traffic.go:339` |
-| Medium | The egress-guard base allowlist includes github.com, gist.githubusercontent.com and oast.*. In-scope suffixes are allowed by DNS answer. | `egress-guard/lists/base-domains.txt` |
+| Medium | The egress-guard base allowlist includes github.com, gist.githubusercontent.com and oast.*. In-scope suffixes are allowed by DNS answer. **PARTIAL: gist.githubusercontent.com and bare archive.org removed; the OAST servers moved to lists/oast-domains.txt, loaded only with EGRESS_ALLOW_OAST=1. github.com stays (nuclei/bbot), and in-scope suffixes are still allowed by DNS answer.** | `egress-guard/lists/base-domains.txt` |
 | Low/Medium | Rules written against a deferred or MCP tool name do not match calls made through ExecuteExtraTool. **FIXED: rules match the inner tool of ExecuteExtraTool calls.** | `server/intercept.go:831`, `third_party/norma/tool/deferred.go:269` |
 | Low | Custom Python tools do not set no_new_privs. This is mitigated by stripping setuid and by compose `no-new-privileges`. **FIXED: custom tools start through the drop shim (the shared browser still does not).** | `server/customtool.go:539` |
 | Low | ARTEX_BIND_ADDR exposes the API over plain HTTP. Put TLS in front. | `docker-compose.yml` |
