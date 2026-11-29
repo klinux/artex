@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/agent"
 )
 
 // Shared browser API (Function → Browser in the web UI).
@@ -45,6 +47,7 @@ func (s *Server) browserStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := "operator"
+	var es agent.ExecScope
 	if r.Body != nil {
 		var req struct {
 			TaskID    int64  `json:"task_id"`
@@ -54,8 +57,10 @@ func (s *Server) browserStart(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case req.TaskID > 0:
 				scope = fmt.Sprintf("task-%d", req.TaskID)
+				es = agent.ExecScope{TaskID: req.TaskID}
 			case strings.TrimSpace(req.SessionID) != "":
 				scope = "session-" + sanitizeProfileScope(req.SessionID)
+				es = agent.ExecScope{SessionID: req.SessionID}
 			}
 		}
 	}
@@ -72,7 +77,14 @@ func (s *Server) browserStart(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
-	if err := s.browser.Ensure(ctx, scope, proxy, caCertPath, ""); err != nil {
+	// The scope's own uid with the per-task layout (allocated when the task has
+	// not run yet); the operator scope runs as the untasked executor.
+	priv, err := s.m.execPrivForScope(s.execPriv, es, true)
+	if err != nil {
+		writeErr(w, 409, "start the shared browser: "+err.Error())
+		return
+	}
+	if err := s.browser.Ensure(ctx, scope, priv, proxy, caCertPath, ""); err != nil {
 		writeErr(w, 500, "start the shared browser: "+err.Error())
 		return
 	}

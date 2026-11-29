@@ -1729,6 +1729,7 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	}
 	if registered == nil {
 		m.forgetTask(id, n)
+		m.releaseScopeIdentityLogged(pgdb.TargetScopeRef{TaskID: n})
 		return result, nil
 	}
 
@@ -1784,6 +1785,8 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		}
 	}
 	m.forgetTask(id, n)
+	// The task is gone: its executor uid is reaped and released (design 5.1).
+	m.releaseScopeIdentityLogged(pgdb.TargetScopeRef{TaskID: n})
 	if err := errors.Join(finalizeErrs...); err != nil {
 		return result, &taskDeleteCommittedError{err: err}
 	}

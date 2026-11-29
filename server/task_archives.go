@@ -297,6 +297,8 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	delete(s.taskAgents, taskID)
 	s.taskAgentMu.Unlock()
 	s.m.forgetTask(taskID, job.TaskID)
+	// Archived: the task's uid is reaped and released; a restore gets a new one.
+	s.m.releaseScopeIdentityLogged(pgdb.TargetScopeRef{TaskID: job.TaskID})
 	return nil
 }
 
@@ -396,6 +398,11 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 			runErr = errors.Join(runErr, files.rollback())
 		}
 	}()
+	// With the per-task layout the restored task gets a new uid (its old one was
+	// released by the archive) and its files are given to it (design 5.1).
+	if err := s.m.adoptScopeFiles(s.ctx, pgdb.TargetScopeRef{TaskID: job.TaskID}); err != nil {
+		return err
+	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_database", 70)
 	var warnings []string
 	if llmRecordsFile != nil {

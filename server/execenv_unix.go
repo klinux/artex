@@ -37,6 +37,7 @@ var executorEnvNames = nameSet(
 	"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS",
 	"PLAYWRIGHT_BROWSERS_PATH",
 	envExecBash, envExecUID, envExecGID, envExecHome,
+	envExecLayout, envExecUIDRange, envExecLegacy, envExecHomes, envExecTmps,
 )
 
 func nameSet(names ...string) map[string]bool {

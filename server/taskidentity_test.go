@@ -130,7 +130,7 @@ func (s *cleanSweeper) Clean(_ context.Context, uid uint32) (bool, error) {
 	return true, nil
 }
 
-func TestTaskIdentityAuditAllocatesWithoutApplying(t *testing.T) {
+func TestTaskIdentityAuditAllocates(t *testing.T) {
 	m := isolationTestManager(t)
 	ctx := context.Background()
 	o := TaskIsolationOptions{Mode: "audit", UIDRange: "23000-23002", Priv: testExecPriv, Epoch: "test-e1"}
@@ -138,14 +138,15 @@ func TestTaskIdentityAuditAllocatesWithoutApplying(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// P1a cannot migrate: identities on, layout still shared, nothing persisted.
-	if iso.Mode != execid.ModeAudit || iso.Layout != execid.LayoutShared || !iso.Identities || !iso.MigrationDeferred || iso.Range != (execid.UIDRange{Low: 23000, High: 23002}) {
+	// The first audit start migrates to the per-task layout (P1b): the plan asks
+	// for the migration, which ApplyTaskLayout performs and only then persists.
+	if iso.Mode != execid.ModeAudit || iso.Layout != execid.LayoutPerTask || !iso.Identities || iso.MigrationDeferred || !iso.Migrate || iso.Range != (execid.UIDRange{Low: 23000, High: 23002}) {
 		t.Fatalf("audit start-up: %+v", iso)
 	}
 	if s, _ := m.pg.ExecLayout(); s.Set {
-		t.Fatalf("layout persisted before any migration: %+v", s)
+		t.Fatalf("layout persisted before the migration ran: %+v", s)
 	}
-	if !strings.Contains(iso.String(), "layout_migration=deferred") {
+	if !strings.Contains(iso.String(), "layout_migration=pending") {
 		t.Fatalf("log line: %s", iso)
 	}
 	m.SetTaskIsolation(iso)

@@ -115,13 +115,14 @@ func openScanOutput(root, path string) (*os.File, error) {
 	return openScanOutputFromWorkRoot(&workRoot{Root: r, dir: absRoot}, path)
 }
 
-func openScanOutputInBase(base, dir, path string) (f *os.File, err error) {
+func openScanOutputInBase(ctx context.Context, base, dir, path string) (f *os.File, err error) {
 	if strings.TrimSpace(base) == "" {
 		return openScanOutput(dir, path)
 	}
 	// The open runs as the executor when the privilege drop is active
-	// (filetools_identity.go); the descriptor is then read by the server.
-	idErr := RunAsFileToolIdentity(func() {
+	// (filetools_identity.go), as the run's own uid with the per-task layout; the
+	// descriptor is then read by the server.
+	idErr := RunAsScopeFileIdentity(ctx, func() {
 		w, oerr := openWorkRoot(base, dir)
 		if oerr != nil {
 			err = oerr
@@ -183,7 +184,7 @@ func (t *ToolSet) runScanIngest(ctx context.Context, in json.RawMessage, tc *act
 	if tc != nil {
 		root = tc.WorkingDir
 	}
-	f, err := openScanOutputInBase(t.workBase, root, a.Path)
+	f, err := openScanOutputInBase(ctx, t.workBase, root, a.Path)
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}

@@ -30,6 +30,11 @@ import (
 // validity, operator hold (operatorActiveLocked), and active lease on every
 // HTTP request and every WebSocket message so operator take-over cannot be
 // bypassed even if the token is read.
+//
+// With the per-task layout /proc/<pid>/cmdline stays world-readable (no hidepid),
+// so another task's uid can read the token too. TODO(P2, design 4 and 8): accept
+// a connection only when its socket owner (sock_diag SocketOwner) is the uid of
+// the token's holder, i.e. the scope the browser currently runs as.
 type cdpProxy struct {
 	b        *sharedBrowser
 	ln       net.Listener

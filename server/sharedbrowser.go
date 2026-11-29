@@ -140,7 +140,8 @@ type sharedBrowser struct {
 	cmd          *exec.Cmd
 	conn         *cdpConn
 	cdpProxy     *cdpProxy
-	profileScope string // isolated per-task / per-session scope
+	profileScope string        // isolated per-task / per-session scope
+	priv         ExecPrivilege // the identity the running browser was started as
 	proxy        string
 	caSPKI       string // SHA-256 base64 SPKI pin of ARTEX's recording CA
 	lastErr      string
@@ -338,8 +339,10 @@ func sharedBrowserArgs(profileDir, proxy, caSPKI, goos string) []string {
 }
 
 // Ensure starts the browser for the given isolated profile scope (task or
-// session), or restarts it when the scope, proxy, or capture CA pin changed.
-func (b *sharedBrowser) Ensure(ctx context.Context, scope, proxy, caCertPath, holder string) error {
+// session) as priv, or restarts it when the scope, the identity, the proxy, or the
+// capture CA pin changed. With the per-task layout priv is the scope's uid, so a
+// scope switch also switches the browser's uid (design D10).
+func (b *sharedBrowser) Ensure(ctx context.Context, scope string, priv ExecPrivilege, proxy, caCertPath, holder string) error {
 	scope = sanitizeProfileScope(scope)
 	var caSPKI string
 	if proxy != "" && caCertPath != "" {
@@ -357,7 +360,7 @@ func (b *sharedBrowser) Ensure(ctx context.Context, scope, proxy, caCertPath, ho
 	b.mu.Lock()
 	now := b.now()
 	running := b.conn != nil
-	same := b.profileScope == scope && b.proxy == proxy && b.caSPKI == caSPKI
+	same := b.profileScope == scope && b.priv == priv && b.proxy == proxy && b.caSPKI == caSPKI
 	busyOther := running && !same && (b.operatorActiveLocked(now) || (b.lease.holder != "" && b.lease.holder != holder && b.lease.activeLocked(now)))
 	otherLabel := b.lease.label
 	b.mu.Unlock()
@@ -374,7 +377,7 @@ func (b *sharedBrowser) Ensure(ctx context.Context, scope, proxy, caCertPath, ho
 		log.Printf("[browser] profile/proxy changed (%s -> %s); restarting shared browser", b.profileScope, scope)
 		b.stopLocked()
 	}
-	err := b.launch(ctx, scope, proxy, caSPKI)
+	err := b.launch(ctx, scope, priv, proxy, caSPKI)
 	b.mu.Lock()
 	if err != nil {
 		b.lastErr = err.Error()
@@ -405,7 +408,7 @@ func (b *sharedBrowser) IssueMCPEndpoint(holder string) (endpoint string, revoke
 	return ep, rev, nil
 }
 
-func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string) error {
+func (b *sharedBrowser) launch(ctx context.Context, scope string, priv ExecPrivilege, proxy, caSPKI string) error {
 	exe := b.cfg.Executable
 	if exe == "" {
 		var err error
@@ -413,12 +416,12 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 			return err
 		}
 	}
-	profileDir, err := prepareSharedBrowserProfileDir(b.cfg.ProfileDir, scope, b.cfg.Priv)
+	profileDir, err := prepareSharedBrowserProfileDir(b.cfg.ProfileDir, scope, priv)
 	if err != nil {
 		return fmt.Errorf("browser profile: %w", err)
 	}
 
-	cmd, err := sharedBrowserCommand(b.cfg.Priv, exe, sharedBrowserArgs(profileDir, proxy, caSPKI, runtime.GOOS))
+	cmd, err := sharedBrowserCommand(priv, exe, sharedBrowserArgs(profileDir, proxy, caSPKI, runtime.GOOS))
 	if err != nil {
 		return err
 	}
@@ -434,7 +437,7 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	}
 
 	b.mu.Lock()
-	b.cmd, b.conn, b.profileScope, b.proxy, b.caSPKI = cmd, conn, scope, proxy, caSPKI
+	b.cmd, b.conn, b.profileScope, b.priv, b.proxy, b.caSPKI = cmd, conn, scope, priv, proxy, caSPKI
 	b.pages = map[string]*sbPage{}
 	b.sessions = map[string]string{}
 	b.captcha = map[string]sbCaptcha{}

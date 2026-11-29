@@ -80,7 +80,7 @@ func (f *bbotConfinedFixture) outsidePaths(t *testing.T) []string {
 func TestOpenBbotOutputConfined(t *testing.T) {
 	f := newBbotConfinedFixture(t)
 	for _, p := range f.outsidePaths(t) {
-		if file, err := openBbotOutput(f.base, f.runDir, p); err == nil {
+		if file, err := openBbotOutput(context.Background(), f.base, f.runDir, p); err == nil {
 			file.Close()
 			t.Errorf("openBbotOutput(%q) opened a file outside the run directory", p)
 		}
@@ -91,11 +91,11 @@ func TestOpenBbotOutputConfined(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.symlink(t, "output.json", "lnin")
-	if file, err := openBbotOutput(f.base, f.runDir, "lnin"); err == nil {
+	if file, err := openBbotOutput(context.Background(), f.base, f.runDir, "lnin"); err == nil {
 		file.Close()
 		t.Error("a symlink inside the run directory was opened")
 	}
-	if file, err := openBbotOutput(f.base, f.runDir, "."); err == nil {
+	if file, err := openBbotOutput(context.Background(), f.base, f.runDir, "."); err == nil {
 		file.Close()
 		t.Error("the run directory itself was opened")
 	}
@@ -105,7 +105,7 @@ func TestOpenBbotOutputConfined(t *testing.T) {
 		"base as working dir":     {f.base, f.base},
 		"working dir not in base": {filepath.Join(f.base, "tasks"), filepath.Join(f.base, "keys")},
 	} {
-		if file, err := openBbotOutput(c[0], c[1], "output.json"); err == nil {
+		if file, err := openBbotOutput(context.Background(), c[0], c[1], "output.json"); err == nil {
 			file.Close()
 			t.Errorf("%s: openBbotOutput(%q, %q) opened a file", name, c[0], c[1])
 		}
@@ -113,7 +113,7 @@ func TestOpenBbotOutputConfined(t *testing.T) {
 
 	// A run directory reached by a symlink is refused, as for the file tools.
 	f.symlink(t, filepath.Join(f.base, "keys"), filepath.Join("..", "i8"))
-	if file, err := openBbotOutput(f.base, filepath.Join(f.base, "tasks", "1", "i8"), "jwt.key"); err == nil {
+	if file, err := openBbotOutput(context.Background(), f.base, filepath.Join(f.base, "tasks", "1", "i8"), "jwt.key"); err == nil {
 		file.Close()
 		t.Error("a run directory that is a symlink was opened")
 	}
@@ -121,7 +121,7 @@ func TestOpenBbotOutputConfined(t *testing.T) {
 	// A benign file in the run directory is still read and parsed, by relative and
 	// by absolute path.
 	for _, p := range []string{"output.json", inside} {
-		file, err := openBbotOutput(f.base, f.runDir, p)
+		file, err := openBbotOutput(context.Background(), f.base, f.runDir, p)
 		if err != nil {
 			t.Fatalf("openBbotOutput(%q): %v", p, err)
 		}

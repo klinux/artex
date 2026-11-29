@@ -143,19 +143,19 @@ func TestFileToolsRunAsExecutorAsRoot(t *testing.T) {
 func TestIngestOpenRunsAsExecutorAsRoot(t *testing.T) {
 	f := newFileIdentityFixture(t)
 	SetFileToolIdentity(&FileToolIdentity{UID: testExecID, GID: testExecID})
-	if file, err := openBbotOutput(f.base, f.work, "root-only.txt"); err == nil || !errors.Is(err, fs.ErrPermission) {
+	if file, err := openBbotOutput(context.Background(), f.base, f.work, "root-only.txt"); err == nil || !errors.Is(err, fs.ErrPermission) {
 		if file != nil {
 			file.Close()
 		}
 		t.Errorf("ingest_bbot open of a root-only file: %v, want permission denied", err)
 	}
-	if file, err := openScanOutputInBase(f.base, f.work, "root-only.txt"); err == nil || !errors.Is(err, fs.ErrPermission) {
+	if file, err := openScanOutputInBase(context.Background(), f.base, f.work, "root-only.txt"); err == nil || !errors.Is(err, fs.ErrPermission) {
 		if file != nil {
 			file.Close()
 		}
 		t.Errorf("ingest_scan_output open of a root-only file: %v, want permission denied", err)
 	}
-	file, err := openBbotOutput(f.base, f.work, "shared.txt")
+	file, err := openBbotOutput(context.Background(), f.base, f.work, "shared.txt")
 	if err != nil {
 		t.Fatalf("ingest_bbot open of a shared file: %v", err)
 	}

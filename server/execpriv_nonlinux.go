@@ -13,3 +13,6 @@ var errNoNewPrivsUnsupported = errors.New("no_new_privs: PR_SET_NO_NEW_PRIVS is 
 func setNoNewPrivileges() error { return errNoNewPrivsUnsupported }
 
 var setNoNewPrivsFn = setNoNewPrivileges
+
+// dropBoundingCaps: capability bounding sets are Linux only.
+func dropBoundingCaps() {}

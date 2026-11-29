@@ -12,16 +12,16 @@ import (
 	"github.com/Autumn-27/artex/execid"
 )
 
-// Per-task executor identities, phase P1a of docs/design/task-egress-isolation.md:
-// the flag, the persisted layout, and a uid per task and conversation recorded in
-// exec_identities. Nothing here changes how agent processes start: every process
-// still runs as the legacy executor (ExecPrivilege). Phase P1b reads the identity
-// through Manager.TaskIdentity at each spawn site (design 5.2).
+// Per-task executor identities, docs/design/task-egress-isolation.md: the flag,
+// the persisted layout, and a uid per task and conversation recorded in
+// exec_identities (P1a). With the per-task layout (P1b, tasklayout*.go) every
+// spawn site and the file tools read the identity through Manager.TaskIdentity
+// (design 5.2).
 
 // Capabilities of this build, read by execid.PlanStartup.
 const (
-	// TODO(P1b): the shared -> per-task layout migration (design 5.3).
-	layoutMigrationAvailable = false
+	// The shared -> per-task layout migration (design 5.3, ApplyTaskLayout).
+	layoutMigrationAvailable = true
 	// TODO(P1b-P3): per-task spawning, proxy gate and firewall; until then
 	// ARTEX_TASK_ISOLATION=on is refused at start-up (design 5.10).
 	isolationEnforcementAvailable = false
@@ -36,8 +36,11 @@ type TaskIsolation struct {
 	// MigrationDeferred: the mode asks for the per-task layout, which this build
 	// cannot migrate to yet; identities are recorded but not applied.
 	MigrationDeferred bool
-	Range             execid.UIDRange
-	Epoch             execid.Epoch
+	// Migrate: the stored layout is shared and the mode asks for per-task.
+	// ApplyTaskLayout migrates the directories and then persists the layout.
+	Migrate bool
+	Range   execid.UIDRange
+	Epoch   execid.Epoch
 }
 
 // String renders the state for the start-up log.
@@ -48,6 +51,9 @@ func (t TaskIsolation) String() string {
 	}
 	if t.MigrationDeferred {
 		s += " layout_migration=deferred"
+	}
+	if t.Migrate {
+		s += " layout_migration=pending"
 	}
 	return s
 }
@@ -89,11 +95,7 @@ func ResolveTaskIsolation(ctx context.Context, pg *pgdb.DB, o TaskIsolationOptio
 	if err != nil {
 		return TaskIsolation{}, err
 	}
-	if plan.Migrate {
-		// Unreachable while layoutMigrationAvailable is false.
-		return TaskIsolation{}, errors.New("task isolation: the per-task layout migration is not implemented in this build")
-	}
-	iso := TaskIsolation{Mode: plan.Mode, Layout: plan.Layout, Identities: plan.Identities, MigrationDeferred: plan.MigrationDeferred}
+	iso := TaskIsolation{Mode: plan.Mode, Layout: plan.Layout, Identities: plan.Identities, MigrationDeferred: plan.MigrationDeferred, Migrate: plan.Migrate}
 	if !iso.Identities {
 		return iso, nil
 	}
@@ -162,9 +164,15 @@ func sweepReleasedIdentities(ctx context.Context, pg *pgdb.DB, epoch execid.Epoc
 type taskIdentities struct {
 	iso TaskIsolation
 	pg  *pgdb.DB
-	// cache holds active uids only. TODO(P1b): the release sequence of design
-	// 5.1 must delete the scope's entry after pgdb.ReleaseExecIdentity.
+	// cache holds active uids only; releaseScopeIdentity deletes a released
+	// scope's entry.
 	cache sync.Map // pgdb.TargetScopeRef -> execid.Identity
+	// layout is the per-task layout, set by ApplyTaskLayout; nil with the shared
+	// layout (identities are then only recorded).
+	layout *taskLayout
+	// adopting holds the scopes whose fresh uid still has to take over the
+	// scope's directories (a failed adoption is retried at the next lookup).
+	adopting sync.Map // pgdb.TargetScopeRef -> struct{}
 }
 
 // SetTaskIsolation installs the start-up result of ResolveTaskIsolation. It must
@@ -227,6 +235,20 @@ func (m *Manager) EnsureTaskIdentity(ctx context.Context, scope pgdb.TargetScope
 		return id.(execid.Identity), true, nil
 	}
 	uid, fresh, err := r.pg.AllocateExecIdentity(ctx, scope, r.iso.Range.Low, r.iso.Range.High, string(r.iso.Epoch))
+	if err == nil && r.layout != nil {
+		// A fresh uid takes over what the scope already has on disk: a task run
+		// again after its uid was released, an archive restore, or a closed task
+		// the layout migration left root-only (design 5.1, 5.3).
+		if fresh {
+			r.adopting.Store(scope, struct{}{})
+		}
+		if _, pending := r.adopting.Load(scope); pending {
+			if aerr := r.layout.adoptScope(scope, execid.IdentityFor(uid)); aerr != nil {
+				return execid.Identity{}, false, fmt.Errorf("%s cannot start: give its directories to executor uid %d: %w", scopeLabel(scope), uid, aerr)
+			}
+			r.adopting.Delete(scope)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, pgdb.ErrExecIdentityExhausted) {
 			return execid.Identity{}, false, fmt.Errorf("%s cannot start: %w", scopeLabel(scope), err)

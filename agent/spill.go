@@ -23,13 +23,15 @@ import (
 // 0600). The server sets both when agent processes run as the executor
 // (server/execpriv_unix.go); nil keeps the spill in <run dir>/cmd-output.
 var (
-	spillDirMaker   func(base, dir string) error
+	spillDirMaker   func(base, dir string, scope ExecScope) error
 	spillFileSharer func(dir string) error
 )
 
 // SetSpillDirMaker sets how spill directories are created and how the spill files in
 // one are shared with the executor. Call it before any agent runs.
-func SetSpillDirMaker(mkdir func(base, dir string) error, share func(dir string) error) {
+// The sharer gets no scope: the spill directory, which only the server can change,
+// already carries the group of its scope.
+func SetSpillDirMaker(mkdir func(base, dir string, scope ExecScope) error, share func(dir string) error) {
 	spillDirMaker, spillFileSharer = mkdir, share
 }
 
@@ -49,11 +51,11 @@ func SessionSpillDir(base, sessionID string) string {
 // <run dir>/cmd-output, which Norma creates on the first spill. With one it is
 // spillDir, created here; when that fails the run gets no spill directory and
 // oversized output is truncated instead.
-func toolOutputDir(base, runDir, spillDir string) string {
+func toolOutputDir(base, runDir, spillDir string, scope ExecScope) string {
 	if spillDirMaker == nil {
 		return filepath.Join(runDir, "cmd-output")
 	}
-	if err := spillDirMaker(base, spillDir); err != nil {
+	if err := spillDirMaker(base, spillDir, scope); err != nil {
 		slog.Warn("[agent] spill directory creation failed", "dir", spillDir, "err", err)
 		return ""
 	}
@@ -62,12 +64,12 @@ func toolOutputDir(base, runDir, spillDir string) string {
 
 // TaskToolOutputDir is the ToolOutputDir of a task agent that works in runDir.
 func TaskToolOutputDir(base string, taskID int64, runDir string) string {
-	return toolOutputDir(base, runDir, TaskSpillDir(base, strconv.FormatInt(taskID, 10)))
+	return toolOutputDir(base, runDir, TaskSpillDir(base, strconv.FormatInt(taskID, 10)), ExecScope{TaskID: taskID})
 }
 
 // SessionToolOutputDir is the ToolOutputDir of a chat that works in runDir.
 func SessionToolOutputDir(base, sessionID, runDir string) string {
-	return toolOutputDir(base, runDir, SessionSpillDir(base, sessionID))
+	return toolOutputDir(base, runDir, SessionSpillDir(base, sessionID), ExecScope{SessionID: sessionID})
 }
 
 // spillMarker is in every result whose full output Capture wrote to a spill file.

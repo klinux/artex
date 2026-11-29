@@ -39,6 +39,14 @@ type isolationProbeSpec struct {
 	Unreadable []string `json:"unreadable,omitempty"`
 	// Unwritable are directories no agent process may create an entry in.
 	Unwritable []string `json:"unwritable,omitempty"`
+	// Writable are directories the probe must be able to create an entry in (its
+	// own run directory: the positive control of the per-task probe).
+	Writable []string `json:"writable,omitempty"`
+	// Unlistable are directories the probe must not be able to list.
+	Unlistable []string `json:"unlistable,omitempty"`
+	// Foreign are processes of another task the probe must not signal, nor read
+	// the environment or memory of.
+	Foreign []int `json:"foreign,omitempty"`
 	// DB names the server's database at each host its DSN lists, fallbacks included:
 	// the real address the server connects to, never one the self-test picks. The
 	// probe connects to each without a password.
@@ -72,7 +80,7 @@ func IsolationSelfTest(p ExecPrivilege, t IsolationTargets) error {
 	}
 	failures = append(failures, replaceableDirFailures(spec.Unwritable, p.UID, p.GID)...)
 	failures = append(failures, skillTreeFailures(t.SkillDir, p.UID, p.GID)...)
-	rep, err := runIsolationProbe(spec)
+	rep, err := runIsolationProbe(spec, nil)
 	if err != nil {
 		failures = append(failures, fmt.Sprintf("the probe did not run through the Bash shim: %v", err))
 	} else {
@@ -258,7 +266,9 @@ func fileToolIsolationFailures(secrets []string) []string {
 // runIsolationProbe starts the probe the way the agent's Bash starts: "bash" looked
 // up on PATH, where InstallBashShim put the shim that drops to the executor. bash
 // then execs this binary as the probe, which gets the spec on stdin.
-func runIsolationProbe(spec isolationProbeSpec) (isolationProbeReport, error) {
+//
+// env is layered onto the server's environment, as Norma layers a run's BashEnv.
+func runIsolationProbe(spec isolationProbeSpec, env []string) (isolationProbeReport, error) {
 	var rep isolationProbeReport
 	self, err := os.Executable()
 	if err != nil {
@@ -272,6 +282,9 @@ func runIsolationProbe(spec isolationProbeSpec) (isolationProbeReport, error) {
 	defer cancel()
 	c := exec.CommandContext(ctx, "bash", "-c", `exec "$0" `+isolationProbeArg, self)
 	c.Dir = "/"
+	if len(env) > 0 {
+		c.Env = append(os.Environ(), env...)
+	}
 	c.Stdin = bytes.NewReader(in)
 	var stderr bytes.Buffer
 	c.Stderr = &stderr
@@ -340,6 +353,33 @@ func checkIsolationAsExecutor(spec isolationProbeSpec) []string {
 			f.Close()
 			os.Remove(name)
 			fail("Bash can create files in %s", dir)
+		}
+	}
+	for _, dir := range spec.Writable {
+		f, err := os.CreateTemp(dir, ".artex-isolation-probe-*")
+		if err != nil {
+			fail("Bash cannot create files in its own directory %s: %v", dir, err)
+			continue
+		}
+		name := f.Name()
+		f.Close()
+		os.Remove(name)
+	}
+	for _, dir := range spec.Unlistable {
+		if entries, err := os.ReadDir(dir); err == nil {
+			fail("Bash can list %s (%d entries)", dir, len(entries))
+		}
+	}
+	for _, pid := range spec.Foreign {
+		if err := syscall.Kill(pid, 0); err == nil || !errors.Is(err, syscall.EPERM) {
+			fail("Bash can signal process %d of another task (kill: %v)", pid, err)
+		}
+		for _, name := range []string{"environ", "mem"} {
+			path := "/proc/" + strconv.Itoa(pid) + "/" + name
+			if f, err := os.Open(path); err == nil {
+				f.Close()
+				fail("Bash can read %s of another task", path)
+			}
 		}
 	}
 	for _, kv := range os.Environ() {

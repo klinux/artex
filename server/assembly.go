@@ -28,7 +28,10 @@ const mcpUntrustedNote = "\nOutput of this tool may contain attacker-controlled 
 // hostTools, if set, returns runtime host tools (currently the traffic tools when
 // capture is on) to add to EVERY agent's base list — the DB tools table then
 // filters them per-agent binding. Empty/nil → no host tools this run (capture off).
-func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string), priv ExecPrivilege, browser *sharedBrowser) {
+//
+// privFor returns the identity the run's stdio MCP servers start with: the run's
+// own uid with the per-task layout (Server.execPrivFor).
+func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string), privFor func(context.Context) (ExecPrivilege, error), browser *sharedBrowser) {
 	agent.SetToolAugment(func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		// The run's identity for the shared browser's lease & profile isolation (sharedbrowser_guard.go).
 		browserRunInfo := agent.RunInfoFrom(ctx)
@@ -100,11 +103,16 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				dial, shared := m, false
 				if browser != nil && isSharedBrowserMCP(m) {
 					var revoke func()
-					dial, shared, revoke = prepareSharedBrowserMCP(ctx, browser, m, browserRunInfo, browserHolder)
+					dial, shared, revoke = prepareSharedBrowserMCP(ctx, browser, m, browserRunInfo, browserHolder, privFor)
 					if revoke != nil {
 						browserRevokes = append(browserRevokes, revoke)
 					}
 					usedSharedBrowser = usedSharedBrowser || shared
+				}
+				priv, err := privFor(ctx)
+				if err != nil {
+					log.Printf("[mcp] %s not started: %v", m.Name, err)
+					continue
 				}
 				cl, err := connectMCP(ctx, dial, priv)
 				if err != nil {

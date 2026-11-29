@@ -229,8 +229,10 @@ func (s *Server) pgDeleteConversation(w http.ResponseWriter, r *http.Request) {
 }
 
 // removeConversationSpill removes the command-output spill directory of a deleted
-// conversation's chat session (<data>/spill/sessions/conv-<id>).
+// conversation's chat session (<data>/spill/sessions/conv-<id>), and releases the
+// conversation's executor uid (design 5.1).
 func (s *Server) removeConversationSpill(id int64) {
+	s.m.releaseScopeIdentityLogged(db.TargetScopeRef{ConversationID: id})
 	dir := agent.SessionSpillDir(s.m.dir, s.convBusyKey(id))
 	if err := os.RemoveAll(dir); err != nil {
 		log.Printf("[conv %d] remove the spill directory %s: %v", id, dir, err)

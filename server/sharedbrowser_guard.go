@@ -151,11 +151,19 @@ func (t *sharedBrowserTool) AcceptsRawInput() bool {
 // isolated task/session profile, issues a per-run authenticated CDP proxy token,
 // and returns a copy of the MCP row pointed at that authenticated endpoint plus
 // a revoke callback for cleanup. ok is false when the browser could not start.
-func prepareSharedBrowserMCP(ctx context.Context, b *sharedBrowser, m *db.MCPServer, ri agent.RunInfo, holder string) (*db.MCPServer, bool, func()) {
+//
+// The browser runs as the run's uid (privFor; design D10: one shared browser that
+// switches uid with the scope).
+func prepareSharedBrowserMCP(ctx context.Context, b *sharedBrowser, m *db.MCPServer, ri agent.RunInfo, holder string, privFor func(context.Context) (ExecPrivilege, error)) (*db.MCPServer, bool, func()) {
 	args := jsonStrSlice(m.Args)
 	proxy, caCertPath := browserMCPProxy(args, jsonStrMap(m.Env))
 	scope := browserProfileScope(ri)
-	if err := b.Ensure(ctx, scope, proxy, caCertPath, holder); err != nil {
+	priv, err := privFor(agent.WithRunInfo(ctx, ri))
+	if err != nil {
+		logSharedBrowserFallback(err)
+		return m, false, nil
+	}
+	if err := b.Ensure(ctx, scope, priv, proxy, caCertPath, holder); err != nil {
 		logSharedBrowserFallback(err)
 		return m, false, nil
 	}

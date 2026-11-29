@@ -48,11 +48,16 @@ func prepareSharedBrowserProfileDir(root, scope string, priv ExecPrivilege) (str
 
 	if priv.Enabled {
 		// Keep root owned by root:root 0755 so the executor can traverse to its
-		// scope directory but cannot swap <scope> for a symlink.
+		// scope directory but cannot swap <scope> for a symlink; 0711 with the
+		// per-task layout, so one task's uid cannot list the others' profiles.
+		rootMode := uint32(0o755)
+		if activeTaskLayout.Load() != nil {
+			rootMode = ptParentMode
+		}
 		if err := unix.Fchown(rootFD, 0, 0); err != nil {
 			return "", fmt.Errorf("chown profile root %q: %w", root, err)
 		}
-		if err := unix.Fchmod(rootFD, 0o755); err != nil {
+		if err := unix.Fchmod(rootFD, rootMode); err != nil {
 			return "", fmt.Errorf("chmod profile root %q: %w", root, err)
 		}
 	}

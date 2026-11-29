@@ -186,7 +186,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		return "", fmt.Errorf("invalid session id %q", sessionID)
 	}
 	// A run directory like the task ones, created the same way (makeRunDir).
-	makeRunDir(c.workDir, sessionWorkDir)
+	makeRunDir(c.workDir, sessionWorkDir, ExecScope{SessionID: sessionID})
 	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
 
 	// Execution chat agents start with DefaultTools + WebFetch; orchestration
@@ -200,6 +200,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	if !isOrchestrationChatAgent(agentKey) {
 		bashEnv = proxyEnv(c.proxyAddr, c.proxyCACert) // Bash subcommands go through the proxy + trust the CA by default
 	}
+	bashEnv = withScopeBashEnv(ctx, bashEnv) // the session's executor uid (per-task layout)
 
 	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
 	opts := agentcore.Options{
