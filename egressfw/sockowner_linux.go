@@ -3,108 +3,106 @@
 package egressfw
 
 import (
-	"bufio"
-	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
-	"strconv"
-	"strings"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-// ErrNoSocket is returned when no socket matches the connection.
-var ErrNoSocket = errors.New("no socket matches the connection")
+// diagTimeout bounds one lookup: the kernel answers an exact lookup at once,
+// so a timeout means something is wrong and the owner stays unknown.
+const diagTimeout = time.Second
 
-// SocketOwner returns the owner uid of the client end of a TCP connection
-// accepted on a local listener. peer is the accepted connection's remote
-// address (the client socket's local address), local its local address (the
-// client socket's remote address). The answer comes from the kernel, for the
-// network namespace of the calling process, so a client cannot forge it: it
-// is how a proxy learns which task a connection belongs to.
-//
-// The prototype reads /proc/net/tcp and /proc/net/tcp6; a production version
-// should ask NETLINK_SOCK_DIAG for the one socket (inet_diag_req_v2 with the
-// exact 4-tuple), which does not scan every socket of the namespace.
-func SocketOwner(peer, local netip.AddrPort) (uint32, error) {
-	peer = netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port())
-	local = netip.AddrPortFrom(local.Addr().Unmap(), local.Port())
-	files := []string{"/proc/net/tcp6"}
-	if peer.Addr().Is4() {
-		// An IPv4 client may use a v4 socket (tcp) or a dual-stack v6 socket
-		// with a v4-mapped address (tcp6).
-		files = []string{"/proc/net/tcp", "/proc/net/tcp6"}
+var diagSeq atomic.Uint32
+
+// socketOwner asks the kernel for the socket src -> dst on a fresh
+// NETLINK_SOCK_DIAG socket (one per lookup: no shared state between
+// concurrent lookups, and nothing stale to read from a previous one).
+func socketOwner(src, dst netip.AddrPort) (uint32, error) {
+	seq := diagSeq.Add(1)
+	req, err := encodeDiagRequest(src, dst, seq)
+	if err != nil {
+		return 0, err
 	}
-	for _, f := range files {
-		uid, err := socketOwnerIn(f, peer, local)
-		if err == nil {
-			return uid, nil
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_SOCK_DIAG)
+	if err != nil {
+		return 0, fmt.Errorf("sock_diag socket: %w", err)
+	}
+	defer unix.Close(fd)
+	tv := unix.NsecToTimeval(diagTimeout.Nanoseconds())
+	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+		return 0, fmt.Errorf("sock_diag timeout: %w", err)
+	}
+	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
+		return 0, fmt.Errorf("sock_diag bind: %w", err)
+	}
+	kernel := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
+	if err := unix.Sendto(fd, req, 0, kernel); err != nil {
+		return 0, fmt.Errorf("sock_diag send: %w", err)
+	}
+	buf := make([]byte, 8192)
+	var answers []diagAnswer
+	for {
+		n, from, err := unix.Recvfrom(fd, buf, 0)
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return 0, fmt.Errorf("sock_diag receive: %w", err)
 		}
-		if !errors.Is(err, ErrNoSocket) && !errors.Is(err, os.ErrNotExist) {
+		// Only the kernel (port id 0) answers; anything else is ignored.
+		if nl, ok := from.(*unix.SockaddrNetlink); !ok || nl.Pid != 0 {
+			continue
+		}
+		got, done, err := decodeDiagReply(buf[:n], seq)
+		if err != nil {
 			return 0, err
 		}
+		answers = append(answers, got...)
+		if done {
+			break
+		}
 	}
-	return 0, ErrNoSocket
+	return ownerFromAnswers(answers, src, dst)
 }
 
-func socketOwnerIn(path string, peer, local netip.AddrPort) (uint32, error) {
-	f, err := os.Open(path)
+func probeSocketOwner() error {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return 0, err
+		return fmt.Errorf("socket owner probe: listen on loopback: %w", err)
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 4096), 1<<20)
-	first := true
-	for sc.Scan() {
-		if first { // header
-			first = false
-			continue
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			c = nil
 		}
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 8 {
-			continue
-		}
-		la, err1 := parseProcAddr(fields[1])
-		ra, err2 := parseProcAddr(fields[2])
-		if err1 != nil || err2 != nil {
-			continue
-		}
-		if la == peer && ra == local {
-			uid, err := strconv.ParseUint(fields[7], 10, 32)
-			if err != nil {
-				return 0, fmt.Errorf("%s: uid %q: %w", path, fields[7], err)
-			}
-			return uint32(uid), nil
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return 0, err
-	}
-	return 0, ErrNoSocket
-}
-
-// parseProcAddr reads "0100007F:1F90" (IPv4) or a 32-hex-digit IPv6 address:
-// each 32-bit word is in host byte order (little endian on the platforms ARTEX
-// ships for).
-func parseProcAddr(s string) (netip.AddrPort, error) {
-	hexAddr, hexPort, ok := strings.Cut(s, ":")
-	if !ok {
-		return netip.AddrPort{}, fmt.Errorf("malformed %q", s)
-	}
-	port, err := strconv.ParseUint(hexPort, 16, 16)
+		accepted <- c
+	}()
+	cl, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
 	if err != nil {
-		return netip.AddrPort{}, err
+		return fmt.Errorf("socket owner probe: dial loopback: %w", err)
 	}
-	raw, err := hex.DecodeString(hexAddr)
-	if err != nil || (len(raw) != 4 && len(raw) != 16) {
-		return netip.AddrPort{}, fmt.Errorf("malformed address %q", hexAddr)
+	defer cl.Close()
+	srv := <-accepted
+	if srv == nil {
+		return errors.New("socket owner probe: accept failed")
 	}
-	out := make([]byte, len(raw))
-	for i := 0; i < len(raw); i += 4 {
-		binary.BigEndian.PutUint32(out[i:], binary.LittleEndian.Uint32(raw[i:]))
+	defer srv.Close()
+	peer := srv.RemoteAddr().(*net.TCPAddr).AddrPort()
+	local := srv.LocalAddr().(*net.TCPAddr).AddrPort()
+	uid, err := SocketOwner(peer, local)
+	if err != nil {
+		return fmt.Errorf("socket owner probe (NETLINK_SOCK_DIAG; is tcp_diag available?): %w", err)
 	}
-	addr, _ := netip.AddrFromSlice(out)
-	return netip.AddrPortFrom(addr.Unmap(), uint16(port)), nil
+	if want := uint32(os.Geteuid()); uid != want {
+		return fmt.Errorf("socket owner probe: own socket reported as uid %d, want %d", uid, want)
+	}
+	return nil
 }
