@@ -50,3 +50,8 @@ func InstallBashShim(p ExecPrivilege) error {
 
 // RunExecShimIfRequested does nothing: no shim is ever installed on this platform.
 func RunExecShimIfRequested(argv []string) {}
+
+// PrepareExecPrivilegeDeferLayout is PrepareExecPrivilege; there is no layout here.
+func PrepareExecPrivilegeDeferLayout(p *ExecPrivilege, dataDir, keyDir, configPath string) error {
+	return PrepareExecPrivilege(p, dataDir, keyDir, configPath)
+}

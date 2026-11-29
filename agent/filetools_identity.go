@@ -34,3 +34,7 @@ func RunAsFileToolIdentity(fn func()) error {
 	}
 	return runWithFileIdentity(*id, fn)
 }
+
+// RunAsFileIdentity runs fn with the file system ids of id (the isolation self-test
+// probes a scope identity this way). When it returns an error, fn did not run.
+func RunAsFileIdentity(id FileToolIdentity, fn func()) error { return runWithFileIdentity(id, fn) }

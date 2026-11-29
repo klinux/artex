@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/execid"
 	"golang.org/x/sys/unix"
 )
 
@@ -26,6 +28,14 @@ const (
 	envExecUID  = "ARTEX_EXEC_UID"
 	envExecGID  = "ARTEX_EXEC_GID"
 	envExecHome = "ARTEX_EXEC_HOME"
+	// The shim policy (shimPolicyFromEnv). With the per-task layout the server
+	// sets these once, process-wide, and ARTEX_EXEC_UID/GID move into each
+	// scope's BashEnv. They name no secret.
+	envExecLayout   = "ARTEX_EXEC_LAYOUT"    // "per-task"; unset is the shared layout
+	envExecUIDRange = "ARTEX_EXEC_UID_RANGE" // the per-task range, LOW-HIGH
+	envExecLegacy   = "ARTEX_EXEC_LEGACY"    // the untasked executor, UID:GID
+	envExecHomes    = "ARTEX_EXEC_HOMES"     // per-task homes: <dir>/<uid>
+	envExecTmps     = "ARTEX_EXEC_TMPS"      // per-scope temp directories: <dir>/<uid>
 )
 
 // execHomeDir is the executor's home under the data directory. The server's HOME
@@ -268,6 +278,16 @@ func prepareExecScript(p ExecPrivilege, path string) error {
 // under the temp directory (prepareNormaTaskDir); it fails when that directory is
 // already there and the executor can write in it or replace it.
 func PrepareExecPrivilege(p *ExecPrivilege, dataDir, keyDir, configPath string) error {
+	if err := PrepareExecPrivilegeDeferLayout(p, dataDir, keyDir, configPath); err != nil {
+		return err
+	}
+	return applySharedLayout(*p, dataDir)
+}
+
+// applySharedLayout applies the shared run-directory layout (every run directory
+// shared with the one executor group) to what is on disk and installs the makers
+// that create new ones that way.
+func applySharedLayout(p ExecPrivilege, dataDir string) error {
 	if !p.Enabled {
 		return nil
 	}
@@ -275,11 +295,21 @@ func PrepareExecPrivilege(p *ExecPrivilege, dataDir, keyDir, configPath string) 
 	if err := shareRunDirs(dataDir, gid); err != nil {
 		return fmt.Errorf("share the run directories with the executor group: %w", err)
 	}
-	agent.SetRunDirMaker(func(base, leaf string) error { return makeRunDir(base, leaf, gid) })
+	agent.SetRunDirMaker(func(base, leaf string, _ agent.ExecScope) error { return makeRunDir(base, leaf, gid) })
 	agent.SetSpillDirMaker(
-		func(base, dir string) error { return makeSpillDir(base, dir, gid) },
+		func(base, dir string, _ agent.ExecScope) error { return makeSpillDir(base, dir, gid) },
 		func(dir string) error { return shareSpillFiles(dir, gid) },
 	)
+	return nil
+}
+
+// PrepareExecPrivilegeDeferLayout is PrepareExecPrivilege without the run
+// directories: their layout is persisted in the database (exec_layout), which is
+// not open yet at this point of the start-up. ApplyTaskLayout applies it.
+func PrepareExecPrivilegeDeferLayout(p *ExecPrivilege, dataDir, keyDir, configPath string) error {
+	if !p.Enabled {
+		return nil
+	}
 	// The file tools open the paths the agent names inside the server: they do it as
 	// the executor too (agent/filetools_identity.go).
 	if agent.FileToolIdentitySupported() {
@@ -423,7 +453,9 @@ func shareSpillFiles(dir string, gid int) error {
 // shareRestoredSpillDir puts the ownership back on a spill directory that was
 // restored from an archive: the package keeps neither owners nor directory modes.
 func shareRestoredSpillDir(p ExecPrivilege, dir string) error {
-	if !p.Enabled {
+	if !p.Enabled || activeTaskLayout.Load() != nil {
+		// With the per-task layout the restore gives the files to the task's
+		// uid instead (Manager.adoptScopeFiles).
 		return nil
 	}
 	gid := int(p.GID)
@@ -537,7 +569,8 @@ func shareRunDir(leaf string, gid int) error {
 // shareRestoredTaskDir puts the run-directory layout back on a task directory that
 // was restored from an archive: the package keeps neither owners nor directory modes.
 func shareRestoredTaskDir(p ExecPrivilege, taskDir string) error {
-	if !p.Enabled {
+	if !p.Enabled || activeTaskLayout.Load() != nil {
+		// Per-task layout: see shareRestoredSpillDir.
 		return nil
 	}
 	return shareTaskDir(taskDir, int(p.GID))
@@ -657,6 +690,9 @@ func InstallBashShim(p ExecPrivilege) error {
 	if err := os.Setenv(envExecGID, execIDString(p.GID)); err != nil {
 		return err
 	}
+	if err := os.Setenv(envExecLegacy, execIDString(p.UID)+":"+execIDString(p.GID)); err != nil {
+		return err
+	}
 	return os.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
@@ -677,6 +713,9 @@ func RunExecShimIfRequested(argv []string) {
 	if len(argv) >= 2 && argv[1] == isolationProbeArg {
 		runIsolationProbeMain()
 	}
+	if len(argv) >= 2 && argv[1] == execReapArg {
+		runReapShim(argv[2:])
+	}
 }
 
 func runBashShim(argv []string) {
@@ -687,22 +726,32 @@ func runBashShim(argv []string) {
 	if err != nil {
 		shimFail(err)
 	}
-	if err := enterExecutor(uid, gid); err != nil {
+	if err := enterExecutor(uid, gid, true); err != nil {
 		shimFail(err)
 	}
 	shimExec(os.Getenv(envExecBash), argv)
 }
 
-// enterExecutor drops to uid and gid. When this call performs the switch (not in a
-// nested shell already running as the executor, whose environment the agent may
-// have set), the environment is first rebuilt from the allowlist (execenv_unix.go)
-// and HOME and XDG_CACHE_HOME move to the executor's home.
+// enterExecutor drops to uid and gid. The identity is first checked against the
+// shim policy (shimPolicy.check): with the per-task layout only a uid of the
+// per-task range passes, and the untasked executor too for the drop shim. When this
+// call performs the switch (not in a nested shell already running as the executor,
+// whose environment the agent may have set), the environment is first rebuilt from
+// the allowlist (execenv_unix.go) and HOME, XDG_CACHE_HOME (and TMPDIR with the
+// per-task layout) move to the executor's own directories.
 // PR_SET_NO_NEW_PRIVS is set first, before the identity changes, on the calling
 // thread. The shims call this with their thread locked (runBashShim, runDropShim),
 // so the same thread goes on to exec the target and the flag is inherited by it and
 // everything it forks. Custom script tools go through the drop shim as well
 // (customToolCommand), and so does the shared browser (sharedBrowserCommand).
-func enterExecutor(uid, gid int) error {
+func enterExecutor(uid, gid int, bash bool) error {
+	pol, err := shimPolicyFromEnv()
+	if err != nil {
+		return err
+	}
+	if err := pol.check(uid, gid, bash); err != nil {
+		return err
+	}
 	if err := setNoNewPrivsFn(); err != nil {
 		return fmt.Errorf("no_new_privs must be set before the executor identity is applied: %w", err)
 	}
@@ -710,14 +759,117 @@ func enterExecutor(uid, gid int) error {
 		if err := sealExecutorEnv(); err != nil {
 			return err
 		}
-		for _, kv := range execHomeEnv() {
+		for _, kv := range pol.dirEnv(uid) {
 			k, v, _ := strings.Cut(kv, "=")
 			if err := os.Setenv(k, v); err != nil {
 				return err
 			}
 		}
+		if pol.perTask {
+			// Files of one task are not readable by any other uid: the per-task
+			// directories carry the task's group, and nothing gets "other" bits.
+			syscall.Umask(0o007)
+			dropBoundingCaps()
+			// A Bash a child starts (an MCP server or a custom tool running a
+			// script) passes the shim as this same identity.
+			for k, v := range map[string]string{envExecUID: strconv.Itoa(uid), envExecGID: strconv.Itoa(gid)} {
+				if err := os.Setenv(k, v); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return dropTo(uid, gid)
+}
+
+// shimPolicy is what a shim accepts as the identity to drop to.
+type shimPolicy struct {
+	perTask              bool
+	rng                  execid.UIDRange
+	legacyUID, legacyGID int
+	legacySet            bool
+	homes, tmps          string
+}
+
+// shimPolicyFromEnv reads the policy the server set in its environment. Only the
+// server starts a shim as root, so only its environment decides; a shim started by
+// an agent process runs as that process's uid and cannot switch to another one
+// whatever the environment says (dropTo).
+func shimPolicyFromEnv() (shimPolicy, error) {
+	var p shimPolicy
+	if v := os.Getenv(envExecLegacy); v != "" {
+		u, g, ok := strings.Cut(v, ":")
+		uid, errU := strconv.Atoi(u)
+		gid, errG := strconv.Atoi(g)
+		if !ok || errU != nil || errG != nil {
+			return p, fmt.Errorf("%s=%q is malformed", envExecLegacy, v)
+		}
+		p.legacyUID, p.legacyGID, p.legacySet = uid, gid, true
+	}
+	switch layout := os.Getenv(envExecLayout); layout {
+	case "", string(execid.LayoutShared):
+		return p, nil
+	case string(execid.LayoutPerTask):
+	default:
+		return p, fmt.Errorf("%s=%q is not a layout", envExecLayout, layout)
+	}
+	rng, err := execid.ParseUIDRange(os.Getenv(envExecUIDRange))
+	if err != nil || os.Getenv(envExecUIDRange) == "" {
+		return p, fmt.Errorf("the per-task layout needs %s: %v", envExecUIDRange, err)
+	}
+	p.perTask, p.rng = true, rng
+	p.homes, p.tmps = os.Getenv(envExecHomes), os.Getenv(envExecTmps)
+	if !filepath.IsAbs(p.homes) || !filepath.IsAbs(p.tmps) {
+		return p, fmt.Errorf("the per-task layout needs absolute %s and %s", envExecHomes, envExecTmps)
+	}
+	return p, nil
+}
+
+// check refuses an identity the policy does not allow: root and the system ids
+// always; with the shared layout any id but the configured executor; with the
+// per-task layout any uid outside the range, a gid other than the uid, and the
+// untasked executor for Bash (every agent shell belongs to a task or a
+// conversation; the untasked id is for the drop shim: MCP discovery, the self-test
+// and the untasked browser profiles).
+func (p shimPolicy) check(uid, gid int, bash bool) error {
+	if uid <= 0 || gid <= 0 {
+		return fmt.Errorf("refusing executor identity %d:%d: root", uid, gid)
+	}
+	legacy := p.legacySet && uid == p.legacyUID && gid == p.legacyGID
+	if !p.perTask {
+		if p.legacySet && !legacy {
+			return fmt.Errorf("refusing executor identity %d:%d: the shared layout runs every agent process as %d:%d", uid, gid, p.legacyUID, p.legacyGID)
+		}
+		return nil
+	}
+	if uint64(uid) <= math.MaxUint32 && p.rng.Contains(uint32(uid)) {
+		if gid != uid {
+			return fmt.Errorf("refusing executor identity %d:%d: a task identity has gid = uid", uid, gid)
+		}
+		return nil
+	}
+	if legacy && !bash {
+		return nil
+	}
+	return fmt.Errorf("refusing executor identity %d:%d: outside the per-task range %s", uid, gid, p.rng)
+}
+
+// dirEnv returns HOME, XDG_CACHE_HOME and, with the per-task layout, TMPDIR for
+// uid. The per-task paths are derived from the uid, never taken from the caller.
+// The untasked executor keeps the shared home.
+func (p shimPolicy) dirEnv(uid int) []string {
+	if !p.perTask {
+		return execHomeEnv()
+	}
+	id := strconv.Itoa(uid)
+	var env []string
+	if p.rng.Contains(uint32(uid)) {
+		home := filepath.Join(p.homes, id)
+		env = []string{"HOME=" + home, "XDG_CACHE_HOME=" + filepath.Join(home, ".cache")}
+	} else {
+		env = execHomeEnv()
+	}
+	return append(env, "TMPDIR="+filepath.Join(p.tmps, id))
 }
 
 // runDropShim handles: <uid> <gid> -- <command> <args...>.
@@ -740,7 +892,7 @@ func runDropShim(args []string) {
 		}
 		target = resolved
 	}
-	if err := enterExecutor(uid, gid); err != nil {
+	if err := enterExecutor(uid, gid, false); err != nil {
 		shimFail(err)
 	}
 	shimExec(target, args[3:])

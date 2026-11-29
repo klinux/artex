@@ -358,22 +358,22 @@ func workerArtifactSpec(runDir string) string {
 const mainRunDirName = "main"
 
 // runDirMaker creates a run directory below the data directory with the ownership
-// the server wants. The server sets it when agent processes run as the executor
-// (server/execpriv_unix.go); nil keeps a plain MkdirAll.
-var runDirMaker func(base, leaf string) error
+// the server wants for scope. The server sets it when agent processes run as the
+// executor (server/execpriv_unix.go); nil keeps a plain MkdirAll.
+var runDirMaker func(base, leaf string, scope ExecScope) error
 
 // SetRunDirMaker sets how run directories are created. Call it before any agent runs.
-func SetRunDirMaker(f func(base, leaf string) error) { runDirMaker = f }
+func SetRunDirMaker(f func(base, leaf string, scope ExecScope) error) { runDirMaker = f }
 
-// makeRunDir creates the run directory leaf below base. Best-effort — on failure,
-// writes fail the same way an unwritable CWD would.
-func makeRunDir(base, leaf string) {
+// makeRunDir creates the run directory leaf of scope below base. Best-effort — on
+// failure, writes fail the same way an unwritable CWD would.
+func makeRunDir(base, leaf string, scope ExecScope) {
 	if runDirMaker == nil {
 		// 0775: the umask of the server decides the final bits.
 		_ = os.MkdirAll(leaf, 0o775)
 		return
 	}
-	if err := runDirMaker(base, leaf); err != nil {
+	if err := runDirMaker(base, leaf, scope); err != nil {
 		slog.Warn("[agent] run directory creation failed", "dir", leaf, "err", err)
 	}
 }
@@ -390,7 +390,7 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 		leaf = "i" + strconv.FormatInt(intentID, 10)
 	}
 	dir := filepath.Join(base, "tasks", strconv.FormatInt(taskID, 10), leaf)
-	makeRunDir(base, dir)
+	makeRunDir(base, dir, ExecScope{TaskID: taskID})
 	return dir
 }
 
@@ -404,7 +404,7 @@ func EnsureRunDir(base string, taskID, intentID int64) string {
 // way ensureRunDir creates a task one, and returns it.
 func EnsureSessionDir(base, sessionID string) string {
 	dir := filepath.Join(base, "sessions", sessionID)
-	makeRunDir(base, dir)
+	makeRunDir(base, dir, ExecScope{SessionID: sessionID})
 	return dir
 }
 
@@ -703,7 +703,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		WebSearchProxy:        w.webSearch.Proxy,
 		// Bash subcommands' HTTP goes through the recording proxy + trusts its CA by
 		// default (tools need no -x/-k).
-		BashEnv:    proxyEnv(w.proxyAddr, w.proxyCACert),
+		BashEnv:    withScopeBashEnv(ctx, proxyEnv(w.proxyAddr, w.proxyCACert)),
 		WorkingDir: runDir,
 		MaxTurns:   w.turnCap(ctx), // 0 = unlimited (configurable in agent management); clamped by the intent budget
 		// Wall-clock budget, judged at turn boundaries without interrupting mid-flight;

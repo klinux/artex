@@ -273,14 +273,15 @@ context of each run (`intercept.TargetScope` is already there, `server/engine.go
 | `<data>/tasks/<id>/{main,i<N>}` | `root:T 2770` |
 | `<data>/sessions/<id>` | `root:C 2770` |
 | `<data>/spill/<scope>/` | `root:T 0750`, files `root:T 0640` |
-| `<data>/exec-home/<uid>` | `T:T 0700` (per task; caches are per task) |
+| `<data>/exec-homes/<uid>` | `T:T 0700` (per task; caches are per task; P1b: `exec-homes`, see below) |
 | `<data>/exec-tmp/<uid>` | `T:T 0700`, exported as `TMPDIR` |
 | `<data>/exec-scripts/<uid>` | `root:T 0750`, scripts `0640` |
 | `<data>/browser-profiles/<scope>` | `T:T 0700` |
 | Norma output (`$TMPDIR/norma/<session>`) | `root:T 0750`, files `0640` |
 
 The server (root) keeps reading everything through `CAP_DAC_OVERRIDE` (Docker
-default). Server umask becomes `007`. Migration with the flag on: one pass that
+default). Agent processes get umask `007` from the shims. (P1b: the server's own
+umask stays `002`; see "P1b status" in 5.11.) Migration with the flag on: one pass that
 allocates uids for open tasks and re-owns their directories with the same
 `O_NOFOLLOW`/`fchown` discipline as `shareOpenedExecEntry` (`execpriv_unix.go:567`);
 closed tasks become `root:root 0750` and get a uid only when they run again.
@@ -540,6 +541,106 @@ uids already recorded. After a
 release in `audit` with clean logs, `on` becomes the default for new installs
 (fresh installs start directly in `per-task`).
 
+P1b status (implemented; `server/tasklayout*.go`, `agent/execscope.go`). The
+first `audit` start migrates (`ApplyTaskLayout`): one pass gives every scope with
+an active uid its directories, allocates a uid for each *open* task (status
+`running`, paused or queued) that has none, makes every other task and
+conversation directory root-only, and only then records `exec_layout=per-task`.
+Every step sets an absolute owner and mode, so the same pass runs at every start
+with the per-task layout (as `shareRunDirs` does for the shared one) and a crash
+midway is repaired by the next start. A scope that gets a fresh uid later (a closed
+task that runs again, an archive restore) takes its directories over at that
+allocation. Clarifications and deviations found while implementing:
+
+- Identity per spawn. The Bash shim no longer finds `ARTEX_EXEC_UID/GID` in the
+  server's environment: each run's `BashEnv` carries its scope's ids, and the
+  server sets only the *policy* process-wide (`ARTEX_EXEC_LAYOUT`,
+  `ARTEX_EXEC_UID_RANGE`, `ARTEX_EXEC_LEGACY`, the home and temp roots). Only the
+  server starts a shim as root, so only its environment can make a shim switch
+  uid; a shim started by an agent process cannot leave that process's uid. The
+  shims refuse root, a gid other than the uid, any uid outside the range, and the
+  untasked 10001 for Bash; the drop shim (argv identity, chosen by the server)
+  accepts 10001 for the untasked uses (MCP discovery, the self-test, the
+  operator's browser profile). HOME, XDG_CACHE_HOME and TMPDIR are derived from
+  the uid, never taken from the caller. A run without a task or session gets the
+  untasked uid for custom tools and MCP; the file tools refuse it.
+- Homes live in `<data>/exec-homes/<uid>`, not `exec-home/<uid>`: the untasked
+  executor keeps `exec-home` (10001, 0700) untouched, so neither the migration
+  nor `revert-layout` has to move it.
+- Hard links. A file with other hard links is never re-owned in place (the
+  other names may sit in another task's directory or outside the data
+  directory). When its owner is an executor identity (10001, a uid of the
+  range, or for `revert-layout` any uid `exec_identities` handed out), whose
+  content agents could read already, the link is broken: the content is copied
+  to a new inode next to it (created `O_EXCL|O_NOFOLLOW` relative to the open
+  parent), given the scope's owner and mode, synced, and `renameat` replaces
+  the name; the other names keep the old inode untouched. A crash before the
+  rename leaves only the `.artex-relink-*` copy, removed by the next pass. A
+  hard-linked file of root or a foreign uid (only possible with
+  `fs.protected_hardlinks=0`; copying it could leak content no agent could
+  read), or a hard-linked symlink, socket or fifo, fails the pass: the error
+  names the path, the layout is not recorded, and the next start retries once
+  the operator removed the link. Copying, not failing, is the default because
+  agents legitimately make hard links inside their own tree (`git clone` of a
+  local repository), which would otherwise block every start.
+- Server umask stays `002`. Other tasks are kept out by the `root:T 0750`/`0711`
+  parents, not by file modes (the migration also strips "other" bits from what it
+  re-owns), while a server-wide `007` would hide what agents must read and the
+  server writes at run time (skills created by `create_skill`, a regenerated
+  capture CA certificate).
+- Norma's background-task output (`$TMPDIR/norma/<session>`) is unchanged: its
+  files are `root 0600` (read back through TaskOutput), so only the session
+  directory names are visible to other uids. Moving it to `root:T 0750` needs a
+  Norma hook for the session directory (P1c).
+- Release (P1b part): task delete, task archive and conversation delete reap the
+  uid (`__artex-exec-reap`: drop to the uid, `kill(-1, SIGKILL)` until only
+  zombies or nothing is left, then `/proc` is checked for a live process with that
+  real, effective or saved uid) and mark it released. The `/proc` check fails
+  closed: only a process gone meanwhile (`ENOENT`, `ESRCH`) is skipped; a
+  permission or I/O error, or a status without its `Pid` (matching the
+  directory), `State` or four-field `Uid` line, makes the reap unverified (the
+  reap child, which may not read every status as the dropped uid, leaves that
+  verdict to the server's check as root). If the reap cannot be
+  verified the uid stays active (bound to a gone scope, never reused). Completed
+  tasks keep their uid: they can be resumed. The IPC, `/dev/shm` and temp cleanup
+  and the writable-mount sweep are P1c.
+- Self-test. With the per-task layout a second probe runs after the migration:
+  as task uid A through the Bash shim it must write its own run directory and must
+  not read, write or list task uid B's run directory and spill, signal or read
+  `/proc/<pid>/{environ,mem}` of a process of B, or read the server's secrets; the
+  file tools as A must not open B's files. A and B are the two highest never-used
+  uids of the range, borrowed for the probe: their processes are reaped and
+  verified gone and their scratch directory removed, so they stay allocatable.
+- `revert-layout` marks the active `exec_identities` rows released instead of
+  deleting them, keeping the no-reuse rule of 5.1 for files those uids may have
+  left outside the data directory.
+- Mutual exclusion of `revert-layout` and servers: a Postgres session-level
+  advisory lock (key 7337741012) on a connection kept out of the pool. Every
+  server takes it *shared* at start-up, before the isolation state is read, and
+  holds it for its lifetime (several servers may share one database, as other
+  parts of ARTEX allow); `revert-layout` takes it *exclusively* with
+  `pg_try_advisory_lock` before anything else, so it fails fast with "a server
+  is running against this database" while any server is up, and a server does
+  not start while `revert-layout` runs. A lock file in the data directory was
+  rejected: it would not see a server in another container using the same
+  database. The server pings the lock session every 15 s and takes the lock
+  again on a new session if the old one died (a database restart); if
+  `revert-layout` took it in between, the server shuts down (exit 1).
+- Allocation needs a real scope. `exec_identities` has no foreign key, so the
+  allocation itself checks the scope: `AllocateExecIdentity` locks the task row
+  (any state: an archived task keeps its row and gets a uid back at its
+  restore) or the conversation row `FOR KEY SHARE` in its transaction and
+  fails with "no such task or conversation" otherwise; a concurrent delete
+  waits for the commit and then releases the uid. On top of that the task paths
+  (admission, `Engine.Run`, task chat) allocate only for a task the Manager
+  still holds (not deleted or archived), and `/api/browser/start` answers 404
+  for an unknown or deleted task or conversation before allocating, so an
+  invented id cannot use up the range.
+- Testing a *command*-kind custom tool from the UI has no scope, so under the
+  per-task layout its Bash is refused (script tools run as the untasked uid).
+- The CDP token check by socket owner stays in P2 (a `TODO(P2)` marks it in
+  `sharedbrowser_cdp_proxy.go`).
+
 ## 6. Decisions (owner review, PR #13)
 
 | # | Decision | Status |
@@ -638,7 +739,7 @@ flag; with layout `shared` and flag `off` nothing changes.
 | Phase | Content | Effort |
 |---|---|---|
 | P0 | This document and the `egressfw` prototype | done |
-| P1 | (P1a done: flag, `exec_layout` and transition rules, `exec_identities` allocator with epochs, sweep interface defaulting to "not clean", allocation at task admission/chat/conversation start, `Manager.TaskIdentity` for the spawn sites.) Identity and filesystem foundation: `exec_identities` with epochs and monotonic allocation, identity in ctx for bash/custom tools/MCP/browser/file tools, per-task layout and migration, home/tmp/spill/scripts, umask, archive restore; release: reap + verification, best-effort IPC/shm/tmp cleanup, start-up writable-mount sweep; `exec_layout` state, flag transitions and `revert-layout`; self-test extension; root tests. Slice: `SocketOwner` logging (audit only) to validate attribution early. | 12-15 days |
+| P1 | (P1b done: per-scope identity for Bash, custom tools, stdio MCP, the shared browser and the file tools; per-task layout, idempotent migration, `revert-layout`, reap on release, self-test extension. P1a done: flag, `exec_layout` and transition rules, `exec_identities` allocator with epochs, sweep interface defaulting to "not clean", allocation at task admission/chat/conversation start, `Manager.TaskIdentity` for the spawn sites.) Identity and filesystem foundation: `exec_identities` with epochs and monotonic allocation, identity in ctx for bash/custom tools/MCP/browser/file tools, per-task layout and migration, home/tmp/spill/scripts, umask, archive restore; release: reap + verification, best-effort IPC/shm/tmp cleanup, start-up writable-mount sweep; `exec_layout` state, flag transitions and `revert-layout`; self-test extension; root tests. Slice: `SocketOwner` logging (audit only) to validate attribution early. | 12-15 days |
 | P2 | Proxy attribution and per-task gating: sock_diag `SocketOwner`, uid→scope registry, MITM addon + go-mitmproxy dial hook (D5), SOCKS5/transparent scope in ctx, CDP proxy owner check, platform 403 codes, D7/D8, recon-sources list (D6) with audit log; per-scope connection registry and teardown on every trigger, tests per path. | 9-11 days |
 | P3 | Firewall and DNS: `egressfw` wired behind the flag, start-up ordering and fail-closed checks, pin/scope feeder and reconciliation, own-address/DB deny, ct mark + conntrack flush + `SOCK_DESTROY` on revocation, DNS stub, `RenderLocal` for the CDP port, watchdog, compose `NET_ADMIN`, docs. | 7-9 days |
 | P4 | Rollout: real-tools matrix in the image (CI with a lab target), skill/tool wrapper updates (explicit proxy flags), audit-mode release and calibration, rollback drill (shared→on→off→on, `revert-layout`), flip the default. | 5-6 days |

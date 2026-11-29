@@ -96,7 +96,7 @@ func TestSharedBrowserNoNewPrivsAsRoot(t *testing.T) {
 	defer b.Stop()
 	callCtx, callCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer callCancel()
-	if err := b.Ensure(callCtx, "task-1", "", "", "test"); err != nil {
+	if err := b.Ensure(callCtx, "task-1", f.priv, "", "", "test"); err != nil {
 		t.Fatal(err)
 	}
 	b.mu.Lock()

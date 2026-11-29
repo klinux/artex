@@ -112,7 +112,12 @@ func TestResolveTaskIsolationRefusals(t *testing.T) {
 	}
 
 	// An active uid outside a narrowed range is refused.
-	if _, _, err := m.pg.AllocateExecIdentity(ctx, db.TargetScopeRef{TaskID: 424242}, 24000, 24010, "test-epoch"); err != nil {
+	held, err := m.CreateTask("isolation range", "hold a uid", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(held.ID, DeleteTaskOptions{}) }()
+	if _, _, err := m.pg.AllocateExecIdentity(ctx, db.TargetScopeRef{TaskID: mustTaskID(t, held.ID)}, 24000, 24010, "test-epoch"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ResolveTaskIsolation(ctx, m.pg, opts("audit", "24001-24010")); err == nil || !strings.Contains(err.Error(), "outside") {
@@ -130,7 +135,7 @@ func (s *cleanSweeper) Clean(_ context.Context, uid uint32) (bool, error) {
 	return true, nil
 }
 
-func TestTaskIdentityAuditAllocatesWithoutApplying(t *testing.T) {
+func TestTaskIdentityAuditAllocates(t *testing.T) {
 	m := isolationTestManager(t)
 	ctx := context.Background()
 	o := TaskIsolationOptions{Mode: "audit", UIDRange: "23000-23002", Priv: testExecPriv, Epoch: "test-e1"}
@@ -138,14 +143,15 @@ func TestTaskIdentityAuditAllocatesWithoutApplying(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// P1a cannot migrate: identities on, layout still shared, nothing persisted.
-	if iso.Mode != execid.ModeAudit || iso.Layout != execid.LayoutShared || !iso.Identities || !iso.MigrationDeferred || iso.Range != (execid.UIDRange{Low: 23000, High: 23002}) {
+	// The first audit start migrates to the per-task layout (P1b): the plan asks
+	// for the migration, which ApplyTaskLayout performs and only then persists.
+	if iso.Mode != execid.ModeAudit || iso.Layout != execid.LayoutPerTask || !iso.Identities || iso.MigrationDeferred || !iso.Migrate || iso.Range != (execid.UIDRange{Low: 23000, High: 23002}) {
 		t.Fatalf("audit start-up: %+v", iso)
 	}
 	if s, _ := m.pg.ExecLayout(); s.Set {
-		t.Fatalf("layout persisted before any migration: %+v", s)
+		t.Fatalf("layout persisted before the migration ran: %+v", s)
 	}
-	if !strings.Contains(iso.String(), "layout_migration=deferred") {
+	if !strings.Contains(iso.String(), "layout_migration=pending") {
 		t.Fatalf("log line: %s", iso)
 	}
 	m.SetTaskIsolation(iso)
@@ -167,7 +173,16 @@ func TestTaskIdentityAuditAllocatesWithoutApplying(t *testing.T) {
 	if !ok || id != (execid.Identity{UID: 23000, GID: 23000}) {
 		t.Fatalf("task identity: %+v %v", id, ok)
 	}
-	conv, ok, err := m.EnsureTaskIdentity(ctx, db.TargetScopeRef{ConversationID: 77})
+	var convs [2]int64
+	for i := range convs {
+		c, err := m.pg.CreateConversation("agent", "isolation identity", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		convs[i] = c.ID
+		defer func() { _ = m.pg.DeleteConversation(c.ID) }()
+	}
+	conv, ok, err := m.EnsureTaskIdentity(ctx, db.TargetScopeRef{ConversationID: convs[0]})
 	if err != nil || !ok || conv.UID != 23001 {
 		t.Fatalf("conversation identity: %+v %v %v", conv, ok, err)
 	}
@@ -184,7 +199,7 @@ func TestTaskIdentityAuditAllocatesWithoutApplying(t *testing.T) {
 	}
 
 	// Exhaustion fails closed: admission and the engine refuse the task.
-	if _, _, err := m.EnsureTaskIdentity(ctx, db.TargetScopeRef{ConversationID: 78}); err != nil {
+	if _, _, err := m.EnsureTaskIdentity(ctx, db.TargetScopeRef{ConversationID: convs[1]}); err != nil {
 		t.Fatal(err)
 	}
 	other, err := m.CreateTask("isolation exhausted", "no uid left", nil, 0, 0)
@@ -206,7 +221,7 @@ func TestTaskIdentityAuditAllocatesWithoutApplying(t *testing.T) {
 	}
 
 	// A new epoch with a sweeper that proves the released uid clean frees it.
-	if _, _, err := m.pg.ReleaseExecIdentity(ctx, db.TargetScopeRef{ConversationID: 78}, "test-e1"); err != nil {
+	if _, _, err := m.pg.ReleaseExecIdentity(ctx, db.TargetScopeRef{ConversationID: convs[1]}, "test-e1"); err != nil {
 		t.Fatal(err)
 	}
 	sw := &cleanSweeper{}
@@ -220,7 +235,7 @@ func TestTaskIdentityAuditAllocatesWithoutApplying(t *testing.T) {
 	}
 	m3 := &Manager{pg: m.pg}
 	m3.SetTaskIsolation(iso3)
-	if err := m3.ensureTaskIdentity(ctx, other.ID); err != nil {
+	if _, _, err := m3.EnsureTaskIdentity(ctx, db.TargetScopeRef{TaskID: mustTaskID(t, other.ID)}); err != nil {
 		t.Fatalf("allocation after the sweep: %v", err)
 	}
 	if got, _ := m3.TaskIdentity(db.TargetScopeRef{TaskID: mustTaskID(t, other.ID)}); got.UID != 23002 {

@@ -32,7 +32,7 @@ func TestRunDirLayout(t *testing.T) {
 	}
 
 	var made []string
-	SetRunDirMaker(func(b, leaf string) error {
+	SetRunDirMaker(func(b, leaf string, _ ExecScope) error {
 		if b != base {
 			t.Errorf("maker base = %s, want %s", b, base)
 		}

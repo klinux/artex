@@ -495,7 +495,12 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	if err := intercept.CheckStatefulTool(ctx, key, rawParams, spec.Code, ""); err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
-	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000), s.execPriv)
+	// The run's own uid with the per-task layout (tasklayout.go).
+	priv, err := s.execPrivFor(ctx)
+	if err != nil {
+		return actool.Errorf(err.Error()), nil
+	}
+	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000), priv)
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}

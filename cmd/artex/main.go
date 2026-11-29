@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -17,11 +18,13 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
+	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/execid"
 	"github.com/Autumn-27/artex/server"
@@ -94,6 +97,9 @@ func main() {
 	server.RunExecShimIfRequested(os.Args)
 	// Before any listener or child exists: keep the secrets out of /proc/<pid>/environ.
 	server.SealProcessEnv()
+	if len(os.Args) >= 2 && os.Args[1] == "isolation" {
+		os.Exit(runIsolationCommand(os.Args[2:]))
+	}
 	os.Exit(run())
 }
 
@@ -210,7 +216,9 @@ func run() int {
 		slog.Error("[config] resolve exec privilege failed", "err", err)
 		return 1
 	}
-	if err := server.PrepareExecPrivilege(&priv, *dataDir, config.KeyDir(), config.Path()); err != nil {
+	// The run directories wait for the database: their layout (shared or per-task)
+	// is persisted there (server.ApplyTaskLayout below).
+	if err := server.PrepareExecPrivilegeDeferLayout(&priv, *dataDir, config.KeyDir(), config.Path()); err != nil {
 		slog.Error("[config] prepare exec privilege failed", "err", err)
 		return 1
 	}
@@ -240,6 +248,26 @@ func run() int {
 		log.Fatalf("open stores: %v", err)
 	}
 	defer mgr.Close()
+	// The instance lock, shared with any other server on this database, held
+	// until the process exits: `artex isolation revert-layout` takes it
+	// exclusively, so it cannot change the layout while a server allocates uids
+	// or starts agents, and a server does not start while it runs (design 5.11).
+	instanceLock, err := mgr.PG().HoldServerLock(ctx)
+	if errors.Is(err, pgdb.ErrInstanceLockBusy) {
+		slog.Error("[isolation] `artex isolation revert-layout` is running against this database; start the server once it has finished")
+		return 1
+	}
+	if err != nil {
+		slog.Error("[isolation] take the instance lock", "err", err)
+		return 1
+	}
+	defer instanceLock.Release()
+	var instanceLockLost atomic.Bool
+	instanceLock.Keep(15*time.Second, func(err error) {
+		instanceLockLost.Store(true)
+		slog.Error("[isolation] the instance lock was lost to `artex isolation revert-layout`; shutting down", "err", err)
+		shutdown(agent.AbortShutdown)
+	})
 	// Before server.New restores any task: the flag, the persisted layout and
 	// their transition rules (design 5.11). A refused transition stops the start.
 	taskIso, err := server.ResolveTaskIsolation(ctx, mgr.PG(), server.TaskIsolationOptions{
@@ -253,6 +281,26 @@ func run() int {
 	slog.Info("[isolation] " + taskIso.String())
 	if taskIso.MigrationDeferred {
 		slog.Warn("[isolation] per-task uids are allocated and recorded but not applied yet: agent processes still run as the shared executor, the layout stays shared, nothing is enforced (phase P1a)")
+	}
+	// The run directories: the shared layout, or the per-task one (migrated on the
+	// first audit start), before any task is restored (design 5.3, 5.11).
+	if err := server.ApplyTaskLayout(ctx, mgr, priv, *dataDir); err != nil {
+		slog.Error("[config] task isolation layout", "err", err)
+		return 1
+	}
+	// With the per-task layout: a task uid cannot reach the server's secrets nor
+	// another task's files and processes. Decided like the self-test above.
+	if err := server.TaskIsolationSelfTest(ctx, mgr, priv, server.IsolationTargets{
+		DataDir: *dataDir, KeyDir: keyDir, ConfigPath: cfgPath, SkillDir: skillDir, DSN: dsn,
+	}); err != nil {
+		if !*devNoIsolation {
+			slog.Error("[isolation] per-task self-test failed; fix the cause, or pass -"+server.DevNoIsolationFlag+" for development only", "err", err)
+			return 1
+		}
+		slog.Warn("[isolation] per-task self-test failed (development escape set)", "err", err)
+		isolation = server.IsolationStatus{Mode: server.IsolationDegraded, Reason: err.Error()}
+	} else if mgr.PerTaskLayout() {
+		slog.Info("[isolation] per-task self-test passed: a task uid cannot reach the server's secrets nor another task's files and processes")
 	}
 
 	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithExecPrivilege(priv), server.WithIsolationStatus(isolation), server.WithSharedBrowser(*sharedBrowser), server.WithSharedBrowserLockTimeout(*sharedBrowserLockTimeout))
@@ -296,7 +344,7 @@ func run() int {
 	// The health writer flushes on ctx.Done(). Wait for it before the deferred
 	// store close, so the last cooling window is not written at a closed database.
 	srv.FlushLLMHealth()
-	if httpErr != nil || drainErr != nil {
+	if httpErr != nil || drainErr != nil || instanceLockLost.Load() {
 		return 1
 	}
 	return 0
@@ -341,4 +389,47 @@ func envDuration(name string, def time.Duration) time.Duration {
 		return time.Duration(secs) * time.Second
 	}
 	return def
+}
+
+// runIsolationCommand is `artex isolation <subcommand>`. The only subcommand is
+// revert-layout (design 5.11): back from the per-task run-directory layout to the
+// shared one, with ARTEX_TASK_ISOLATION=off and no task running.
+func runIsolationCommand(args []string) int {
+	if len(args) == 0 || args[0] != "revert-layout" {
+		fmt.Fprintln(os.Stderr, "usage: artex isolation revert-layout [-data DIR] [-exec-uid N] [-exec-gid N]")
+		return 2
+	}
+	fs := flag.NewFlagSet("isolation revert-layout", flag.ContinueOnError)
+	dataDir := fs.String("data", filepath.Join(config.BaseDir(), "data"), "runtime data directory of the server")
+	execUID := fs.Int("exec-uid", server.DefaultExecUID, "the server's -exec-uid")
+	execGID := fs.Int("exec-gid", server.DefaultExecGID, "the server's -exec-gid")
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	mode, err := execid.ParseMode(os.Getenv(execid.EnvMode))
+	if err != nil {
+		slog.Error("[isolation] revert-layout", "err", err)
+		return 1
+	}
+	priv, err := server.ResolveExecPrivilege(*execUID, *execGID, true)
+	if err != nil {
+		slog.Error("[isolation] revert-layout", "err", err)
+		return 1
+	}
+	dsn, _, err := config.PostgresDSN()
+	if err != nil {
+		slog.Error("[isolation] revert-layout: database", "err", err)
+		return 1
+	}
+	pg, err := pgdb.Open(dsn)
+	if err != nil {
+		slog.Error("[isolation] revert-layout: database", "err", err)
+		return 1
+	}
+	defer pg.Close()
+	if err := server.RevertTaskLayout(context.Background(), pg, mode, priv, *dataDir); err != nil {
+		slog.Error("[isolation] revert-layout", "err", err)
+		return 1
+	}
+	return 0
 }

@@ -30,6 +30,11 @@ const (
 // none proven clean: a new scope cannot get an identity in this epoch.
 var ErrExecIdentityExhausted = errors.New("no executor uid left in this container lifetime: restart ARTEX to recycle executor ids")
 
+// ErrExecIdentityNoScope means the task or conversation of an allocation does
+// not exist. exec_identities has no foreign key (a row outlives its scope), so
+// the allocation checks the scope itself: an invented id must not take a uid.
+var ErrExecIdentityNoScope = errors.New("no such task or conversation")
+
 // ExecIdentity is one row of exec_identities.
 type ExecIdentity struct {
 	UID            uint32
@@ -87,7 +92,20 @@ func (d *DB) ExecIdentityForScope(ctx context.Context, scope TargetScopeRef) (ui
 // call fails with ErrExecIdentityExhausted, and the caller must not start the
 // scope's run (fail closed). Allocations are serialized by an advisory lock;
 // the unique indexes on the active scope are the second guard.
+//
+// A new uid is only handed out to a scope that exists: a task row (in any state:
+// an archived task keeps its row and gets a uid back at its restore) or a
+// conversation row, else ErrExecIdentityNoScope. The row is locked FOR KEY SHARE
+// in the allocating transaction, so a concurrent delete waits for the commit and
+// then releases the uid it finds, instead of leaving one behind for a scope it
+// already removed.
 func (d *DB) AllocateExecIdentity(ctx context.Context, scope TargetScopeRef, low, high uint32, epoch string) (uid uint32, fresh bool, err error) {
+	return d.allocateExecIdentity(ctx, scope, low, high, epoch, true)
+}
+
+// allocateExecIdentity is AllocateExecIdentity; requireScope=false skips the
+// scope check (tests of the allocator itself, with made-up scopes).
+func (d *DB) allocateExecIdentity(ctx context.Context, scope TargetScopeRef, low, high uint32, epoch string, requireScope bool) (uid uint32, fresh bool, err error) {
 	if err := scope.check(); err != nil {
 		return 0, false, err
 	}
@@ -107,6 +125,19 @@ func (d *DB) AllocateExecIdentity(ctx context.Context, scope TargetScopeRef, low
 	}
 	if uid, ok, err := activeIdentity(ctx, tx, scope); err != nil || ok {
 		return uid, false, err
+	}
+	if requireScope {
+		q := `SELECT 1 FROM tasks WHERE id=$1 FOR KEY SHARE`
+		id := scope.TaskID
+		if scope.ConversationID > 0 {
+			q, id = `SELECT 1 FROM conversations WHERE id=$1 FOR KEY SHARE`, scope.ConversationID
+		}
+		var one int
+		if err := tx.QueryRowContext(ctx, q, id).Scan(&one); errors.Is(err, sql.ErrNoRows) {
+			return 0, false, ErrExecIdentityNoScope
+		} else if err != nil {
+			return 0, false, fmt.Errorf("check the scope of the exec identity: %w", err)
+		}
 	}
 	task, conv := scopeArgs(scope)
 	var got int64
@@ -163,6 +194,17 @@ RETURNING uid`, task, conv, epoch).Scan(&got)
 	return uint32(got), true, nil
 }
 
+// ReleaseAllExecIdentities marks every active uid released in epoch
+// (revert-layout). The rows stay, so none of those uids is handed out again
+// before the sweep of a later epoch proves it clean. It returns the uids.
+func (d *DB) ReleaseAllExecIdentities(ctx context.Context, epoch string) ([]uint32, error) {
+	if epoch == "" {
+		return nil, errors.New("exec identity release needs an epoch")
+	}
+	return d.execIdentityUIDs(ctx, `UPDATE exec_identities SET state='released', released_at=now(), released_epoch=$1
+WHERE state='active' RETURNING uid`, epoch)
+}
+
 // ReleasedExecIdentitiesBefore lists the uids released in an epoch other than
 // epoch, the candidates of the start-up sweep.
 func (d *DB) ReleasedExecIdentitiesBefore(ctx context.Context, epoch string) ([]uint32, error) {
@@ -192,6 +234,15 @@ WHERE uid=$1 AND state='released' AND released_epoch <> $2`, int64(uid), epoch)
 func (d *DB) ActiveExecIdentitiesOutside(ctx context.Context, low, high uint32) ([]uint32, error) {
 	return d.execIdentityUIDs(ctx, `SELECT uid FROM exec_identities
 WHERE state='active' AND (uid < $1 OR uid > $2) ORDER BY uid`, int64(low), int64(high))
+}
+
+// UnusedExecUIDs returns up to n uids of [low, high] that have no row at all
+// (never handed out), highest first: the isolation self-test borrows them for its
+// probes, as far as possible from the lowest-first allocation.
+func (d *DB) UnusedExecUIDs(ctx context.Context, low, high uint32, n int) ([]uint32, error) {
+	return d.execIdentityUIDs(ctx, `SELECT g FROM generate_series($1::int, $2::int) AS g
+WHERE NOT EXISTS (SELECT 1 FROM exec_identities e WHERE e.uid = g)
+ORDER BY g DESC LIMIT $3`, int64(low), int64(high), n)
 }
 
 // ExecIdentities returns every row, ordered by uid (tests, diagnostics).

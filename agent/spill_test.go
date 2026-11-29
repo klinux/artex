@@ -56,7 +56,7 @@ func TestToolOutputDir(t *testing.T) {
 
 	var made, shared []string
 	fail := false
-	SetSpillDirMaker(func(b, dir string) error {
+	SetSpillDirMaker(func(b, dir string, _ ExecScope) error {
 		if b != base {
 			t.Errorf("maker base = %s, want %s", b, base)
 		}
