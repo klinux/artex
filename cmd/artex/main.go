@@ -23,6 +23,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/execid"
 	"github.com/Autumn-27/artex/server"
 )
 
@@ -43,6 +44,10 @@ type configSnapshot struct {
 	NoiseProfile      string   `json:"noise_profile"`
 	UntrustedBoundary bool     `json:"untrusted_boundary"`
 	TrustedProxies    []string `json:"trusted_proxies"`
+	// Per-task isolation flag and uid range as requested (ARTEX_TASK_ISOLATION,
+	// ARTEX_TASK_UID_RANGE); the layout is logged after the database opens.
+	TaskIsolation string `json:"task_isolation"`
+	TaskUIDRange  string `json:"task_uid_range,omitempty"`
 }
 
 // logConfigSnapshot emits one structured line so an operator can reproduce the
@@ -163,6 +168,16 @@ func run() int {
 		trustedAddrs = append(trustedAddrs, p.String())
 	}
 
+	// Per-task executor isolation (docs/design/task-egress-isolation.md). An
+	// invalid value stops the start: a typo must not silently mean off.
+	isoModeRaw := os.Getenv(execid.EnvMode)
+	isoMode, err := execid.ParseMode(isoModeRaw)
+	if err != nil {
+		slog.Error("[config] invalid task isolation mode", "err", err)
+		return 1
+	}
+	isoRangeRaw := strings.TrimSpace(os.Getenv(execid.EnvUIDRange))
+
 	// NewManager resolves the DSN too, but does so internally. Calling
 	// PostgresDSN here is idempotent (no connection, no side effects) and lets
 	// the snapshot show the source and a redacted view even on a failed start.
@@ -184,6 +199,8 @@ func run() int {
 		NoiseProfile:      egress.ProfileFromEnv().Name,
 		UntrustedBoundary: agent.UntrustedBoundaryEnabled(),
 		TrustedProxies:    trustedAddrs,
+		TaskIsolation:     string(isoMode),
+		TaskUIDRange:      isoRangeRaw,
 	})
 
 	// Agent processes run as the executor identity, never as the server's root (see
@@ -223,6 +240,20 @@ func run() int {
 		log.Fatalf("open stores: %v", err)
 	}
 	defer mgr.Close()
+	// Before server.New restores any task: the flag, the persisted layout and
+	// their transition rules (design 5.11). A refused transition stops the start.
+	taskIso, err := server.ResolveTaskIsolation(ctx, mgr.PG(), server.TaskIsolationOptions{
+		Mode: isoModeRaw, UIDRange: isoRangeRaw, Priv: priv,
+	})
+	if err != nil {
+		slog.Error("[config] task isolation", "err", err)
+		return 1
+	}
+	mgr.SetTaskIsolation(taskIso)
+	slog.Info("[isolation] " + taskIso.String())
+	if taskIso.MigrationDeferred {
+		slog.Warn("[isolation] per-task uids are allocated and recorded but not applied yet: agent processes still run as the shared executor, the layout stays shared, nothing is enforced (phase P1a)")
+	}
 
 	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithExecPrivilege(priv), server.WithIsolationStatus(isolation), server.WithSharedBrowser(*sharedBrowser), server.WithSharedBrowserLockTimeout(*sharedBrowserLockTimeout))
 	// ReadTimeout bounds how long the request headers and body may take to arrive.
