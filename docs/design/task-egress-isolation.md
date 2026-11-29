@@ -193,8 +193,14 @@ Additional findings that shape the design:
 - Scope = task or conversation (`db.TargetScopeRef` already has both). Each gets its
   own uid lazily, at the first agent process.
 - Table `exec_identities(uid PK, task_id NULL, conversation_id NULL, state
-  active|released|free, allocated_at, released_at, released_epoch)`, unique on the
-  scope. The allocation is persisted: files on the data volume carry the uid.
+  active|released|free, allocated_epoch, allocated_at, released_at, released_epoch)`,
+  unique on the scope among active rows (a scope that runs again after a release
+  gets a new uid). The allocation is persisted: files on the data volume carry the
+  uid. The scope columns have no foreign key: deleting a task must not delete the
+  row, or the uid would look never used (migration `0020_exec_identities.sql`).
+- The range is validated at start-up: it must stay below 65534 (nobody and the
+  16-bit map), above the system ids 0-999, and clear of the legacy executor uid
+  and gid; an active uid outside a changed range refuses the start.
 
 **Reuse policy (D1): no reuse during the container's lifetime.** A uid's traces
 are not all enumerable. Files can sit in any writable mount (`<data>`, `/tmp`,
@@ -205,9 +211,13 @@ filesystem, which needs `CAP_SYS_ADMIN`. Proving "nothing of uid N remains" whil
 the container runs is therefore not reliable, so it is not attempted:
 
 - Allocation is monotonic within an *epoch*. The epoch is the container's life,
-  identified by the IPC namespace inode (`/proc/self/ns/ipc`) plus the server
-  start time; it changes on every container start. A uid released in the current
-  epoch is never handed out again in it.
+  identified by the IPC namespace inode (`/proc/self/ns/ipc`), the kernel boot id
+  and the start time of PID 1; it changes on every container start. (Clarified in
+  P1a: not the *server's* start time. In the image PID 1 is `start.sh`, which
+  relaunches a crashed server inside the same container, and `/dev/shm`, SysV IPC,
+  `/tmp` and orphaned agent processes survive that relaunch.) A uid released in
+  the current epoch is never handed out again in it. A new uid is the lowest one
+  never used; a `free` one is taken only when none is left.
 - At a new epoch, `/dev/shm`, `/dev/mqueue`, SysV IPC and all processes are gone
   (tmpfs and the IPC namespace die with the container). What persists is the data
   volume and the container's writable layer (`/tmp`, `/var/tmp`, any writable path
@@ -515,7 +525,18 @@ leave their directories (`root:T 0750`, files `T:T`) unreadable to the agents.
 | per-task → shared | only via `artex isolation revert-layout` | requires no running task; reaps all task uids, re-owns run dirs, spill, homes and profiles to the 10001 layout (`shareRunDirs`, `execpriv_unix.go:466`), clears `exec_identities`, sets `exec_layout=shared`; refuses while the flag is not `off` |
 | per-task + older binary | no | an older binary does not know the layout: run `revert-layout` before a downgrade; the new binary records the layout version so the refusal is explicit |
 
-`on` refuses to start if the prerequisites in section 5.10 are missing. After a
+`on` refuses to start if the prerequisites in section 5.10 are missing.
+An unknown flag value refuses the start (a typo must not mean `off`). The
+explicit "older binary" refusal works from the first binary that reads
+`exec_layout` (P1a) onwards: binaries from before it ignore the setting, which is
+why `revert-layout` must run before such a downgrade.
+
+Interim state while P1 is split (P1a): the build cannot migrate the layout and
+cannot enforce, so `on` is refused, and `shared` + `audit` allocates and records
+per-task uids while the layout stays `shared` and nothing is re-owned or run
+under them (logged as `layout_migration=deferred`). The first build that can
+migrate performs the 5.3 migration at its first `audit`/`on` start, reusing the
+uids already recorded. After a
 release in `audit` with clean logs, `on` becomes the default for new installs
 (fresh installs start directly in `per-task`).
 
@@ -617,7 +638,7 @@ flag; with layout `shared` and flag `off` nothing changes.
 | Phase | Content | Effort |
 |---|---|---|
 | P0 | This document and the `egressfw` prototype | done |
-| P1 | Identity and filesystem foundation: `exec_identities` with epochs and monotonic allocation, identity in ctx for bash/custom tools/MCP/browser/file tools, per-task layout and migration, home/tmp/spill/scripts, umask, archive restore; release: reap + verification, best-effort IPC/shm/tmp cleanup, start-up writable-mount sweep; `exec_layout` state, flag transitions and `revert-layout`; self-test extension; root tests. Slice: `SocketOwner` logging (audit only) to validate attribution early. | 12-15 days |
+| P1 | (P1a done: flag, `exec_layout` and transition rules, `exec_identities` allocator with epochs, sweep interface defaulting to "not clean", allocation at task admission/chat/conversation start, `Manager.TaskIdentity` for the spawn sites.) Identity and filesystem foundation: `exec_identities` with epochs and monotonic allocation, identity in ctx for bash/custom tools/MCP/browser/file tools, per-task layout and migration, home/tmp/spill/scripts, umask, archive restore; release: reap + verification, best-effort IPC/shm/tmp cleanup, start-up writable-mount sweep; `exec_layout` state, flag transitions and `revert-layout`; self-test extension; root tests. Slice: `SocketOwner` logging (audit only) to validate attribution early. | 12-15 days |
 | P2 | Proxy attribution and per-task gating: sock_diag `SocketOwner`, uid→scope registry, MITM addon + go-mitmproxy dial hook (D5), SOCKS5/transparent scope in ctx, CDP proxy owner check, platform 403 codes, D7/D8, recon-sources list (D6) with audit log; per-scope connection registry and teardown on every trigger, tests per path. | 9-11 days |
 | P3 | Firewall and DNS: `egressfw` wired behind the flag, start-up ordering and fail-closed checks, pin/scope feeder and reconciliation, own-address/DB deny, ct mark + conntrack flush + `SOCK_DESTROY` on revocation, DNS stub, `RenderLocal` for the CDP port, watchdog, compose `NET_ADMIN`, docs. | 7-9 days |
 | P4 | Rollout: real-tools matrix in the image (CI with a lab target), skill/tool wrapper updates (explicit proxy flags), audit-mode release and calibration, rollback drill (shared→on→off→on, `revert-layout`), flip the default. | 5-6 days |

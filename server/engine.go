@@ -844,6 +844,16 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
+	// Backstop for the paths that start loops without admission (start-up
+	// recovery, opening a task): no executor uid under isolation, no loops.
+	// A no-op with isolation off; cached after the first call.
+	if err := e.m.ensureTaskIdentity(ctx, t.ID); err != nil {
+		log.Printf("[isolation] task %s not started: %v", t.ID, err)
+		if !e.Started(t.ID) {
+			e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true, Summary: "Task not started: " + err.Error()})
+		}
+		return
+	}
 	workers := e.m.Workers()
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {

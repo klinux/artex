@@ -264,6 +264,7 @@ type Manager struct {
 	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	identities  *taskIdentities        // per-task executor uids (taskidentity.go); nil = off
 
 	taskUserAgents config.TaskUserAgents // existing tasks verified at startup
 

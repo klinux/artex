@@ -145,6 +145,12 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		return false, fmt.Errorf("task is being deleted")
 	}
 	defer s.engine.decInflight(t.ID)
+	// Under task isolation the task needs its own executor uid before any of
+	// its agents run; without one it must not start (design 5.1, fail closed).
+	// With isolation off this is a no-op.
+	if err := s.m.ensureTaskIdentity(s.ctx, t.ID); err != nil {
+		return false, err
+	}
 	lifecycle := t.lifecycleSnapshot()
 	if requirePaused {
 		if isTerminalStatus(lifecycle.Status) {

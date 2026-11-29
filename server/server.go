@@ -4510,6 +4510,10 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 	if agentMessage == "" {
 		agentMessage = turn.Message
 	}
+	// No executor uid under task isolation: the main agent must not run.
+	if err := s.m.ensureTaskIdentity(s.ctx, t.ID); err != nil {
+		return "", "", err
+	}
 	// Admission is serialized with deletion's chat cancellation. Mark every chat
 	// turn busy before its first activity/file write, including rule-mode turns.
 	// If deletion wins the race, the second barrier check rejects this request.

@@ -566,6 +566,15 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	if ctx.Err() != nil {
 		return
 	}
+	// Under task isolation the conversation runs under its own executor uid;
+	// without one the turn must not start (design 5.1, fail closed).
+	if _, _, err := s.m.EnsureTaskIdentity(ctx, db.TargetScopeRef{ConversationID: c.ID}); err != nil {
+		finishReason = err.Error()
+		log.Printf("[conv %d] %v", c.ID, err)
+		_, _ = s.m.pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
+			Summary: "(error: " + err.Error() + ")", Detail: err.Error()})
+		return
+	}
 	// precedence: the conversation agent's own binding → this conversation's pin → global.
 	ca := s.resolveChatAgent(c)
 	if ca == nil {
