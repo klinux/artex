@@ -43,8 +43,50 @@ import (
 // superseded with other IPs, exemption or recon source removed, block or
 // scope rule changed: entries the gate now refuses) are P2c-2 and use
 // RevokeWhere with a predicate on FlowInfo.
-// TODO(P2c-2): FlowInfo needs the pin id / exemption that admitted the flow
-// and the upstream IPs it reached (the Gate's Admission must report them).
+//
+// Each entry records what admitted it (AdmittedBy, from the Gate's
+// Admission): the pin, stored exemption or recon source, the destination and
+// the exact addresses. A keep-alive re-admission that takes over an earlier
+// handle's connections (adopt) also takes over its AdmittedBy: a pooled
+// upstream connection stays matched by the decision it was dialled for.
+
+// AdmittedBy is what admitted a flow, as the gate reported it (Admission.By).
+type AdmittedBy struct {
+	// Cover: pin, name_only, stored, recon or gate_off ("" when the gate
+	// did not say).
+	Cover string
+	// Host and Port are the destination as decided; Addrs the exact
+	// addresses the decision approved (the only ones dialled, except through
+	// the global egress proxy: ViaUpstream).
+	Host        string
+	Port        int
+	Addrs       []string
+	ViaUpstream bool
+	// The pin (cover pin or name_only): id, version and key (host, port;
+	// port 0 covers every port of the host).
+	PinID      int64
+	PinVersion int
+	PinHost    string
+	PinPort    int
+	// Exemption is the TargetKey of the stored exemption (cover stored).
+	Exemption string
+	// ReconID is the recon source (cover recon).
+	ReconID int64
+}
+
+func (a AdmittedBy) equal(b AdmittedBy) bool {
+	if a.Cover != b.Cover || a.Host != b.Host || a.Port != b.Port || a.ViaUpstream != b.ViaUpstream ||
+		a.PinID != b.PinID || a.PinVersion != b.PinVersion || a.PinHost != b.PinHost || a.PinPort != b.PinPort ||
+		a.Exemption != b.Exemption || a.ReconID != b.ReconID || len(a.Addrs) != len(b.Addrs) {
+		return false
+	}
+	for n := range a.Addrs {
+		if a.Addrs[n] != b.Addrs[n] {
+			return false
+		}
+	}
+	return true
+}
 
 // FlowInfo describes a registered flow.
 type FlowInfo struct {
@@ -54,6 +96,43 @@ type FlowInfo struct {
 	// Dest is the destination as decided (host:port).
 	Dest     string
 	OpenedAt time.Time
+	// Admits are the decisions whose connections the flow holds: its own
+	// and, after a keep-alive re-admission, the earlier ones whose upstream
+	// connection it reuses (distinct values only). A revocation matches when
+	// any of them matches.
+	Admits []AdmittedBy
+}
+
+// clone copies fi (its Admits are owned by the registry).
+func (fi FlowInfo) clone() FlowInfo {
+	fi.Admits = cloneAdmits(fi.Admits)
+	return fi
+}
+
+func cloneAdmits(in []AdmittedBy) []AdmittedBy {
+	if in == nil {
+		return nil
+	}
+	out := make([]AdmittedBy, len(in))
+	for n, a := range in {
+		a.Addrs = append([]string(nil), a.Addrs...)
+		out[n] = a
+	}
+	return out
+}
+
+// mergeAdmits adds the values of more that admits lacks.
+func mergeAdmits(admits, more []AdmittedBy) []AdmittedBy {
+next:
+	for _, b := range more {
+		for _, a := range admits {
+			if a.equal(b) {
+				continue next
+			}
+		}
+		admits = append(admits, b)
+	}
+	return admits
 }
 
 type flowRegistry struct {
@@ -90,10 +169,11 @@ func (r *flowRegistry) begin(scope db.TargetScopeRef) flowToken {
 	return flowToken{scope: scope, epoch: r.epoch[scope]}
 }
 
-// register adds a handle for an admission decided since tok. client is
-// closed with the flow (nil: none).
-func (r *flowRegistry) register(tok flowToken, kind, dest string, client io.Closer) *flowHandle {
-	h := &flowHandle{reg: r, info: FlowInfo{Scope: tok.scope, Kind: kind, Dest: dest, OpenedAt: time.Now()}, client: client}
+// register adds a handle for an admission decided since tok, by what by
+// says. client is closed with the flow (nil: none).
+func (r *flowRegistry) register(tok flowToken, kind, dest string, by AdmittedBy, client io.Closer) *flowHandle {
+	h := &flowHandle{reg: r, info: FlowInfo{Scope: tok.scope, Kind: kind, Dest: dest, OpenedAt: time.Now(),
+		Admits: cloneAdmits([]AdmittedBy{by})}, client: client}
 	r.mu.Lock()
 	if r.epoch[tok.scope] != tok.epoch {
 		r.mu.Unlock()
@@ -137,7 +217,7 @@ func (r *flowRegistry) revokeWhere(scope db.TargetScopeRef, match func(FlowInfo)
 	r.epoch[scope]++
 	var hs []*flowHandle
 	for h := range r.byScope[scope] {
-		if match == nil || match(h.info) {
+		if match == nil || match(h.info.clone()) {
 			hs = append(hs, h)
 			delete(r.byScope[scope], h)
 		}
@@ -160,7 +240,7 @@ func (r *flowRegistry) list(scope db.TargetScopeRef) []FlowInfo {
 	defer r.mu.Unlock()
 	out := make([]FlowInfo, 0, len(r.byScope[scope]))
 	for h := range r.byScope[scope] {
-		out = append(out, h.info)
+		out = append(out, h.info.clone())
 	}
 	return out
 }
@@ -247,19 +327,32 @@ func (h *flowHandle) release() {
 // keep-alive request reuses) and ends old. A dial old still makes is refused.
 // old's client is not transferred: it is the same client connection h
 // already holds, so a long keep-alive keeps one client and its upstreams
-// instead of a list that grows with every request.
-// TODO(P2c-2): the reused upstream connection was dialled for old's decision
-// (its pin and addresses); a fine-grained revocation must match on those.
+// instead of a list that grows with every request. h also takes over what
+// admitted old (FlowInfo.Admits): the reused upstream connection was dialled
+// for old's decision (its pin and addresses), so a revocation that matches
+// that decision closes h.
+//
+// old leaves the registry and its decisions join h's in one step under the
+// registry lock, so a revocation sees them on one of the two; an old already
+// revoked or released (not in the registry) hands nothing over.
 func (h *flowHandle) adopt(old *flowHandle) {
-	old.mu.Lock()
-	if old.done {
-		old.mu.Unlock()
+	r := old.reg
+	r.mu.Lock()
+	m := r.byScope[old.info.Scope]
+	if _, ok := m[old]; !ok {
+		r.mu.Unlock()
 		return
 	}
+	delete(m, old)
+	if len(m) == 0 {
+		delete(r.byScope, old.info.Scope)
+	}
+	h.info.Admits = mergeAdmits(h.info.Admits, old.info.Admits)
+	r.mu.Unlock()
+	old.mu.Lock()
 	cs := old.upstream
 	old.upstream, old.client, old.done = nil, nil, true
 	old.mu.Unlock()
-	old.reg.remove(old)
 	for _, c := range cs {
 		_ = h.attach(c)
 	}

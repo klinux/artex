@@ -98,12 +98,17 @@ func TestTaskGateEnforcing(t *testing.T) {
 	}
 	clearRecon()
 	defer clearRecon()
-	if _, err := m.pg.AddReconSource("crt.sh", 443, "", "operator"); err != nil {
+	src, err := m.pg.AddReconSource("crt.sh", 443, "", "operator")
+	if err != nil {
 		t.Fatal(err)
 	}
 	a, err := g.Admit(ctx, traffic.ConnSOCKSTCP, attr, "crt.sh:443", false)
 	if err != nil {
 		t.Fatalf("recon source: %v", err)
+	}
+	// The admission reports what admitted it, for the connection registry.
+	if b := a.By; b.Cover != "recon" || b.ReconID != src.ID || b.Host != "crt.sh" || b.Port != 443 || len(b.Addrs) != 1 || b.Addrs[0] != "198.51.100.20" {
+		t.Fatalf("admitted by %+v", b)
 	}
 	c, err := a.Dial(ctx, "tcp")
 	if err != nil {

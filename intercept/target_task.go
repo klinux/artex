@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // Task connections through the ARTEX proxies (design 5.7, phase P2b).
@@ -58,6 +60,18 @@ type TaskAdmission struct {
 	// Cover is what admitted it: pin, name_only, stored, recon or gate_off.
 	Cover       string
 	ViaUpstream bool
+
+	// What admitted it, precisely (the connection registry matches a
+	// revocation on it, design 5.7.1): the pin (cover pin or name_only: its
+	// id, version and key; a pin's key is host and port, port 0 covering
+	// every port), the stored exemption (cover stored: its TargetKey) or the
+	// recon source (cover recon: its id).
+	PinID      int64
+	PinVersion int
+	PinHost    string
+	PinPort    int
+	Exemption  string
+	ReconID    int64
 }
 
 // Target is host:port of the admission.
@@ -65,11 +79,12 @@ func (a TaskAdmission) Target() string { return net.JoinHostPort(a.Host, strconv
 
 // reconStore is implemented by a target store that holds the recon sources.
 type reconStore interface {
-	ReconSourceKeys() (map[string]bool, error)
+	// ReconSourceKeys returns the id of each entry by TargetKey.
+	ReconSourceKeys() (map[string]int64, error)
 }
 
 // ReconSourceKeys implements reconStore for the database.
-func (s dbTargetStore) ReconSourceKeys() (map[string]bool, error) {
+func (s dbTargetStore) ReconSourceKeys() (map[string]int64, error) {
 	return s.d.ReconSourceKeys()
 }
 
@@ -96,7 +111,7 @@ func (i *Interceptor) AdmitTaskConnection(ctx context.Context, scope TargetScope
 	blocked := func(res TargetResult) error {
 		return &dialError{code: res.Code, target: t.String(), reason: res.Reason}
 	}
-	var recon map[string]bool
+	var recon map[string]int64
 	if rs, ok := i.targets.(reconStore); ok {
 		if recon, err = rs.ReconSourceKeys(); err != nil {
 			return TaskAdmission{}, blocked(TargetResult{Code: TargetGateUnavailable, Reason: "the recon sources could not be read: " + err.Error()})
@@ -128,7 +143,16 @@ func (i *Interceptor) AdmitTaskConnection(ctx context.Context, scope TargetScope
 	if len(ct.ips) == 0 {
 		return TaskAdmission{}, blocked(TargetResult{Code: TargetResolveFailed, Reason: "no address was resolved for " + t.String()})
 	}
-	return TaskAdmission{Host: t.Host, Port: t.Port, Addrs: append([]string(nil), ct.ips...), Cover: ct.cover, ViaUpstream: o.ViaUpstream}, nil
+	a := TaskAdmission{Host: t.Host, Port: t.Port, Addrs: append([]string(nil), ct.ips...), Cover: ct.cover, ViaUpstream: o.ViaUpstream}
+	switch {
+	case ct.pin != nil:
+		a.PinID, a.PinVersion, a.PinHost, a.PinPort = ct.pin.ID, ct.pin.Version, ct.pin.Host, ct.pin.Port
+	case ct.cover == coverStored:
+		a.Exemption = db.TargetKey(t.Host, t.Port)
+	case ct.cover == coverRecon:
+		a.ReconID = ct.reconID
+	}
+	return a, nil
 }
 
 // admitGateOff applies the asset block rules of the scope (global and the

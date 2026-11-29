@@ -36,7 +36,7 @@ func TestReconSources(t *testing.T) {
 		}
 	}
 	keys, err := d.ReconSourceKeys()
-	if err != nil || len(keys) != 1 || !keys["crt.sh:443"] {
+	if err != nil || len(keys) != 1 || keys["crt.sh:443"] != a.ID {
 		t.Fatalf("keys: %v %v", keys, err)
 	}
 	if _, err := d.RemoveReconSource(a.ID+1000, "bob"); !errors.Is(err, ErrReconSourceNotFound) {

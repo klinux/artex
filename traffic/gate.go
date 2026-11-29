@@ -74,6 +74,10 @@ type Admission struct {
 	Dial func(ctx context.Context, network string) (net.Conn, error)
 	// UDP4 is the approved IPv4 destination of a UDP datagram.
 	UDP4 func() (*net.UDPAddr, error)
+	// By is what admitted it (the pin, exemption or recon source, the exact
+	// addresses), recorded in the connection registry (flows.go) so that a
+	// revocation closes precisely the flows it admitted.
+	By AdmittedBy
 
 	// route is the egress route the recording proxy asked the gate for.
 	route *egressRoute
@@ -196,7 +200,7 @@ func (t *Traffic) admitConn(ctx context.Context, g Gate, kind string, attr Attri
 	if a.Dial == nil && a.UDP4 == nil {
 		return Admission{}, errors.New("the gate admitted the connection without a way to open it")
 	}
-	h := t.flows.register(tok, kind, dest, client)
+	h := t.flows.register(tok, kind, dest, a.By, client)
 	if err := h.errFlow(); err != nil {
 		return Admission{}, err
 	}

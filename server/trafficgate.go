@@ -55,7 +55,17 @@ func (g *taskGate) Admit(ctx context.Context, kind string, attr traffic.Attribut
 		Dest: a.Target(),
 		Dial: func(ctx context.Context, network string) (net.Conn, error) { return ic.DialAdmitted(ctx, network, a) },
 		UDP4: a.UDP4Addr,
+		By:   admittedBy(a),
 	}, nil
+}
+
+// admittedBy is what the connection registry records of an admission.
+func admittedBy(a intercept.TaskAdmission) traffic.AdmittedBy {
+	return traffic.AdmittedBy{
+		Cover: a.Cover, Host: a.Host, Port: a.Port, Addrs: append([]string(nil), a.Addrs...), ViaUpstream: a.ViaUpstream,
+		PinID: a.PinID, PinVersion: a.PinVersion, PinHost: a.PinHost, PinPort: a.PinPort,
+		Exemption: a.Exemption, ReconID: a.ReconID,
+	}
 }
 
 // revokeScopeFlows closes every flow the recording proxy, SOCKS5 and the

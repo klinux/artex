@@ -2,6 +2,7 @@ package intercept
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,10 +15,10 @@ import (
 // reconFake adds a recon-source list to the fake store.
 type reconFake struct {
 	*fakeStore
-	keys map[string]bool
+	keys map[string]int64
 }
 
-func (r reconFake) ReconSourceKeys() (map[string]bool, error) { return r.keys, nil }
+func (r reconFake) ReconSourceKeys() (map[string]int64, error) { return r.keys, nil }
 
 func admit(g *gateFixture, addr string, o TaskConnOptions) (TaskAdmission, error) {
 	return g.ic.AdmitTaskConnection(context.Background(), g.scope, "artex-proxy/connect", addr, o)
@@ -133,7 +134,7 @@ func TestAdmitTaskStoredExemption(t *testing.T) {
 // path (task proxy connections), and only when its addresses are public.
 func TestAdmitTaskReconSourceExactOnly(t *testing.T) {
 	g, _ := dialGate(t)
-	g.ic.targets = reconFake{fakeStore: g.store, keys: map[string]bool{"crt.sh:443": true}}
+	g.ic.targets = reconFake{fakeStore: g.store, keys: map[string]int64{"crt.sh:443": 41}}
 	for _, h := range []string{"crt.sh", "api.crt.sh", "evil.crt.sh.attacker.test"} {
 		g.res.set(h, "198.51.100.20")
 	}
@@ -276,4 +277,48 @@ func TestAdmitTaskPGRequestAndRecon(t *testing.T) {
 	}
 	_, err = ic.AdmitTaskConnection(t.Context(), scope, "artex-proxy/connect", "crt.sh:8443", TaskConnOptions{})
 	taskRefused(t, "other port", err, TargetApprovalPending)
+}
+
+// An admission reports what admitted it (the connection registry matches
+// the revocations of design 5.7.1 on it): the pin's id, version and key
+// (also a pin on port 0, also name-only), the stored exemption's key, the
+// recon source's id; nothing for a scope whose gate is off.
+func TestAdmitTaskReportsWhatAdmitted(t *testing.T) {
+	g, _ := dialGate(t)
+	g.res.set("app.example.com", "203.0.113.7")
+	g.res.set("any.example.com", "203.0.113.8")
+	g.res.set("pypi.org", "151.101.0.223")
+	g.res.set("crt.sh", "198.51.100.20")
+	g.pin("app.example.com", 443, "203.0.113.7")
+	p0 := g.pin("any.example.com", 0, "203.0.113.8")
+	p0.Version = 3
+	g.store.exempt = []db.TargetExemption{{Host: "pypi.org", Port: 443}}
+	g.ic.targets = reconFake{fakeStore: g.store, keys: map[string]int64{"crt.sh:443": 41}}
+	cases := []struct {
+		addr string
+		o    TaskConnOptions
+		want TaskAdmission
+	}{
+		{"app.example.com:443", TaskConnOptions{}, TaskAdmission{Cover: coverPin, PinID: 1, PinVersion: 1, PinHost: "app.example.com", PinPort: 443}},
+		{"app.example.com:443", TaskConnOptions{ViaUpstream: true}, TaskAdmission{Cover: coverNameOnly, PinID: 1, PinVersion: 1, PinHost: "app.example.com", PinPort: 443}},
+		{"any.example.com:8443", TaskConnOptions{}, TaskAdmission{Cover: coverPin, PinID: 2, PinVersion: 3, PinHost: "any.example.com", PinPort: 0}},
+		{"pypi.org:443", TaskConnOptions{}, TaskAdmission{Cover: coverStored, Exemption: "pypi.org:443"}},
+		{"crt.sh:443", TaskConnOptions{}, TaskAdmission{Cover: coverRecon, ReconID: 41}},
+	}
+	for _, c := range cases {
+		a, err := admit(g, c.addr, c.o)
+		if err != nil {
+			t.Fatalf("%s: %v", c.addr, err)
+		}
+		got := TaskAdmission{Cover: a.Cover, PinID: a.PinID, PinVersion: a.PinVersion, PinHost: a.PinHost, PinPort: a.PinPort,
+			Exemption: a.Exemption, ReconID: a.ReconID}
+		if !reflect.DeepEqual(got, c.want) || len(a.Addrs) != 1 {
+			t.Fatalf("%s %+v: %+v, want %+v", c.addr, c.o, a, c.want)
+		}
+	}
+	g.scope.Enabled = func() bool { return false }
+	a, err := admit(g, "app.example.com:443", TaskConnOptions{})
+	if err != nil || a.Cover != coverGateOff || a.PinID != 0 || a.Exemption != "" || a.ReconID != 0 {
+		t.Fatalf("gate off: %+v %v", a, err)
+	}
 }

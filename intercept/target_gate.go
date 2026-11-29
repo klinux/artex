@@ -123,9 +123,10 @@ type targetCheck struct {
 	// noDerived ignores the derived exemptions: task traffic through an ARTEX
 	// proxy does not get them (D7, AdmitTaskConnection).
 	noDerived bool
-	// recon holds the recon sources (D6) by TargetKey; they admit like a
-	// stored exemption. Only task connections through a proxy pass them.
-	recon map[string]bool
+	// recon holds the recon sources (D6), their ids by TargetKey; they admit
+	// like a stored exemption. Only task connections through a proxy pass
+	// them.
+	recon map[string]int64
 	// proxied, when set, says whether a proxy picks the address of this
 	// connection, in place of the interceptor's upstream-proxy checks.
 	proxied *bool
@@ -153,6 +154,10 @@ type checkedTarget struct {
 	err        error // the name did not resolve
 	exemptVoid bool
 	cover      string // what let the target pass; empty when nothing did
+	// pin is the pin that let it pass (cover pin or name_only); reconID the
+	// recon source (cover recon).
+	pin     *db.TargetPin
+	reconID int64
 }
 
 func (t Target) String() string {
@@ -254,8 +259,8 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			// A void exemption is not a block: the target goes on like any other.
 			ct.exemptVoid = true
 		}
-		if c.recon[key] && exemptionHolds(ct) {
-			ct.cover = coverRecon
+		if id := c.recon[key]; id != 0 && exemptionHolds(ct) {
+			ct.cover, ct.reconID = coverRecon, id
 			uses = append(uses, func() { c.reconUsed(ct) })
 			continue
 		}
@@ -280,7 +285,7 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			pin = coveringPin(pins, ct.ips, nameOnly)
 		}
 		if pin != nil {
-			ct.cover = coverPin
+			ct.cover, ct.pin = coverPin, pin
 			if nameOnly || pin.NameOnlyEffective {
 				ct.cover = coverNameOnly
 			}
