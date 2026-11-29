@@ -81,6 +81,9 @@ services:
       front:
         ipv4_address: 172.30.60.10
     cap_drop: [ALL]
+    # The image's caddy binary carries the cap_net_bind_service file capability;
+    # under no-new-privileges, exec fails unless that capability is allowed.
+    cap_add: [NET_BIND_SERVICE]
     security_opt:
       - "no-new-privileges:true"
     mem_limit: 256m
