@@ -719,6 +719,21 @@ func TestPerTaskRevertLayoutAsRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	uninstallTaskLayout()
+	// A running server holds the instance lock: revert-layout refuses, and
+	// runs once the server is gone.
+	server, err := f.m.pg.HoldServerLock(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := RevertTaskLayout(context.Background(), f.m.pg, execid.ModeOff, f.priv, f.data); err == nil || !strings.Contains(err.Error(), "a server is running") {
+		t.Fatalf("revert while a server runs: %v", err)
+	}
+	if s, _ := f.m.pg.ExecLayout(); s.Layout != string(execid.LayoutPerTask) {
+		t.Fatalf("layout changed by a refused revert: %+v", s)
+	}
+	if err := server.Release(); err != nil {
+		t.Fatal(err)
+	}
 	if err := RevertTaskLayout(context.Background(), f.m.pg, execid.ModeOff, f.priv, f.data); err != nil {
 		t.Fatal(err)
 	}

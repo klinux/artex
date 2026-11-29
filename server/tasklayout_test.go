@@ -3,6 +3,7 @@
 package server
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -94,5 +95,30 @@ func TestShimPolicyFromEnv(t *testing.T) {
 	t.Setenv(envExecLegacy, "x")
 	if _, err := shimPolicyFromEnv(); err == nil {
 		t.Fatal("malformed legacy id accepted")
+	}
+}
+
+// TestRevertLayoutRefusesWhileAServerRuns: revert-layout takes the instance lock
+// before anything else and fails fast while a server holds it.
+func TestRevertLayoutRefusesWhileAServerRuns(t *testing.T) {
+	m := isolationTestManager(t)
+	ctx := context.Background()
+	if err := m.pg.SetExecLayout(execid.LayoutPerTask, execid.KnownLayoutVersion); err != nil {
+		t.Fatal(err)
+	}
+	server, err := m.pg.HoldServerLock(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = RevertTaskLayout(ctx, m.pg, execid.ModeOff, testExecPriv, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "a server is running") {
+		t.Fatalf("revert-layout while a server runs: %v", err)
+	}
+	if err := server.Release(); err != nil {
+		t.Fatal(err)
+	}
+	// Past the lock now (as non-root it then fails at the first chown).
+	if err := RevertTaskLayout(ctx, m.pg, execid.ModeOff, testExecPriv, t.TempDir()); err != nil && strings.Contains(err.Error(), "a server is running") {
+		t.Fatalf("revert-layout after the server stopped: %v", err)
 	}
 }

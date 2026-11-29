@@ -1064,12 +1064,29 @@ func procStatusUID(data []byte, pid int, uid uint32) (bool, error) {
 // idempotent and the layout is recorded only after the files are converted, so an
 // interrupted run is simply run again.
 //
+// It holds the instance lock exclusively for its whole run, so it refuses to run
+// while a server holds the lock (every server does, shared, for its lifetime).
+//
 // Deviation from the design, recorded there: the exec_identities rows are marked
 // released instead of deleted, so the uids keep the no-reuse guarantee of 5.1.
 func RevertTaskLayout(ctx context.Context, pg *pgdb.DB, mode execid.Mode, priv ExecPrivilege, dataDir string) error {
 	if !priv.Enabled {
 		return errors.New("revert-layout needs the executor privilege drop (run it as root, with the server's -exec-uid and -exec-gid)")
 	}
+	// No server may run meanwhile: one could allocate uids, start agents or
+	// re-own directories while the layout changes under it (design 5.11).
+	lock, err := pg.TakeRevertLock(ctx)
+	if errors.Is(err, pgdb.ErrInstanceLockBusy) {
+		return errors.New("revert-layout: a server is running against this database (it holds the instance lock), or another revert-layout is; stop every server first")
+	}
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := lock.Release(); err != nil {
+			log.Printf("[isolation] revert-layout: %v", err)
+		}
+	}()
 	stored, err := pg.ExecLayout()
 	if err != nil {
 		return err

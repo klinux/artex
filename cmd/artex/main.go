@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -17,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -246,6 +248,26 @@ func run() int {
 		log.Fatalf("open stores: %v", err)
 	}
 	defer mgr.Close()
+	// The instance lock, shared with any other server on this database, held
+	// until the process exits: `artex isolation revert-layout` takes it
+	// exclusively, so it cannot change the layout while a server allocates uids
+	// or starts agents, and a server does not start while it runs (design 5.11).
+	instanceLock, err := mgr.PG().HoldServerLock(ctx)
+	if errors.Is(err, pgdb.ErrInstanceLockBusy) {
+		slog.Error("[isolation] `artex isolation revert-layout` is running against this database; start the server once it has finished")
+		return 1
+	}
+	if err != nil {
+		slog.Error("[isolation] take the instance lock", "err", err)
+		return 1
+	}
+	defer instanceLock.Release()
+	var instanceLockLost atomic.Bool
+	instanceLock.Keep(15*time.Second, func(err error) {
+		instanceLockLost.Store(true)
+		slog.Error("[isolation] the instance lock was lost to `artex isolation revert-layout`; shutting down", "err", err)
+		shutdown(agent.AbortShutdown)
+	})
 	// Before server.New restores any task: the flag, the persisted layout and
 	// their transition rules (design 5.11). A refused transition stops the start.
 	taskIso, err := server.ResolveTaskIsolation(ctx, mgr.PG(), server.TaskIsolationOptions{
@@ -322,7 +344,7 @@ func run() int {
 	// The health writer flushes on ctx.Done(). Wait for it before the deferred
 	// store close, so the last cooling window is not written at a closed database.
 	srv.FlushLLMHealth()
-	if httpErr != nil || drainErr != nil {
+	if httpErr != nil || drainErr != nil || instanceLockLost.Load() {
 		return 1
 	}
 	return 0

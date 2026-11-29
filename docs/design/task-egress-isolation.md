@@ -614,6 +614,18 @@ allocation. Clarifications and deviations found while implementing:
 - `revert-layout` marks the active `exec_identities` rows released instead of
   deleting them, keeping the no-reuse rule of 5.1 for files those uids may have
   left outside the data directory.
+- Mutual exclusion of `revert-layout` and servers: a Postgres session-level
+  advisory lock (key 7337741012) on a connection kept out of the pool. Every
+  server takes it *shared* at start-up, before the isolation state is read, and
+  holds it for its lifetime (several servers may share one database, as other
+  parts of ARTEX allow); `revert-layout` takes it *exclusively* with
+  `pg_try_advisory_lock` before anything else, so it fails fast with "a server
+  is running against this database" while any server is up, and a server does
+  not start while `revert-layout` runs. A lock file in the data directory was
+  rejected: it would not see a server in another container using the same
+  database. The server pings the lock session every 15 s and takes the lock
+  again on a new session if the old one died (a database restart); if
+  `revert-layout` took it in between, the server shuts down (exit 1).
 - Testing a *command*-kind custom tool from the UI has no scope, so under the
   per-task layout its Bash is refused (script tools run as the untasked uid).
 - The CDP token check by socket owner stays in P2 (a `TODO(P2)` marks it in
