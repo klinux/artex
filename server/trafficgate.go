@@ -97,6 +97,44 @@ func (m *Manager) revokePinFlows(scope pgdb.TargetScopeRef, pin *pgdb.TargetPin)
 	}, fmt.Sprintf("pin v%d of %s revoked", pin.Version, pgdb.TargetKey(pin.Host, pin.Port)))
 }
 
+// pinChangedFlows is the interceptor's pin observer: a human approval wrote
+// pin, a new version of its key when an active pin existed. The flows of
+// its scope admitted by an earlier version of the key to an address the new
+// version does not hold are closed. (Today an approval only adds addresses
+// to the key, so this closes nothing unless the set shrinks; it keeps the
+// registry right if it ever does.) A name-only pin compares no address.
+func (m *Manager) pinChangedFlows(pin *pgdb.TargetPin) {
+	if m == nil || m.traffic == nil || pin == nil || pin.NameOnlyEffective {
+		return
+	}
+	scope := pgdb.TargetScopeRef{}
+	switch {
+	case pin.TaskID != nil:
+		scope.TaskID = *pin.TaskID
+	case pin.ConversationID != nil:
+		scope.ConversationID = *pin.ConversationID
+	default:
+		return
+	}
+	held := map[string]bool{}
+	for _, ip := range pin.PinnedIPs {
+		held[ip] = true
+	}
+	m.traffic.RevokeWhere(scope, func(fi traffic.FlowInfo) bool {
+		return fi.AdmittedWhere(func(a traffic.AdmittedBy) bool {
+			if a.Cover != "pin" || a.PinID == 0 || a.PinHost != pin.Host || a.PinPort != pin.Port || a.PinVersion >= pin.Version {
+				return false
+			}
+			for _, ip := range a.Addrs {
+				if !held[ip] {
+					return true
+				}
+			}
+			return false
+		})
+	}, fmt.Sprintf("pin %s superseded by v%d without an admitted address", pgdb.TargetKey(pin.Host, pin.Port), pin.Version))
+}
+
 // admittedByPin: a was admitted by pin or by a version of its key that pin
 // superseded.
 func admittedByPin(a traffic.AdmittedBy, pin *pgdb.TargetPin) bool {

@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,13 +40,29 @@ type triggerRig struct {
 	dials     atomic.Int64
 	hits      atomic.Int64
 	a, b      db.TargetScopeRef
+	res       *rigResolver
 }
 
-var rigHosts = tableResolver{
-	"app.example.com":   "203.0.113.7",
-	"other.example.com": "203.0.113.8",
-	"pypi.example.org":  "151.101.0.223",
-	"crt.example.net":   "198.51.100.20",
+// rigResolver is a table of names the test may change.
+type rigResolver struct {
+	mu sync.Mutex
+	m  map[string]string
+}
+
+func (r *rigResolver) Name() string { return "rig" }
+func (r *rigResolver) LookupIPs(_ context.Context, host string) ([]netip.Addr, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ip, ok := r.m[host]; ok {
+		return []netip.Addr{netip.MustParseAddr(ip)}, nil
+	}
+	return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+}
+
+func (r *rigResolver) set(host, ip string) {
+	r.mu.Lock()
+	r.m[host] = ip
+	r.mu.Unlock()
 }
 
 func newTriggerRig(t *testing.T) *triggerRig {
@@ -53,7 +71,12 @@ func newTriggerRig(t *testing.T) *triggerRig {
 	prev := egress.CurrentProfile()
 	t.Cleanup(func() { egress.SetProfile(prev) })
 	egress.SetProfile(egress.Profile{Name: "off"})
-	r := &triggerRig{gateServer: g}
+	r := &triggerRig{gateServer: g, res: &rigResolver{m: map[string]string{
+		"app.example.com":   "203.0.113.7",
+		"other.example.com": "203.0.113.8",
+		"pypi.example.org":  "151.101.0.223",
+		"crt.example.net":   "198.51.100.20",
+	}}}
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		r.hits.Add(1)
 		_, _ = io.Copy(io.Discard, req.Body)
@@ -61,7 +84,7 @@ func newTriggerRig(t *testing.T) *triggerRig {
 	}))
 	t.Cleanup(backend.Close)
 	ic := g.m.interceptor
-	ic.SetResolver(rigHosts)
+	ic.SetResolver(r.res)
 	ic.SetBaseDialer(func(ctx context.Context, network, _ string) (net.Conn, error) {
 		r.dials.Add(1)
 		return (&net.Dialer{}).DialContext(ctx, network, backend.Listener.Addr().String())
@@ -305,4 +328,45 @@ func TestTriggerPinRevoked(t *testing.T) {
 	if !otherPin.get() {
 		t.Fatal("a repeated revocation closed another pin's flow")
 	}
+}
+
+// Pin superseded with other addresses: an approval that supersedes the
+// active pin keeps every flow whose addresses the new version holds (today
+// an approval only adds addresses: through the API nothing is closed); a
+// version without an admitted address closes the flows admitted to it by
+// the earlier versions (active and pending), and keeps the flows to the
+// addresses it holds and the other scope's.
+func TestTriggerPinSuperseded(t *testing.T) {
+	r := newTriggerRig(t)
+	v1 := r.pin(t, r.a, "app.example.com", "203.0.113.7")
+	r.pin(t, r.b, "app.example.com", "203.0.113.7")
+	old := r.open(t, r.a, "app.example.com", 443)
+	oldPending := r.pending(t, r.a, "app.example.com", 443)
+	otherScope := r.open(t, r.b, "app.example.com", 443)
+	otherScopePending := r.pending(t, r.b, "app.example.com", 443)
+
+	// The name moves; the operator approves the new address (the real API).
+	r.res.set("app.example.com", "203.0.113.9")
+	id := openTargetRow(t, r.m.pg, r.a, "app.example.com", "203.0.113.9")
+	if code, out := r.do(t, "POST", fmt.Sprintf("/api/intercept/pending/%d/decide", id), `{"decision":"allowed"}`); code != 200 {
+		t.Fatalf("decide: %d %v", code, out)
+	}
+	pins, err := r.m.pg.ActiveTargetPins(r.a, "app.example.com", 443)
+	if err != nil || len(pins) != 1 || pins[0].Version != v1.Version+1 || len(pins[0].PinnedIPs) != 2 {
+		t.Fatalf("v2: %+v %v", pins, err)
+	}
+	v2 := pins[0]
+	if !old.get() {
+		t.Fatal("a superseding approval that holds the address closed the flow")
+	}
+	fresh := r.open(t, r.a, "app.example.com", 443)
+	freshPending := r.pending(t, r.a, "app.example.com", 443)
+
+	// A version that no longer holds .7 (the observer as an approval would
+	// call it).
+	v3 := *v2
+	v3.ID, v3.Version, v3.PinnedIPs = v2.ID+1, v2.Version+1, []string{"203.0.113.9"}
+	r.m.pinChangedFlows(&v3)
+	r.expect(t, []rigFlow{old}, []rigPending{oldPending},
+		[]rigFlow{fresh, otherScope}, []rigPending{freshPending, otherScopePending})
 }

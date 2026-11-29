@@ -473,3 +473,37 @@ func TestTargetBlockIsLoggedForConversation(t *testing.T) {
 		t.Fatalf("row = %+v audit=%+v", row.InterceptApprovalRow, row.Audit)
 	}
 }
+
+// The pin observer is told of each pin an approval writes (the first one of
+// a key and each superseding version), not of a denial or of an approval
+// that pinned nothing.
+func TestDecideTellsPinObserver(t *testing.T) {
+	d := targetTestDB(t)
+	ic, res := pgGate(t, d)
+	scope := taskScope(t, d, ic, time.Minute)
+	var seen []*db.TargetPin
+	ic.SetPinObserver(func(p *db.TargetPin) { seen = append(seen, p) })
+	res.set("app.example.com", "203.0.113.7")
+	pinURL(t, d, ic, scope, "https://app.example.com/")
+	res.set("app.example.com", "203.0.113.9")
+	ic.SetResolver(res) // a fresh cache
+	pinURL(t, d, ic, scope, "https://app.example.com/")
+	if len(seen) != 2 || seen[0].Version != 1 || seen[1].Version != 2 || !slices.Equal(seen[1].PinnedIPs, []string{"203.0.113.7", "203.0.113.9"}) {
+		t.Fatalf("observed %+v", seen)
+	}
+	res.set("app.example.com", "203.0.113.10")
+	ic.SetResolver(res)
+	reqs, _ := ic.CheckTargets(context.Background(), scope, "WebFetch", fetchInput("https://app.example.com/"))
+	if len(reqs) != 1 {
+		t.Fatalf("requests %+v", reqs)
+	}
+	done := request(context.Background(), ic, scope, nil, reqs...)
+	eventually(t, "the request row", func() bool { return len(openRows(t, d, scope)) == 1 })
+	if err := ic.Decide(openRows(t, d, scope)[0], false, "ARTEX", "192.0.2.1"); err != nil {
+		t.Fatal(err)
+	}
+	_ = result(t, done)
+	if len(seen) != 2 {
+		t.Fatalf("a denial was observed: %+v", seen[2:])
+	}
+}
