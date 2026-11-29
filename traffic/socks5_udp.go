@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 )
 
@@ -37,6 +38,9 @@ type RawUDPCapture struct {
 	Direction     string // "c2s" | "s2c"
 	Timestamp     time.Time
 	Payload       []byte
+	// Scope is the task or conversation the association's control connection
+	// is attributed to (attribution.go); zero when unattributed.
+	Scope db.TargetScopeRef
 }
 
 // parseSOCKS5UDPHeader parses an RFC 1928 §7 UDP request header.

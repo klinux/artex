@@ -67,14 +67,16 @@ func (t *Traffic) RecordRawUDPDatagram(rec RawUDPCapture, previewBytes int) (str
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	taskID, convID := scopeArgs(rec.Scope)
 	if _, err := tx.Exec(`
 INSERT INTO raw_udp_datagrams(
-  id, association_id, protocol, host, port, direction, ts, size, preview, blob
-) VALUES(?, ?, 'udp', ?, ?, ?, ?, ?, ?, ?)`,
+  id, association_id, protocol, host, port, direction, ts, size, preview, blob,
+  task_id, conversation_id
+) VALUES(?, ?, 'udp', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, strings.TrimSpace(rec.AssociationID),
 		strings.ToLower(strings.TrimSpace(rec.Host)), rec.Port,
 		dir, ts.UnixMilli(), int64(len(rec.Payload)),
-		preview, nullIfEmpty(blobHash),
+		preview, nullIfEmpty(blobHash), taskID, convID,
 	); err != nil {
 		return "", fmt.Errorf("insert raw_udp_datagrams: %w", err)
 	}

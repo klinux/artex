@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
 )
@@ -141,6 +142,9 @@ type RawTCPCapture struct {
 	S2CData   []byte
 	Truncated bool
 	Paced     bool
+	// Scope is the task or conversation the client connection is attributed
+	// to (attribution.go); zero when unattributed.
+	Scope db.TargetScopeRef
 }
 
 // SOCKS5ConfigFromEnv parses ARTEX_SOCKS5_ENABLED, ARTEX_SOCKS5_ADDR, and
