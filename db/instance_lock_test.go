@@ -219,15 +219,26 @@ func TestInstanceLockKeep(t *testing.T) {
 		t.Fatalf("revert-layout after the server took the lock again: %v", err)
 	}
 
-	// The session dies and revert-layout wins the race for the lock.
-	s.mu.Lock()
-	conn := s.conn
-	s.conn = nil // the keeper retries without pinging
-	s.mu.Unlock()
-	discardConn(conn)
-	rv, err := b.TakeRevertLock(ctx)
-	if err != nil {
-		t.Fatal(err)
+	// The session dies and revert-layout wins the race for the lock. The
+	// keeper may take the lock again first, or the dead session's backend may
+	// not have exited yet: kill the session again until revert-layout wins.
+	var rv *InstanceLock
+	for {
+		s.mu.Lock()
+		conn := s.conn
+		s.conn = nil // the keeper retries without pinging
+		s.mu.Unlock()
+		if conn != nil {
+			discardConn(conn)
+		}
+		rv, err = b.TakeRevertLock(ctx)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, ErrInstanceLockBusy) || time.Now().After(deadline.Add(5*time.Second)) {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	defer rv.Release()
 	for lost.Load() == nil {
