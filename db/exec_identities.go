@@ -440,12 +440,14 @@ WHERE uid=$1 AND state='released' AND released_epoch <> $2`, int64(uid), epoch)
 	return n > 0, err
 }
 
-// ActiveExecIdentitiesOutside lists active uids outside [low, high]: scopes
-// allocated under a wider range, which the firewall of the current range would
-// not police.
-func (d *DB) ActiveExecIdentitiesOutside(ctx context.Context, low, high uint32) ([]uint32, error) {
-	return d.execIdentityUIDs(ctx, `SELECT uid FROM exec_identities
-WHERE state='active' AND (uid < $1 OR uid > $2) ORDER BY uid`, int64(low), int64(high))
+// RetainedExecIdentitiesOutside lists the retained rows (active, draining or
+// quarantined) whose uid lies outside [low, high]: scopes allocated under a
+// wider range. Each may still have processes or files (a draining or
+// quarantined one is a release not finished), which the firewall of the
+// current range would not police.
+func (d *DB) RetainedExecIdentitiesOutside(ctx context.Context, low, high uint32) ([]ExecIdentity, error) {
+	return d.queryExecIdentities(ctx, `SELECT `+execIdentityColumns+` FROM exec_identities
+WHERE state IN ('active','draining','quarantined') AND (uid < $1 OR uid > $2) ORDER BY uid`, int64(low), int64(high))
 }
 
 // UnusedExecUIDs returns up to n uids of [low, high] that have no row at all

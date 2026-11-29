@@ -120,11 +120,24 @@ func TestResolveTaskIsolationRefusals(t *testing.T) {
 	if _, _, err := m.pg.AllocateExecIdentity(ctx, db.TargetScopeRef{TaskID: mustTaskID(t, held.ID)}, 24000, 24010, "test-epoch"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ResolveTaskIsolation(ctx, m.pg, opts("audit", "24001-24010")); err == nil || !strings.Contains(err.Error(), "outside") {
-		t.Fatalf("narrowed range: %v", err)
+	// Active, draining and quarantined uids are retained (each may still have
+	// processes); a released one is not.
+	for _, state := range []string{db.ExecIdentityActive, db.ExecIdentityDraining, db.ExecIdentityQuarantined} {
+		if _, err := m.pg.Exec(`UPDATE exec_identities SET state=$1, draining_at=now(), quarantined_at=now(), state_reason='test' WHERE uid=24000`, state); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveTaskIsolation(ctx, m.pg, opts("audit", "24001-24010")); err == nil || !strings.Contains(err.Error(), "outside") || !strings.Contains(err.Error(), "24000 ("+state+")") {
+			t.Fatalf("narrowed range, uid %s: %v", state, err)
+		}
+		if _, err := ResolveTaskIsolation(ctx, m.pg, opts("audit", "24000-24010")); err != nil {
+			t.Fatalf("range keeping the %s uid: %v", state, err)
+		}
 	}
-	if _, err := ResolveTaskIsolation(ctx, m.pg, opts("audit", "24000-24010")); err != nil {
-		t.Fatalf("range keeping the uid: %v", err)
+	if _, err := m.pg.Exec(`UPDATE exec_identities SET state='released', released_epoch='test-epoch' WHERE uid=24000`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveTaskIsolation(ctx, m.pg, opts("audit", "24001-24010")); err != nil {
+		t.Fatalf("narrowed range past a released uid: %v", err)
 	}
 }
 

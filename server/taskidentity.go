@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 	"sync"
 
 	pgdb "github.com/Autumn-27/artex/db"
@@ -112,12 +113,22 @@ func ResolveTaskIsolation(ctx context.Context, pg *pgdb.DB, o TaskIsolationOptio
 			return TaskIsolation{}, err
 		}
 	}
-	outside, err := pg.ActiveExecIdentitiesOutside(ctx, iso.Range.Low, iso.Range.High)
+	// Every retained uid (active, draining, quarantined: each may still have
+	// processes and files) must stay inside the range the firewall polices.
+	outside, err := pg.RetainedExecIdentitiesOutside(ctx, iso.Range.Low, iso.Range.High)
 	if err != nil {
 		return TaskIsolation{}, fmt.Errorf("read exec identities: %w", err)
 	}
 	if len(outside) > 0 {
-		return TaskIsolation{}, fmt.Errorf("task isolation: %d active executor uid(s) lie outside %s=%s (first %d); a range must keep every uid already handed out", len(outside), execid.EnvUIDRange, iso.Range, outside[0])
+		var list []string
+		for i, r := range outside {
+			if i == 5 {
+				list = append(list, fmt.Sprintf("and %d more", len(outside)-i))
+				break
+			}
+			list = append(list, fmt.Sprintf("%d (%s)", r.UID, r.State))
+		}
+		return TaskIsolation{}, fmt.Errorf("task isolation: %d retained executor uid(s) lie outside %s=%s: %s; a range must keep every uid that is active, draining or quarantined", len(outside), execid.EnvUIDRange, iso.Range, strings.Join(list, ", "))
 	}
 	// A draining row is a release the previous server did not finish: none runs
 	// before this start completes, so it is quarantined and retried

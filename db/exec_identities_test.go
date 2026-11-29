@@ -241,8 +241,18 @@ func TestExecIdentityEpochs(t *testing.T) {
 		t.Fatal("uid released in e3 freed in e3")
 	}
 
-	if out, err := d2.ActiveExecIdentitiesOutside(ctx, 21001, 21002); err != nil || len(out) != 1 || out[0] != a {
-		t.Fatalf("active outside 21001-21002: %v %v (a=%d)", out, err, a)
+	if out, err := d2.RetainedExecIdentitiesOutside(ctx, 21001, 21002); err != nil || len(out) != 1 || out[0].UID != a {
+		t.Fatalf("retained outside 21001-21002: %v %v (a=%d)", out, err, a)
+	}
+	// Draining and quarantined rows are retained too; released and free ones
+	// are not.
+	for _, state := range []string{ExecIdentityDraining, ExecIdentityQuarantined, ExecIdentityActive} {
+		if _, err := d2.Exec(`UPDATE exec_identities SET state=$1, draining_at=now(), quarantined_at=now(), state_reason='test' WHERE uid=$2`, state, int64(a)); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := d2.RetainedExecIdentitiesOutside(ctx, 21001, 21002); err != nil || len(out) != 1 || out[0].UID != a || out[0].State != state {
+			t.Fatalf("%s outside 21001-21002: %+v %v (a=%d)", state, out, err, a)
+		}
 	}
 }
 
