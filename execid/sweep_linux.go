@@ -67,6 +67,19 @@ func walkOfMounts(mounts []Mount) Walk {
 	return w
 }
 
+// MountDisposableRoots is DisposableRoots of /proc/self/mountinfo.
+func MountDisposableRoots() ([]string, error) {
+	data, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil, fmt.Errorf("read the mount table: %w", err)
+	}
+	mounts, err := ParseMountInfo(data)
+	if err != nil {
+		return nil, err
+	}
+	return DisposableRoots(mounts), nil
+}
+
 // MqueueMounts lists the mount points of the POSIX message queue filesystem.
 func MqueueMounts() ([]string, error) {
 	data, err := os.ReadFile("/proc/self/mountinfo")
@@ -100,22 +113,22 @@ func FindOwned(ctx context.Context, w Walk, ids map[uint32]bool) ([]Owned, error
 	return out, err
 }
 
-// RemoveOwned removes every inode of the walk owned by id (uid or gid), and
-// only those: ownership is checked at every level, so a directory of id is
-// emptied of id's entries only, and an entry of another owner inside it (a file
-// of another uid or of root, a hard link to a foreign inode, a mount point)
-// stays, which leaves the directory in place and reported in left. Under the
-// paths keep reports true for (the data directory, whose files are handled by
-// the layout) matching inodes are only reported, in left. An inode that cannot
-// be removed is reported in left with its error. err is a failure of the walk
+// RemoveOwned removes the inodes of the walk owned by id (uid or gid) that lie
+// under the paths disposable reports true for, and only those: ownership is
+// checked at every level, so a directory of id is emptied of id's entries only,
+// and an entry of another owner inside it (a file of another uid or of root, a
+// hard link to a foreign inode, a mount point) stays, which leaves the directory
+// in place and reported in left. Everywhere else the walk is scan-only: a
+// matching inode is reported in left and not touched. An inode that cannot be
+// removed is reported in left with its error. err is a failure of the walk
 // itself.
-func RemoveOwned(ctx context.Context, w Walk, id uint32, keep func(path string) bool) (removed, left []Owned, err error) {
+func RemoveOwned(ctx context.Context, w Walk, id uint32, disposable func(path string) bool) (removed, left []Owned, err error) {
 	mine := func(st *unix.Stat_t) bool { return st.Uid == id || st.Gid == id }
 	owned := func(path string, st *unix.Stat_t) Owned {
 		return Owned{Path: path, UID: st.Uid, GID: st.Gid, Dir: st.Mode&unix.S_IFMT == unix.S_IFDIR}
 	}
 	// removable is whether a matching inode at path may be removed at all.
-	removable := func(dir int, path string) bool { return dir >= 0 && (keep == nil || !keep(path)) }
+	removable := func(dir int, path string) bool { return dir >= 0 && disposable != nil && disposable(path) }
 	visit := func(dir int, name, path string, st *unix.Stat_t) (bool, error) {
 		if !mine(st) {
 			return true, nil // a foreign directory may still hold entries of id
@@ -126,7 +139,7 @@ func RemoveOwned(ctx context.Context, w Walk, id uint32, keep func(path string) 
 			if dir < 0 {
 				o.Err = errors.New("a mount point is owned by the uid")
 			} else {
-				o.Err = errors.New("kept: inside the data directory")
+				o.Err = ErrScanOnly
 			}
 			left = append(left, o)
 			return true, nil

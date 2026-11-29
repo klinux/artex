@@ -53,6 +53,53 @@ func TestParseMountInfo(t *testing.T) {
 	}
 }
 
+func TestDisposableRoots(t *testing.T) {
+	mounts, err := ParseMountInfo([]byte(sampleMountInfo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// /tmp is a read-only tmpfs there (the last mount wins): not disposable.
+	if got, want := strings.Join(DisposableRoots(mounts), " "), "/var/tmp /dev/shm /dev/mqueue"; got != want {
+		t.Fatalf("disposable = %q, want %q", got, want)
+	}
+	for _, c := range []struct{ table, want string }{
+		// The container: /tmp and /var/tmp on the root overlay, /dev/shm a tmpfs.
+		{`1 0 0:1 / / rw - overlay overlay rw
+2 1 0:2 / /dev/shm rw - tmpfs shm rw
+3 1 0:3 / /dev/mqueue rw - mqueue mqueue rw
+`, "/tmp /var/tmp /dev/shm /dev/mqueue"},
+		// /tmp a tmpfs; /var an operator volume, so /var/tmp is on it; /dev/shm
+		// bind-mounted from a host disk.
+		{`1 0 0:1 / / rw - overlay overlay rw
+2 1 0:2 / /tmp rw - tmpfs tmpfs rw
+3 1 8:1 /vol /var rw - ext4 /dev/sda1 rw
+4 1 8:1 /shm /dev/shm rw - ext4 /dev/sda1 rw
+`, "/tmp"},
+		// /tmp bind-mounted from an operator volume; a read-only root.
+		{`1 0 0:1 / / ro - overlay overlay rw
+2 1 8:1 /host-tmp /tmp rw - ext4 /dev/sda1 rw
+`, ""},
+	} {
+		mounts, err := ParseMountInfo([]byte(c.table))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(DisposableRoots(mounts), " "); got != c.want {
+			t.Errorf("disposable of\n%s= %q, want %q", c.table, got, c.want)
+		}
+	}
+	roots := []string{"/tmp", "/dev/shm"}
+	for p, want := range map[string]bool{"/tmp/x": true, "/tmp/a/b": true, "/tmp": false, "/tmpx/y": false,
+		"/dev/shm/q": true, "/dev": false, "/data/x": false, "/var/tmp/x": false} {
+		if got := UnderAny(roots, p); got != want {
+			t.Errorf("UnderAny(%q) = %v", p, got)
+		}
+	}
+	if UnderAny([]string{"/"}, "/etc/passwd") {
+		t.Error("/ made everything disposable")
+	}
+}
+
 func TestParseSysVIPC(t *testing.T) {
 	shm := `       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap
          0         12  1600                 4096  100   100      0 20001 20001 20001 20001          0          0 1700000000                     0                     0

@@ -3,6 +3,7 @@
 package execid
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -61,8 +62,8 @@ func TestRemoveOwnedTree(t *testing.T) {
 		t.Fatalf("found for another uid: %+v %v", other, err)
 	}
 
-	keep := func(p string) bool { return strings.HasPrefix(p, filepath.Join(tree, "kept")) }
-	removed, left, err := RemoveOwned(t.Context(), w, me, keep)
+	disposable := func(p string) bool { return !strings.HasPrefix(p, filepath.Join(tree, "kept")) }
+	removed, left, err := RemoveOwned(t.Context(), w, me, disposable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,9 +75,19 @@ func TestRemoveOwnedTree(t *testing.T) {
 	if strings.Join(names, " ") != "a a/b a/b/f link top" {
 		t.Fatalf("removed %v", names)
 	}
-	// The walk root (a mount point in production) and the kept tree are reported.
+	// The walk root (a mount point in production) and the scan-only tree are
+	// reported.
 	if len(left) != 4 {
 		t.Fatalf("left: %+v", left)
+	}
+	for _, o := range left[1:] {
+		if !errors.Is(o.Err, ErrScanOnly) {
+			t.Fatalf("scan-only %s: %v", o.Path, o.Err)
+		}
+	}
+	// No disposable root at all: everything is scan-only.
+	if removed, left, err := RemoveOwned(t.Context(), w, me, nil); err != nil || len(removed) != 0 || len(left) != 4 {
+		t.Fatalf("without a disposable root: %+v %+v %v", removed, left, err)
 	}
 	if _, err := os.Stat(filepath.Join(outside, "victim")); err != nil {
 		t.Fatalf("the symlink target was touched: %v", err)
@@ -161,7 +172,8 @@ func TestRemoveOwnedMixedOwnersAsRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	removed, left, err := RemoveOwned(t.Context(), Walk{Roots: []string{tree}}, a, nil)
+	all := func(string) bool { return true }
+	removed, left, err := RemoveOwned(t.Context(), Walk{Roots: []string{tree}}, a, all)
 	if err != nil {
 		t.Fatal(err)
 	}

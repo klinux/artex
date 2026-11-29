@@ -72,6 +72,11 @@ func newPerTaskFixture(t *testing.T) *perTaskFixture {
 	oldWalk := sweepWalk
 	sweepWalk = func() (execid.Walk, error) { return execid.Walk{Roots: []string{tmp}}, nil }
 	t.Cleanup(func() { sweepWalk = oldWalk })
+	// No disposable root unless a test names its own (releaseRoots): the
+	// fixture's tree is itself under the real /tmp.
+	oldDisposable := sweepDisposable
+	sweepDisposable = func() ([]string, error) { return nil, nil }
+	t.Cleanup(func() { sweepDisposable = oldDisposable })
 	data := filepath.Join(tmp, "data")
 	keyDir := filepath.Join(tmp, "keys")
 	for _, d := range []string{data, keyDir} {

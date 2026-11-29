@@ -3,6 +3,8 @@ package execid
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -17,6 +19,10 @@ import (
 // ErrSweepUnsupported is returned where the platform has no sweep. Nothing is
 // then ever proven clean (fail closed).
 var ErrSweepUnsupported = errors.New("the executor uid sweep is not supported on this platform")
+
+// ErrScanOnly marks an inode of the uid found outside the disposable roots: it
+// is reported, never deleted or chowned, and quarantines the release.
+var ErrScanOnly = errors.New("scan-only: not under a disposable root, left untouched")
 
 // Owned is an inode found owned (uid or gid) by one of the uids looked for.
 type Owned struct {
@@ -71,6 +77,71 @@ var pseudoFS = map[string]bool{
 // design text, which skips the tmpfs that start empty: walking an empty tmpfs
 // costs nothing, and /dev/shm is one).
 func (m Mount) Writable() bool { return !m.ReadOnly && !pseudoFS[m.FSType] }
+
+// DisposablePaths are the only trees outside the uid's own directories where a
+// release deletes the uid's inodes (design 5.1, "Destructive policy"). Each is
+// scratch space of the container that ARTEX's image controls and that holds no
+// operator data: /tmp and /var/tmp, the world-writable sticky temp directories;
+// /dev/shm, the tmpfs of POSIX shared memory. The mqueue mounts (POSIX message
+// queues, files of their creator) are added by DisposableRoots. Every other
+// writable mount (the data directory, the skills, the keys, any operator
+// volume) is scan-only: an inode of the uid there quarantines the release and
+// is neither deleted nor chowned.
+var DisposablePaths = []string{"/tmp", "/var/tmp", "/dev/shm"}
+
+// DisposableRoots are the DisposablePaths that are really scratch space in this
+// mount table, and the writable mqueue mounts. A path is kept only when the
+// filesystem holding it (its own mount, or the mount it lies in) is the
+// container's root filesystem or a writable tmpfs: /tmp bind-mounted from a host
+// or operator volume, or /var/tmp on an operator volume mounted at /var, is
+// another writable mount and so scan-only.
+func DisposableRoots(mounts []Mount) []string {
+	last := map[string]Mount{} // the last mount on a point hides the earlier ones
+	for _, m := range mounts {
+		last[filepath.Clean(m.Point)] = m
+	}
+	holder := func(p string) (string, Mount) {
+		for q := p; ; q = filepath.Dir(q) {
+			if m, ok := last[q]; ok {
+				return q, m
+			}
+			if q == "/" {
+				return "", Mount{}
+			}
+		}
+	}
+	var out []string
+	for _, p := range DisposablePaths {
+		point, m := holder(p)
+		if point == "" || m.ReadOnly {
+			continue
+		}
+		if point == "/" || m.FSType == "tmpfs" {
+			out = append(out, p)
+		}
+	}
+	var mq []string
+	for p, m := range last {
+		if m.FSType == "mqueue" && !m.ReadOnly {
+			mq = append(mq, p)
+		}
+	}
+	sort.Strings(mq)
+	return append(out, mq...)
+}
+
+// UnderAny reports whether path lies strictly inside one of roots: a root
+// itself is never disposable, only what it holds.
+func UnderAny(roots []string, path string) bool {
+	path = filepath.Clean(path)
+	for _, r := range roots {
+		r = filepath.Clean(r)
+		if r != "/" && strings.HasPrefix(path, r+"/") {
+			return true
+		}
+	}
+	return false
+}
 
 // ParseMountInfo parses the content of /proc/<pid>/mountinfo.
 func ParseMountInfo(data []byte) ([]Mount, error) {

@@ -25,6 +25,11 @@ import (
 // writable mount (design 5.1). Tests point it at their own trees.
 var sweepWalk = execid.MountWalk
 
+// sweepDisposable lists the disposable roots of the release cleanup
+// (execid.DisposableRoots): the only trees, besides the uid's own directories,
+// where the uid's inodes are deleted. Tests point it at their own trees.
+var sweepDisposable = execid.MountDisposableRoots
+
 // sweepMqueues lists the mqueue mounts whose queues the IPC step removes.
 var sweepMqueues = execid.MqueueMounts
 
@@ -135,13 +140,20 @@ func runIPCRemoveShim(args []string) {
 	os.Exit(0)
 }
 
-// releaseFiles is the file step of a release: the uid's home, temp and script
-// directories are removed, the scope's directories made root-only (they keep
-// the scope's files: a delete without its files, a restore takes them over with
-// a fresh uid), and every other inode owned by the uid or its gid in every
-// writable mount (/tmp, /var/tmp, /dev/shm, /dev/mqueue, the writable layer) is
-// removed. Inside the data directory nothing else is removed: an inode of the
-// uid left there fails the step, as does one that could not be removed.
+// releaseFiles is the file step of a release (design 5.1, "Destructive
+// policy"). The uid's home, temp and script directories (exec-homes/<uid>,
+// exec-tmp/<uid>, exec-scripts/<uid> of the data directory) are removed whole:
+// ARTEX made them for the uid alone (modes 0700, 0700 and 0750 root:<uid>), so
+// only the uid and the server could put anything in them. The scope's
+// directories are made root-only (they keep the scope's files: a delete without
+// its files, a restore takes them over with a fresh uid). Then every writable
+// mount is walked: under the disposable roots (sweepDisposable: /tmp, /var/tmp,
+// /dev/shm, the mqueue mounts) the inodes of the uid or its gid are removed, and
+// only those; everywhere else (the data directory, skills, keys, any operator
+// volume) the walk is scan-only, and an inode of the uid found there fails the
+// step with its path, untouched: deleting it would hide what the uid did, and
+// giving it to root would legitimise content nobody approved. So does an inode
+// that could not be removed.
 func releaseFiles(ctx context.Context, l *taskLayout, scope pgdb.TargetScopeRef, uid uint32) error {
 	if uid == 0 {
 		return errors.New("refusing to clean the files of uid 0")
@@ -160,12 +172,14 @@ func releaseFiles(ctx context.Context, l *taskLayout, scope pgdb.TargetScopeRef,
 	if err != nil {
 		return fmt.Errorf("list the writable mounts: %w", err)
 	}
-	inData := func(p string) bool {
-		return p == l.dataDir || strings.HasPrefix(p, l.dataDir+string(filepath.Separator))
+	roots, err := sweepDisposable()
+	if err != nil {
+		return fmt.Errorf("list the disposable roots: %w", err)
 	}
-	removed, left, err := execid.RemoveOwned(ctx, w, uid, inData)
+	disposable := func(p string) bool { return execid.UnderAny(roots, p) }
+	removed, left, err := execid.RemoveOwned(ctx, w, uid, disposable)
 	if len(removed) > 0 {
-		log.Printf("[isolation] uid %d: removed %d entries it left outside the data directory (first %s)", uid, len(removed), removed[0].Path)
+		log.Printf("[isolation] uid %d: removed %d entries it left in the disposable roots (first %s)", uid, len(removed), removed[0].Path)
 	}
 	if err != nil {
 		return fmt.Errorf("sweep the writable mounts: %w", err)

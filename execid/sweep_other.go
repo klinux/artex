@@ -13,6 +13,9 @@ type Walk struct {
 // MountWalk: no sweep outside Linux.
 func MountWalk() (Walk, error) { return Walk{}, ErrSweepUnsupported }
 
+// MountDisposableRoots: no sweep outside Linux.
+func MountDisposableRoots() ([]string, error) { return nil, ErrSweepUnsupported }
+
 // MqueueMounts: no sweep outside Linux.
 func MqueueMounts() ([]string, error) { return nil, ErrSweepUnsupported }
 

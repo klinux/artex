@@ -33,9 +33,11 @@ func runAs(t *testing.T, uid uint32, script string) string {
 	return string(out)
 }
 
-// releaseRoots are the "writable mounts" of a release test: /tmp, /var/tmp and
-// a /dev/shm stand-in inside the fixture tree, a real directory of /dev/shm, and
-// /dev/mqueue when it is mounted.
+// releaseRoots are the "writable mounts" of a release test: the fixture's tree,
+// a real directory of /dev/shm, and /dev/mqueue when it is mounted. The
+// disposable roots are /tmp and /var/tmp stand-ins inside the fixture's tree,
+// the /dev/shm directory and /dev/mqueue; the rest of the tree (data, keys,
+// skills) is scan-only.
 type releaseRoots struct {
 	sysTmp, varTmp, shm string
 	mqueue              bool
@@ -63,13 +65,16 @@ func (f *perTaskFixture) releaseRoots() releaseRoots {
 	}
 	r.shm = shm
 	roots := []string{f.tmp, shm}
+	disposable := []string{r.sysTmp, r.varTmp, shm}
 	if mq, err := execid.MqueueMounts(); err == nil && len(mq) > 0 {
 		r.mqueue = true
 		roots = append(roots, mq[0])
+		disposable = append(disposable, mq[0])
 	}
 	old := sweepWalk
 	sweepWalk = func() (execid.Walk, error) { return execid.Walk{Roots: roots}, nil }
 	t.Cleanup(func() { sweepWalk = old })
+	sweepDisposable = func() ([]string, error) { return disposable, nil }
 	return r
 }
 
@@ -425,5 +430,70 @@ func TestReleaseKeepsForeignEntriesAsRoot(t *testing.T) {
 	}
 	if exists(dir) {
 		t.Fatal("A's emptied directory was kept")
+	}
+}
+
+// TestReleaseScanOnlyMountsAsRoot: an inode of A in skills, in the keys
+// directory or in an operator volume (all outside the disposable roots)
+// quarantines the release with its path and is left as it was, neither removed
+// nor chowned; A's files in the disposable roots are removed all the same. Once
+// the operator has dealt with them the retry releases the uid.
+func TestReleaseScanOnlyMountsAsRoot(t *testing.T) {
+	f := newPerTaskFixture(t)
+	f.start()
+	r := f.releaseRoots()
+	ctx := context.Background()
+	uidA := f.uid(f.taskA)
+	tag := strconv.FormatUint(uint64(uidA), 10)
+	volume := filepath.Join(f.tmp, "operator-volume")
+	skills := filepath.Join(f.tmp, "skills")
+	for _, d := range []string{volume, skills} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scanOnly := []string{filepath.Join(skills, "unapproved-"+tag), filepath.Join(f.keyDir, "planted-"+tag), filepath.Join(volume, "f-"+tag)}
+	for _, p := range scanOnly {
+		writeOwned(t, p, int(uidA), int(uidA), 0o640)
+	}
+	disposable := []string{filepath.Join(r.sysTmp, "f-"+tag), filepath.Join(r.varTmp, "f-"+tag), filepath.Join(r.shm, "f-"+tag)}
+	for _, p := range disposable {
+		writeOwned(t, p, int(uidA), int(uidA), 0o600)
+	}
+
+	scopeA := db.TargetScopeRef{TaskID: f.taskA}
+	if err := f.m.releaseScopeIdentity(ctx, scopeA, "task deleted", nil); err == nil {
+		t.Fatal("release with inodes of A in scan-only mounts")
+	}
+	row := identityRow(t, f.m, uidA)
+	if row.State != db.ExecIdentityQuarantined || !strings.HasPrefix(row.Reason, "files: 3 inode(s) of uid") {
+		t.Fatalf("row: %+v", row)
+	}
+	for _, p := range scanOnly {
+		if !strings.Contains(row.Reason, p+" (scan-only") {
+			t.Errorf("reason does not name %s: %s", p, row.Reason)
+		}
+		if got := statOwner(t, p); got.uid != uidA || got.gid != uidA || got.mode != 0o640 {
+			t.Errorf("%s was changed: %+v", p, got)
+		}
+	}
+	for _, p := range disposable {
+		if exists(p) {
+			t.Errorf("%s of A in a disposable root left", p)
+		}
+	}
+	// The operator reviews and removes them; the retry releases the uid.
+	for _, p := range scanOnly {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeOwned(t, disposable[0], int(uidA), int(uidA), 0o600)
+	f.m.RunIdentityMaintenance(ctx)
+	if row := identityRow(t, f.m, uidA); row.State != db.ExecIdentityReleased {
+		t.Fatalf("row after the retry: %+v", row)
+	}
+	if exists(disposable[0]) {
+		t.Fatal("A's file in /tmp survived the retry")
 	}
 }
