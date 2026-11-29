@@ -284,7 +284,30 @@ func TestLogPrefix(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(rs, `limit rate 10/second log prefix "artex-egress t20001 " level info`) ||
-		!strings.Contains(rs, `limit rate 10/second log prefix "artex-egress policed " level info`) {
+		!strings.Contains(rs, `limit rate 10/second log prefix "artex-egress policed " level info`) ||
+		!strings.Contains(rs, `ip daddr @deny4 limit rate 10/second log prefix "artex-egress deny " level info`) {
 		t.Fatalf("log rules missing:\n%s", rs)
+	}
+}
+
+func TestAuditAcceptsAndLogs(t *testing.T) {
+	c := baseConfig()
+	c.Audit = true
+	if _, err := Render(c, nil); err == nil || !strings.Contains(err.Error(), "log prefix") {
+		t.Fatalf("audit without a log prefix must be refused, got %v", err)
+	}
+	c.LogPrefix = "artex-egress "
+	rs, err := Render(c, []Task{{UID: 20001}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rs, "reject") {
+		t.Fatalf("audit must not reject:\n%s", rs)
+	}
+	for _, ch := range []string{"policed", "t20001"} {
+		body := chainBody(t, rs, ch)
+		if body[len(body)-1] != "counter accept" || !strings.Contains(body[len(body)-2], "log prefix") {
+			t.Fatalf("%s must log then accept: %q", ch, body)
+		}
 	}
 }

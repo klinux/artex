@@ -390,4 +390,16 @@ func runInner(t *testing.T) {
 		probe{-1, "udp", hp(resolver, 53), true, "resolver"}, // the server is not redirected
 		probe{uidA, "tcp", hp(tgtA, 9000), true, ""},
 	)
+
+	t.Log("== audit mode: logs, confines nothing")
+	cfg.Audit, cfg.LogPrefix = true, "artex-egress "
+	rs, err = Render(cfg, tasks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	apply(rs)
+	check(t,
+		probe{uidA, "tcp", hp(tgtNone, 9000), true, "uid=2001"},
+		probe{uidB, "tcp", otherLo, true, "uid=2002"},
+	)
 }

@@ -107,8 +107,12 @@ type Config struct {
 	// is refused by Validate.
 	Deny []netip.Prefix
 	// LogPrefix, when set, logs rejected packets (rate limited) with
-	// "<prefix>t<uid> " or "<prefix>policed ".
+	// "<prefix>t<uid> ", "<prefix>policed " or "<prefix>deny ".
 	LogPrefix string
+	// Audit renders every reject as accept (with the log rules, which then
+	// need LogPrefix): the calibration mode of ARTEX_TASK_ISOLATION=audit.
+	// It confines nothing.
+	Audit bool
 }
 
 // BuiltinDeny is always denied to policed uids (after the local listeners
@@ -148,6 +152,9 @@ func Validate(c Config, tasks []Task) error {
 	var errs []error
 	if !reName.MatchString(c.table()) {
 		errs = append(errs, fmt.Errorf("table name %q is not a plain identifier", c.table()))
+	}
+	if c.Audit && c.LogPrefix == "" {
+		errs = append(errs, errors.New("audit mode needs a log prefix: it would record nothing"))
 	}
 	if len(c.Policed) == 0 {
 		errs = append(errs, errors.New("no policed uid range"))
@@ -306,7 +313,7 @@ func Render(c Config, tasks []Task) (string, error) {
 	fmt.Fprintf(&b, "\t\tmeta skuid %s jump policed\n", uids)
 	// Unreachable while every path through policed ends in a verdict; it keeps
 	// the policy closed if a chain is ever edited to fall through.
-	fmt.Fprintf(&b, "\t\tmeta skuid %s counter %s\n", uids, rejectVerdict)
+	fmt.Fprintf(&b, "\t\tmeta skuid %s counter %s\n", uids, c.verdict())
 	b.WriteString("\t}\n")
 
 	if c.DNS.Mode == DNSRedirect {
@@ -460,15 +467,29 @@ func (c Config) policedRules() []string {
 			"meta nfproto ipv6 meta l4proto { tcp, udp } ct original ip6 daddr . ct original proto-dst @dns6 accept",
 		)
 	}
+	if c.LogPrefix != "" {
+		rules = append(rules,
+			fmt.Sprintf("ip daddr @deny4 limit rate 10/second log prefix %q level info", c.LogPrefix+"deny "),
+			fmt.Sprintf("ip6 daddr @deny6 limit rate 10/second log prefix %q level info", c.LogPrefix+"deny "),
+		)
+	}
 	rules = append(rules,
-		"ip daddr @deny4 counter "+rejectVerdict,
-		"ip6 daddr @deny6 counter "+rejectVerdict,
+		"ip daddr @deny4 counter "+c.verdict(),
+		"ip6 daddr @deny6 counter "+c.verdict(),
 		"meta skuid vmap @dispatch",
 	)
 	if c.LogPrefix != "" {
 		rules = append(rules, fmt.Sprintf("limit rate 10/second log prefix %q level info", c.LogPrefix+"policed "))
 	}
-	return append(rules, "counter "+rejectVerdict)
+	return append(rules, "counter "+c.verdict())
+}
+
+// verdict is the final verdict of a policed packet that matched nothing.
+func (c Config) verdict() string {
+	if c.Audit {
+		return "accept"
+	}
+	return rejectVerdict
 }
 
 func (c Config) taskRules(uid uint32) []string {
@@ -482,7 +503,7 @@ func (c Config) taskRules(uid uint32) []string {
 		rules = append(rules, fmt.Sprintf("limit rate 10/second log prefix %q level info", fmt.Sprintf("%st%d ", c.LogPrefix, uid)))
 	}
 	// The chain ends in a verdict of its own: it never returns to policed.
-	return append(rules, "counter "+rejectVerdict)
+	return append(rules, "counter "+c.verdict())
 }
 
 func writeSet(b *strings.Builder, name, typ string, interval bool, elems []string) {
