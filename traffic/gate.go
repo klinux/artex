@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/Autumn-27/artex/intercept"
@@ -30,6 +31,20 @@ import (
 //     Host, absolute URI or TLS SNI names another host than the CONNECT.
 //   - SOCKS5 CONNECT, each SOCKS5 UDP datagram, the transparent listener.
 //
+// Route immutability (recording proxy): a decision is taken for one egress
+// route (direct, or through the global egress proxy: a name-only pin is
+// admitted only through it) and holds only for that route. A client
+// connection is pinned to the route generation of its first admission; each
+// admission carries its route; the upstream proxy lookup (upstreamProxy) and
+// the dial hook use the admission's route and fail when the current
+// generation is another one, and a request of a client connection pinned to
+// an older generation is refused, so no upstream connection of that
+// connection (its ServerConn or its separate client's pool) is reused under
+// the new route. SetUpstreamProxy closes the client connections of the
+// previous generation. Failing (instead of deciding again at dial time) keeps
+// one decision per request: the client opens a new connection, decided for
+// the new route.
+//
 // The policy (which owner gets what) is the Gate's: the server's refuses
 // every owner that is not an attributed task (fail closed) and applies the
 // scope's target gate to the others. The server installs a Gate only when
@@ -54,6 +69,80 @@ type Admission struct {
 	Dial func(ctx context.Context, network string) (net.Conn, error)
 	// UDP4 is the approved IPv4 destination of a UDP datagram.
 	UDP4 func() (*net.UDPAddr, error)
+
+	// route is the egress route the recording proxy asked the gate for.
+	route *egressRoute
+}
+
+// egressRoute is one generation of the recording proxy's egress route.
+type egressRoute struct {
+	gen   uint64
+	proxy *url.URL // nil: targets are dialled directly
+}
+
+// directRoute is the route of the zero value: direct, generation 0.
+var directRoute = &egressRoute{}
+
+func (t *Traffic) currentRoute() *egressRoute {
+	if t == nil {
+		return directRoute
+	}
+	if r := t.route.Load(); r != nil {
+		return r
+	}
+	return directRoute
+}
+
+func sameProxyURL(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.String() == b.String()
+}
+
+// errRouteChanged refuses a connection whose admission was decided for
+// another route generation than the current one.
+func errRouteChanged(dest string) error {
+	return intercept.NewTargetRefusal(intercept.TargetGateUnavailable, dest,
+		"the egress route (the global egress proxy) changed after this connection was admitted; open a new connection")
+}
+
+// pinRoute pins ca to rt at its first admission and reports whether ca
+// belongs to rt and rt is still the current route. Checked under ca.mu
+// after the pin, so a SetUpstreamProxy either sees the pin (and closes the
+// connection) or published its route before the check (which then fails).
+func (t *Traffic) pinRoute(ca *clientAttr, rt *egressRoute) bool {
+	ca.mu.Lock()
+	defer ca.mu.Unlock()
+	if ca.route == nil {
+		ca.route = rt
+	}
+	return ca.route.gen == rt.gen && t.currentRoute().gen == rt.gen
+}
+
+// onRoute reports, at an upstream connection, whether ca was pinned to rt
+// by an admission and rt is still the current route. A client connection
+// never pinned has had no admission: its state was dropped (the connection
+// closed), and nothing is dialled for it.
+func (t *Traffic) onRoute(ca *clientAttr, rt *egressRoute) bool {
+	ca.mu.Lock()
+	defer ca.mu.Unlock()
+	return ca.route != nil && ca.route.gen == rt.gen && t.currentRoute().gen == rt.gen
+}
+
+// retireRoute closes every client connection pinned to another generation
+// than next (SetUpstreamProxy).
+func (t *Traffic) retireRoute(next *egressRoute) {
+	t.clientAttrs.Range(func(_, v any) bool {
+		ca := v.(*clientAttr)
+		ca.mu.Lock()
+		old := ca.route != nil && ca.route.gen != next.gen
+		ca.mu.Unlock()
+		if old && ca.conn != nil {
+			_ = ca.conn.Close()
+		}
+		return true
+	})
 }
 
 // SetGate installs the gate; nil turns enforcement off.
@@ -163,24 +252,37 @@ func (s *sink) gateFlow(f *mproxy.Flow) bool {
 	if raw := f.Request.Raw(); raw != nil {
 		ctx = raw.Context()
 	}
-	via := s.t.upstream.Load() != nil
+	rt := s.t.currentRoute()
+	via := rt.proxy != nil
 	switch {
 	case f.Request.Method == http.MethodConnect && !cc.Tls:
 		dest := normAddr(f.Request.URL.Host, "443")
+		if !s.t.pinRoute(ca, rt) {
+			refuse(f, errRouteChanged(dest))
+			return false
+		}
 		a, err := admitConn(ctx, g, ConnConnect, ca.attr, ca.looked, dest, via)
+		if err == nil && !s.t.pinRoute(ca, rt) {
+			err = errRouteChanged(dest)
+		}
 		if err != nil {
 			refuse(f, err)
 			return false
 		}
+		a.route = rt
 		ca.mu.Lock()
 		ca.connectDest, ca.connect = dest, &a
 		ca.mu.Unlock()
 		return true
 	case cc.Tls:
 		// Inside an intercepted tunnel: the request must stay on the
-		// CONNECT's host and port.
+		// CONNECT's host and port, and on the CONNECT's route.
 		if err := s.sameTunnelTarget(f, ca); err != nil {
 			refuse(f, err)
+			return false
+		}
+		if !s.t.pinRoute(ca, rt) {
+			refuse(f, errRouteChanged(hostPort(f.Request.URL)))
 			return false
 		}
 		return true
@@ -190,11 +292,19 @@ func (s *sink) gateFlow(f *mproxy.Flow) bool {
 		return false
 	}
 	dest := normAddr(hostPort(f.Request.URL), "80")
+	if !s.t.pinRoute(ca, rt) {
+		refuse(f, errRouteChanged(dest))
+		return false
+	}
 	a, err := admitConn(ctx, g, ConnHTTP, ca.attr, ca.looked, dest, via)
+	if err == nil && !s.t.pinRoute(ca, rt) {
+		err = errRouteChanged(dest)
+	}
 	if err != nil {
 		refuse(f, err)
 		return false
 	}
+	a.route = rt
 	ca.mu.Lock()
 	if ca.http == nil {
 		ca.http = map[string]Admission{}
@@ -297,27 +407,112 @@ func (t *Traffic) upstreamDial(ctx context.Context, connCtx *mproxy.ConnContext,
 	if !gates(g, ca.attr, ca.looked) {
 		return (&net.Dialer{}).DialContext(ctx, network, addr)
 	}
+	adm, kind, key := ca.admissionFor(addr)
+	rt := t.currentRoute()
+	if adm != nil {
+		// A direct dial for an admission of another generation, or of a
+		// route through the egress proxy (a name-only pin): refused.
+		if adm.route == nil || adm.route.gen != rt.gen || adm.route.proxy != nil {
+			return nil, errRouteChanged(key)
+		}
+		return adm.dial(ctx, network)
+	}
+	// A destination no request admitted (an addon rewrote the host, a
+	// WebSocket inside a tunnel): decided here, for the direct route only.
+	if rt.proxy != nil || !t.onRoute(ca, rt) {
+		return nil, errRouteChanged(key)
+	}
+	a, err := admitConn(ctx, g, kind, ca.attr, ca.looked, key, false)
+	if err == nil && !t.onRoute(ca, rt) {
+		err = errRouteChanged(key)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return a.dial(ctx, network)
+}
+
+// admissionFor returns the admission of the client connection for addr
+// (host:port of an upstream connection), with the listener kind and the
+// normalised key a new decision for it would use.
+func (ca *clientAttr) admissionFor(addr string) (*Admission, string, string) {
 	ca.mu.Lock()
+	defer ca.mu.Unlock()
 	kind, def := ConnHTTP, "80"
 	if ca.connectDest != "" {
 		kind, def = ConnConnect, "443"
 	}
 	key := normAddr(addr, def)
-	var adm *Admission
 	if ca.connect != nil && key == ca.connectDest {
-		adm = ca.connect
-	} else if a, ok := ca.http[key]; ok {
-		adm = &a
+		a := *ca.connect
+		return &a, kind, key
 	}
-	ca.mu.Unlock()
-	if adm == nil {
-		// A destination no request admitted (an addon rewrote the host, a
-		// WebSocket inside a tunnel): decided here.
-		a, err := admitConn(ctx, g, kind, ca.attr, ca.looked, key, false)
-		if err != nil {
-			return nil, err
+	if a, ok := ca.http[key]; ok {
+		return &a, kind, key
+	}
+	return nil, kind, key
+}
+
+// upstreamProxy is go-mitmproxy's upstream proxy lookup: for every upstream
+// connection, and for every request of a separate client (whose pool it
+// thereby keys), it chooses between the global egress proxy and a direct
+// dial (then through upstreamDial). Ungated connections get the current
+// route. A gated one gets its admission's route, or an error when the route
+// changed since the admission; a destination no request admitted is decided
+// here when the route goes through the egress proxy (a direct one is decided
+// by the dial hook).
+func (t *Traffic) upstreamProxy(req *http.Request) (*url.URL, error) {
+	rt := t.currentRoute()
+	g := t.currentGate()
+	if g == nil || req == nil {
+		return rt.proxy, nil
+	}
+	addr := ""
+	if req.URL != nil {
+		addr = upstreamAddr(req.URL)
+	}
+	connCtx := mproxy.ConnContextOf(req.Context())
+	if connCtx == nil {
+		return nil, intercept.NewTargetRefusal(intercept.TargetGateUnavailable, addr, "the upstream connection belongs to no client connection")
+	}
+	ca := t.clientState(connCtx.ClientConn)
+	if ca == nil {
+		return nil, intercept.NewTargetRefusal(intercept.TargetGateUnavailable, addr, "the client connection could not be attributed")
+	}
+	if !gates(g, ca.attr, ca.looked) {
+		return rt.proxy, nil
+	}
+	adm, kind, key := ca.admissionFor(addr)
+	if adm != nil {
+		if adm.route == nil || adm.route.gen != rt.gen {
+			return nil, errRouteChanged(key)
 		}
-		adm = &a
+		return adm.route.proxy, nil
 	}
-	return adm.dial(ctx, network)
+	if rt.proxy == nil {
+		return nil, nil
+	}
+	if !t.onRoute(ca, rt) {
+		return nil, errRouteChanged(key)
+	}
+	if _, err := admitConn(req.Context(), g, kind, ca.attr, ca.looked, key, true); err != nil {
+		return nil, err
+	}
+	if !t.onRoute(ca, rt) {
+		return nil, errRouteChanged(key)
+	}
+	return rt.proxy, nil
+}
+
+// upstreamAddr is host:port of an upstream request URL (go-mitmproxy's
+// canonical address: the scheme's port when the URL has none).
+func upstreamAddr(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" || u.Scheme == "wss" {
+			port = "443"
+		}
+	}
+	return net.JoinHostPort(u.Hostname(), port)
 }

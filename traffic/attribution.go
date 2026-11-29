@@ -190,10 +190,17 @@ type clientAttr struct {
 	attr   Attribution
 	looked bool
 
+	// conn is the client connection, closed when its route is retired.
+	conn net.Conn
+
 	mu          sync.Mutex
 	connectDest string // normalised host:port of the CONNECT; "" for plain HTTP
 	connect     *Admission
 	http        map[string]Admission // by normalised host:port
+	// route is the egress route of the connection's first admission: every
+	// admission and upstream connection of this client connection belongs to
+	// it (gate.go). nil until the gate admitted something.
+	route *egressRoute
 }
 
 // clientAttribution returns the attribution of the flow's client connection.
@@ -223,7 +230,7 @@ func (t *Traffic) clientState(cc *mproxy.ClientConn) *clientAttr {
 		if t.currentAttributor() == nil && t.currentGate() == nil {
 			return nil
 		}
-		v, _ = t.clientAttrs.LoadOrStore(cc.Id, &clientAttr{})
+		v, _ = t.clientAttrs.LoadOrStore(cc.Id, &clientAttr{conn: cc.Conn})
 	}
 	ca := v.(*clientAttr)
 	ca.once.Do(func() {

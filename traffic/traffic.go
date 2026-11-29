@@ -271,11 +271,14 @@ type Traffic struct {
 	// request still reaches the target, unrecorded, instead of being killed.
 	// The value is the time the mark expires. After that, interception is tried again.
 	pass sync.Map // hostname(string) -> time.Time
-	// upstream is the global egress proxy every captured request is forwarded
-	// through (nil = dial targets directly). Both the intercepted and the
-	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
-	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
-	upstream atomic.Pointer[url.URL]
+	// route is the egress route: the global egress proxy every captured
+	// request is forwarded through (proxy nil = dial targets directly), with
+	// its generation. Both the intercepted and the transparent-passthrough
+	// paths honor it (go-mitmproxy's getUpstreamConn), so no host escapes it.
+	// Hot-swappable at runtime via SetUpstreamProxy; a gated connection keeps
+	// the route of its admissions (gate.go). Nil on the zero value: direct.
+	route   atomic.Pointer[egressRoute]
+	routeMu sync.Mutex // serialises SetUpstreamProxy
 	// auth is the recording proxy's client authentication (proxyauth.go). Nil
 	// on the zero value, which authorizes every client.
 	auth atomic.Pointer[ProxyAuth]
@@ -375,7 +378,9 @@ func Open(dir, addr string) (*Traffic, error) {
 	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
 	// every captured request — intercepted AND transparently tunneled — is
 	// forwarded through it instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	// With a Gate, a gated client connection gets the route its admission was
+	// decided under, or an error when the route changed since (gate.go).
+	p.SetUpstreamProxy(t.upstreamProxy)
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
@@ -624,16 +629,28 @@ func (t *Traffic) forwarding() bool {
 // it, restoring direct dialing. The change is atomic and takes effect on the next
 // connection — no restart, no proxy rebuild. go-mitmproxy dials all three schemes
 // itself, so socks5 works uniformly here regardless of the target tool.
+//
+// A change starts a new route generation and retires the gated client
+// connections of the previous one (gate.go, retireRoute): their admissions
+// were decided for the old route, so none of their upstream connections, open
+// or pooled, is used again. Setting the current value again changes nothing.
 func (t *Traffic) SetUpstreamProxy(raw string) error {
-	if strings.TrimSpace(raw) == "" {
-		t.upstream.Store(nil)
+	var u *url.URL
+	if strings.TrimSpace(raw) != "" {
+		var err error
+		if u, err = ValidateProxyURL(raw); err != nil {
+			return err
+		}
+	}
+	t.routeMu.Lock()
+	defer t.routeMu.Unlock()
+	cur := t.currentRoute()
+	if sameProxyURL(cur.proxy, u) {
 		return nil
 	}
-	u, err := ValidateProxyURL(raw)
-	if err != nil {
-		return err
-	}
-	t.upstream.Store(u)
+	next := &egressRoute{gen: cur.gen + 1, proxy: u}
+	t.route.Store(next)
+	t.retireRoute(next)
 	return nil
 }
 

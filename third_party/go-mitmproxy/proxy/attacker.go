@@ -601,7 +601,17 @@ func (a *attacker) attack(res http.ResponseWriter, req *http.Request) {
 		reqBody = addon.StreamRequestModifier(f, reqBody)
 	}
 
-	proxyReqCtx := context.WithValue(req.Context(), proxyReqCtxKey, req)
+	// With an UpstreamDialer, the upstream proxy of a request (and whether
+	// the dialer opens its connection) is chosen for the request as it is
+	// sent: an addon may have replaced its URL.
+	upstreamReq := req
+	if proxy.upstreamDialer != nil && f.Request.URL != nil && f.Request.URL != req.URL {
+		sent := *req
+		sent.URL = f.Request.URL
+		sent.Host = f.Request.URL.Host
+		upstreamReq = &sent
+	}
+	proxyReqCtx := context.WithValue(req.Context(), proxyReqCtxKey, upstreamReq)
 	proxyReq, err := http.NewRequestWithContext(proxyReqCtx, f.Request.Method, f.Request.URL.String(), reqBody)
 	if err != nil {
 		for _, addon := range proxy.Addons {

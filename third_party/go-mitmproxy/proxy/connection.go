@@ -75,6 +75,17 @@ func (c *ServerConn) TlsState() *tls.ConnectionState {
 // connection context ctx key
 var connContextKey = new(struct{})
 
+// ConnContextOf returns the client connection a request context of the proxy
+// belongs to: the context of the requests an upstream proxy function
+// (SetUpstreamProxy) and an UpstreamDialer receive. nil for another context.
+func ConnContextOf(ctx context.Context) *ConnContext {
+	if ctx == nil {
+		return nil
+	}
+	c, _ := ctx.Value(connContextKey).(*ConnContext)
+	return c
+}
+
 // connection context
 type ConnContext struct {
 	ClientConn *ClientConn   `json:"clientConn"`

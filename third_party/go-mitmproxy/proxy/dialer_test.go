@@ -47,6 +47,17 @@ func TestUpstreamDialer(t *testing.T) {
 	var mu sync.Mutex
 	var dials []string
 	clients := map[*ConnContext]bool{}
+	// Every upstream proxy lookup can tell its client connection.
+	var proxyLookups, proxyLookupsWithoutConn int
+	p.SetUpstreamProxy(func(req *http.Request) (*url.URL, error) {
+		mu.Lock()
+		proxyLookups++
+		if ConnContextOf(req.Context()) == nil {
+			proxyLookupsWithoutConn++
+		}
+		mu.Unlock()
+		return nil, nil
+	})
 	p.SetUpstreamDialer(func(ctx context.Context, connCtx *ConnContext, network, addr string) (net.Conn, error) {
 		mu.Lock()
 		dials = append(dials, addr)
@@ -122,6 +133,9 @@ func TestUpstreamDialer(t *testing.T) {
 	}
 	if strings.Count(joined, target) < 2 {
 		t.Errorf("the rewritten requests of two client connections shared a connection: %q", joined)
+	}
+	if proxyLookups == 0 || proxyLookupsWithoutConn != 0 {
+		t.Errorf("upstream proxy lookups: %d, %d without a client connection", proxyLookups, proxyLookupsWithoutConn)
 	}
 	if len(clients) < 4 {
 		t.Errorf("the dialer saw %d client connections, want >= 4", len(clients))
