@@ -21,6 +21,7 @@
 // any other task, and a task is removed without a window (RenderTaskRemove).
 //
 // The package only renders text for `nft -f -`; Apply runs it. SocketOwner
-// maps an accepted loopback connection to the uid of the client socket, the
-// kernel-backed task attribution the proxies need.
+// maps an accepted loopback connection to the uid of the client socket
+// (NETLINK_SOCK_DIAG exact lookup, fail closed), the kernel-backed task
+// attribution the proxies need.
 package egressfw

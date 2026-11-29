@@ -299,6 +299,11 @@ type Traffic struct {
 	// via StartTransparentTCP (P4.1b).
 	transparentMu sync.Mutex
 	transparent   *transparentServer
+	// attributor maps client connections to their task or conversation
+	// (attribution.go); nil while per-task isolation is off.
+	attributor atomic.Pointer[Attributor]
+	// clientAttrs holds the attribution of each live MITM client connection.
+	clientAttrs sync.Map // ClientConn.Id -> *clientAttr
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -436,6 +441,9 @@ func (t *Traffic) initIndex() error {
 	if err := ensureExchangeRewritesHookColumns(ctx, conn); err != nil {
 		return err
 	}
+	if err := ensureScopeColumns(ctx, conn); err != nil {
+		return err
+	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
 		slog.Warn("[traffic] full-text index unavailable; body search will be disabled", "err", err)
 		return nil
@@ -465,25 +473,8 @@ func (t *Traffic) TamperHooks() *HookSet {
 }
 
 func ensureExchangeRewritesHookColumns(ctx context.Context, conn *sql.Conn) error {
-	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(exchange_rewrites)`)
+	existing, err := tableColumns(ctx, conn, "exchange_rewrites")
 	if err != nil {
-		return err
-	}
-	existing := map[string]bool{}
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull int
-		var dflt any
-		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		existing[name] = true
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	for _, col := range []struct{ name, ddl string }{
@@ -499,6 +490,75 @@ func ensureExchangeRewritesHookColumns(ctx context.Context, conn *sql.Conn) erro
 		}
 	}
 	return nil
+}
+
+// scopeTables are the capture tables that record which task or conversation
+// a captured flow belongs to (design 5.7, P2a): task_id and conversation_id,
+// both NULL for traffic that is not attributed (isolation off, the server's
+// own clients, an unknown owner). At most one of them is set.
+var scopeTables = []string{"exchanges", "raw_tcp_streams", "raw_udp_datagrams"}
+
+// ensureScopeColumns adds the nullable scope columns and their indexes to a
+// store created before them. Idempotent: it runs at every open.
+func ensureScopeColumns(ctx context.Context, conn *sql.Conn) error {
+	for _, table := range scopeTables {
+		existing, err := tableColumns(ctx, conn, table)
+		if err != nil {
+			return err
+		}
+		for _, col := range []string{"task_id", "conversation_id"} {
+			if existing[col] {
+				continue
+			}
+			if _, err := conn.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN `+col+` INTEGER`); err != nil {
+				return fmt.Errorf("add %s.%s: %w", table, col, err)
+			}
+		}
+		for _, col := range []string{"task_id", "conversation_id"} {
+			idx := fmt.Sprintf(`CREATE INDEX IF NOT EXISTS idx_%s_%s ON %s(%s) WHERE %s IS NOT NULL`, table, col, table, col, col)
+			if _, err := conn.ExecContext(ctx, idx); err != nil {
+				return fmt.Errorf("index %s.%s: %w", table, col, err)
+			}
+		}
+	}
+	return nil
+}
+
+// scopeArgs renders a scope as the task_id, conversation_id column values.
+func scopeArgs(s db.TargetScopeRef) (task, conv any) {
+	if s.TaskID > 0 {
+		task = s.TaskID
+	}
+	if s.ConversationID > 0 && s.TaskID <= 0 {
+		conv = s.ConversationID
+	}
+	return task, conv
+}
+
+// tableColumns returns the column names of table.
+func tableColumns(ctx context.Context, conn *sql.Conn, table string) (map[string]bool, error) {
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return nil, err
+	}
+	existing := map[string]bool{}
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt any
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		existing[name] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return existing, nil
 }
 
 // hostOnly strips an optional :port, so passthrough keys match whether the host
@@ -693,7 +753,9 @@ func proxyCausedErr(err error) bool {
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
 func (t *Traffic) record(f *mproxy.Flow) {
-	t.recordViews(flowRequestView(f.Request), flowResponseView(f.Response), nil)
+	rq := flowRequestView(f.Request)
+	rq.scope = t.flowScope(f)
+	t.recordViews(rq, flowResponseView(f.Response), nil)
 }
 
 // requestView is the request an exchange records: what the client sent, which
@@ -709,6 +771,9 @@ type requestView struct {
 	// unavailable marks a request rewritten by a rule whose original was not
 	// kept: only its method, URL and Host are known.
 	unavailable bool
+	// scope is the task or conversation the client connection is attributed
+	// to (attribution.go); zero when unattributed.
+	scope db.TargetScopeRef
 }
 
 // responseView is the response an exchange records: what the target answered.
@@ -806,10 +871,11 @@ func (t *Traffic) writeViews(rq requestView, rs responseView, lines []rewrite.Tr
 	}
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
+	taskID, convID := scopeArgs(rq.scope)
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,conversation_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)`,
 		id, now.Unix(), host, method, tmpl, url, rs.status, ct,
-		len(rq.body), len(rs.body))
+		len(rq.body), len(rs.body), taskID, convID)
 	if err != nil {
 		fail("writing index", err)
 		return nil

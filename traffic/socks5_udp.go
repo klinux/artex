@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 )
 
@@ -37,6 +38,9 @@ type RawUDPCapture struct {
 	Direction     string // "c2s" | "s2c"
 	Timestamp     time.Time
 	Payload       []byte
+	// Scope is the task or conversation the association's control connection
+	// is attributed to (attribution.go); zero when unattributed.
+	Scope db.TargetScopeRef
 }
 
 // parseSOCKS5UDPHeader parses an RFC 1928 §7 UDP request header.
@@ -128,7 +132,35 @@ func (s *socks5Server) newUDPAssociationID(started time.Time) string {
 	return fmt.Sprintf("udpa-%d-%04d", started.UnixMilli(), n%10000)
 }
 
-func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost string, reqPort int) {
+// maxObservedUDPDests bounds the destinations of one association remembered
+// as already reported to the attributor.
+const maxObservedUDPDests = 256
+
+// udpObserveSet decides which datagrams of one association are reported to
+// the attributor. A destination is reported at its first datagram and then
+// remembered, up to maxObservedUDPDests destinations; once the set is full,
+// every datagram to a destination not in it is reported (the audit logger
+// folds the repeats), so no datagram ever goes unobserved while the memory
+// stays bounded.
+type udpObserveSet map[string]struct{}
+
+// shouldObserve reports whether a datagram to dest must be observed, and
+// remembers dest while there is room.
+func (s udpObserveSet) shouldObserve(dest string) bool {
+	if _, seen := s[dest]; seen {
+		return false
+	}
+	if len(s) < maxObservedUDPDests {
+		s[dest] = struct{}{}
+	}
+	return true
+}
+
+// The association belongs to the owner of its TCP control connection (attr).
+// TODO(P2b): the relay accepts datagrams from the client's IP; a datagram of
+// another uid on the same address could join the association. Check the
+// owner of the datagram's source socket (sock_diag, UDP) before pinning it.
+func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost string, reqPort int, attr Attribution, looked bool) {
 	// 1. Enforce max concurrent sessions before allocating UDP sockets.
 	select {
 	case s.sem <- struct{}{}:
@@ -203,6 +235,9 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 		if ctx := s.cfg.BaseContext(); ctx != nil {
 			baseCtx = ctx
 		}
+	}
+	if looked {
+		baseCtx = WithAttribution(baseCtx, attr)
 	}
 	assocCtx, assocCancel := context.WithCancel(baseCtx)
 	var closeOnce sync.Once
@@ -280,6 +315,7 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 	go func() {
 		defer wg.Done()
 		buf := make([]byte, DefaultSOCKS5UDPMaxDatagramSize)
+		observed := udpObserveSet{} // destinations already reported to the attributor
 		for {
 			n, from, err := relayConn.ReadFromUDP(buf)
 			if err != nil {
@@ -298,6 +334,9 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 			// Copy payload before forwarding/recording so buf can be reused safely.
 			payloadCopy := append([]byte(nil), payload...)
 			targetAddr := net.JoinHostPort(dstHost, strconv.Itoa(dstPort))
+			if looked && observed.shouldObserve(targetAddr) {
+				s.t.observe(ConnSOCKSUDP, targetAddr, attr, looked)
+			}
 
 			// Enforce per-datagram destination policy (target gate + egress governor)
 			// BEFORE forwarding. A denied destination drops that datagram cleanly.
@@ -329,6 +368,7 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 				Direction:     "c2s",
 				Timestamp:     time.Now().UTC(),
 				Payload:       payloadCopy,
+				Scope:         attr.recordScope(),
 			})
 		}
 	}()
@@ -376,6 +416,7 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 				Direction:     "s2c",
 				Timestamp:     time.Now().UTC(),
 				Payload:       payloadCopy,
+				Scope:         attr.recordScope(),
 			})
 		}
 	}()

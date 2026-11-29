@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/execid"
@@ -193,6 +194,12 @@ type taskIdentities struct {
 	mu sync.Mutex
 	// cache holds active uids only. A scope leaves it when its release begins.
 	cache map[pgdb.TargetScopeRef]execid.Identity
+	// byUID is the reverse of cache, for the traffic attribution
+	// (scopeOfUID). An entry counts only while cache agrees with it.
+	byUID map[uint32]pgdb.TargetScopeRef
+	// unattributed caches, briefly, the uids scopeOfUID found no active
+	// identity for (a burst of connections of such a uid costs one query).
+	unattributed map[uint32]unattributedUID
 	// releasing holds the scopes whose release runs in this process (design
 	// 5.1, "P1c status"), with its reason: no lookup or allocation hands them a
 	// uid, also before the database row is draining and for a scope without a
@@ -235,7 +242,74 @@ func (r *taskIdentities) remember(scope pgdb.TargetScopeRef, id execid.Identity)
 		r.cache = map[pgdb.TargetScopeRef]execid.Identity{}
 	}
 	r.cache[scope] = id
+	if r.byUID == nil {
+		r.byUID = map[uint32]pgdb.TargetScopeRef{}
+	}
+	r.byUID[id.UID] = scope
+	delete(r.unattributed, id.UID)
 	return "", true
+}
+
+// unattributedUID is a negative entry of scopeOfUID.
+type unattributedUID struct {
+	why   string
+	until time.Time
+}
+
+// unattributedTTL bounds how long a uid without an active identity stays
+// cached as such. A uid allocated meanwhile clears it (remember).
+const unattributedTTL = 5 * time.Second
+
+// scopeOfUID returns the task or conversation an active uid serves (design
+// 5.7). Only an active identity maps to a scope: a uid whose release runs in
+// this process, a draining, quarantined, released or free uid, and a uid
+// with no row are unattributed (why says which). err is a failed lookup:
+// the caller must treat the owner as unknown.
+func (r *taskIdentities) scopeOfUID(ctx context.Context, uid uint32) (scope pgdb.TargetScopeRef, ok bool, why string, err error) {
+	now := time.Now()
+	r.mu.Lock()
+	if s, hit := r.byUID[uid]; hit {
+		if id, cached := r.cache[s]; cached && id.UID == uid {
+			if _, busy := r.releasing[s]; !busy {
+				r.mu.Unlock()
+				return s, true, "", nil
+			}
+		}
+		delete(r.byUID, uid)
+	}
+	if n, hit := r.unattributed[uid]; hit && now.Before(n.until) {
+		r.mu.Unlock()
+		return pgdb.TargetScopeRef{}, false, n.why, nil
+	}
+	r.mu.Unlock()
+
+	row, found, err := r.pg.ExecIdentityByUID(ctx, uid)
+	if err != nil {
+		return pgdb.TargetScopeRef{}, false, "", err
+	}
+	switch {
+	case !found:
+		why = "no identity"
+	case row.State != "active":
+		why = "identity " + row.State
+	default:
+		s := row.Scope()
+		refused, cached := r.remember(s, execid.IdentityFor(uid))
+		if cached {
+			return s, true, "", nil
+		}
+		why = "release running: " + refused
+	}
+	r.mu.Lock()
+	if r.unattributed == nil {
+		r.unattributed = map[uint32]unattributedUID{}
+	}
+	if len(r.unattributed) > 4096 {
+		clear(r.unattributed)
+	}
+	r.unattributed[uid] = unattributedUID{why: why, until: now.Add(unattributedTTL)}
+	r.mu.Unlock()
+	return pgdb.TargetScopeRef{}, false, why, nil
 }
 
 // startReleasing marks the scope's release as running in this process and drops
@@ -250,15 +324,23 @@ func (r *taskIdentities) startReleasing(scope pgdb.TargetScopeRef, why string) e
 		r.releasing = map[pgdb.TargetScopeRef]string{}
 	}
 	r.releasing[scope] = why
-	delete(r.cache, scope)
+	r.forgetLocked(scope)
 	return nil
+}
+
+// forgetLocked drops the scope's cached uid, both ways. r.mu must be held.
+func (r *taskIdentities) forgetLocked(scope pgdb.TargetScopeRef) {
+	if id, ok := r.cache[scope]; ok && r.byUID[id.UID] == scope {
+		delete(r.byUID, id.UID)
+	}
+	delete(r.cache, scope)
 }
 
 func (r *taskIdentities) stopReleasing(scope pgdb.TargetScopeRef) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.releasing, scope)
-	delete(r.cache, scope)
+	r.forgetLocked(scope)
 }
 
 // SetTaskIsolation installs the start-up result of ResolveTaskIsolation. It must

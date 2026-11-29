@@ -117,6 +117,9 @@ type targetCheck struct {
 	fresh bool
 	// checked is what the run decided about each target, read by dialTarget.
 	checked []*checkedTarget
+	// dry evaluates without side effects (DryRunTarget): no decided row is
+	// written and no first use of a pin or an exemption is recorded.
+	dry bool
 }
 
 // What let a target pass, recorded in checkedTarget.cover.
@@ -286,7 +289,7 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 		c.log("denied", TargetTooMany+": "+reason, "", audit...)
 		return nil, TargetResult{Code: TargetTooMany, Host: unpinned[0].Host, Port: unpinned[0].Port, Reason: reason}
 	}
-	if len(unpinned) == 0 {
+	if len(unpinned) == 0 && !c.dry {
 		// The call passes: record what let it pass, once per process.
 		for _, use := range uses {
 			use()
@@ -320,6 +323,9 @@ func (c *targetCheck) block(code, outcome string, ct *checkedTarget, reason stri
 // log writes one decided row of the gate. Best effort: a failed write never
 // changes the outcome of the call.
 func (c *targetCheck) log(status, reason, configDigest string, targets ...db.InterceptTarget) {
+	if c.dry {
+		return
+	}
 	action := "deny"
 	if status == "allowed" {
 		action = "allow"

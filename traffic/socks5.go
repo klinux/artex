@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/intercept"
 )
@@ -141,6 +143,9 @@ type RawTCPCapture struct {
 	S2CData   []byte
 	Truncated bool
 	Paced     bool
+	// Scope is the task or conversation the client connection is attributed
+	// to (attribution.go); zero when unattributed.
+	Scope db.TargetScopeRef
 }
 
 // SOCKS5ConfigFromEnv parses ARTEX_SOCKS5_ENABLED, ARTEX_SOCKS5_ADDR, and
@@ -361,6 +366,12 @@ func (s *socks5Server) serve() {
 }
 
 func (s *socks5Server) handleConn(client net.Conn) {
+	// 0. Task attribution of the client socket, on accept (attribution.go).
+	// P2a observes only; TODO(P2b): refuse an unknown or unattributed policed
+	// owner here, and gate the CONNECT with the scope (DialSOCKS5 reads it
+	// from the dial context).
+	attr, looked := s.t.attributeConn(client, netip.AddrPort{})
+
 	// 1. Handshake (greeting + optional RFC 1929 auth + CONNECT request) under HandshakeTimeout.
 	_ = client.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
 
@@ -375,7 +386,7 @@ func (s *socks5Server) handleConn(client net.Conn) {
 		return
 	}
 	if cmd == socks5CmdUDPAssociate {
-		s.handleUDPAssociate(client, atyp, host, port)
+		s.handleUDPAssociate(client, atyp, host, port, attr, looked)
 		return
 	}
 
@@ -390,7 +401,8 @@ func (s *socks5Server) handleConn(client net.Conn) {
 
 	// 3. Apply the egress governor and target gate before dialing.
 	targetAddr := net.JoinHostPort(host, strconv.Itoa(port))
-	upstream, rep := s.dialTarget(host, port, targetAddr)
+	s.t.observe(ConnSOCKSTCP, targetAddr, attr, looked)
+	upstream, rep := s.dialTarget(host, port, targetAddr, attr, looked)
 	if rep != socks5RepSuccess {
 		_ = writeSOCKS5Reply(client, rep, nil)
 		return
@@ -440,6 +452,7 @@ func (s *socks5Server) handleConn(client net.Conn) {
 		S2CData:   s2cCap.buf,
 		Truncated: c2sCap.truncated || s2cCap.truncated,
 		Paced:     paced,
+		Scope:     attr.recordScope(),
 	}
 	s.recordCapture(rec)
 }
@@ -644,12 +657,15 @@ func writeSOCKS5Reply(conn net.Conn, rep byte, bindAddr net.Addr) error {
 	return err
 }
 
-func (s *socks5Server) dialTarget(host string, port int, targetAddr string) (net.Conn, byte) {
+func (s *socks5Server) dialTarget(host string, port int, targetAddr string, attr Attribution, looked bool) (net.Conn, byte) {
 	baseCtx := context.Background()
 	if s.cfg.BaseContext != nil {
 		if ctx := s.cfg.BaseContext(); ctx != nil {
 			baseCtx = ctx
 		}
+	}
+	if looked {
+		baseCtx = WithAttribution(baseCtx, attr)
 	}
 	stopCtx, stopCancel := context.WithCancel(baseCtx)
 	defer stopCancel()

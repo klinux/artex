@@ -407,8 +407,9 @@ Later (optional): allow-by-answer for operator-flagged names (D3).
 
 ### 5.7 Proxy task attribution and gating
 
-- On accept, each listener calls `SocketOwner(peer, local)` (prototype:
-  `/proc/net/tcp{,6}`; production: `NETLINK_SOCK_DIAG` exact-tuple query). The uid
+- On accept, each listener calls `SocketOwner(peer, local)` (a
+  `NETLINK_SOCK_DIAG` exact-tuple query since P2a; the prototype read
+  `/proc/net/tcp{,6}`). The uid
   maps to a scope via the allocation registry. The kernel answer cannot be forged
   by the client. uid 0 → server's own in-process clients (already gated in-process,
   keep as today); policed uid without scope or unknown uid → refuse (407/403).
@@ -799,6 +800,90 @@ never released.
   (it runs in the background, the uid stays draining). The shared browser is
   not told when the reap kills its process (unchanged from P1b).
 
+P2a status (implemented; `egressfw/sockowner*.go`, `traffic/attribution.go`,
+`server/trafficattrib.go`, `intercept/target_dryrun.go`,
+`server/sharedbrowser_cdp_proxy.go`). Attribution and observation only: no
+agent traffic is refused on it yet, except at the CDP proxy.
+
+- `SocketOwner` asks `NETLINK_SOCK_DIAG` for the one TCP socket with the exact
+  4-tuple (`inet_diag_req_v2`, no dump, `INET_DIAG_NOCOOKIE`; an IPv4 pair,
+  v4-mapped included, as `AF_INET`, which also finds dual-stack sockets), on a
+  fresh netlink socket per lookup with a 1 s receive timeout. It fails closed:
+  any error, an answer for another tuple (the kernel's exact lookup falls back
+  to a *listener* on the source address and port), a socket that is not a
+  connected client (`LISTEN`, `TIME_WAIT`, `SYN_RECV`/`NEW_SYN_RECV`: their uid
+  reads 0, i.e. "the server"), an orphan (inode 0) or more than one answer is
+  an error, and the caller treats it as "owner unknown". The `/proc/net/tcp`
+  fallback of the prototype is not kept: it scans every socket of the
+  namespace, and the only case it would cover (no `tcp_diag` in the kernel)
+  is reported at start-up instead (`ProbeSocketOwner`, logged as an error; P2b
+  must refuse `on` there). Non-Linux builds get a stub (`ErrUnsupported`).
+- uid → scope (`taskIdentities.scopeOfUID`): only an *active* identity maps
+  to its task or conversation. uid 0 is the server, the legacy executor
+  (10001) is "untasked", and everything else is *unattributed*: a uid whose
+  release runs in this process, a draining, quarantined, released or free
+  row, no row, a uid outside the range. A reverse index next to the identity
+  cache (validated against it on every read, so a release that drops the cache
+  entry unattributes the uid at once) and a 5 s negative cache (cleared by an
+  allocation) keep the database off the connection path.
+- Listeners (`traffic.Attributor`, installed by `StartTrafficAttribution` only
+  in `audit`/`on` with the per-task layout; with `off` nothing is installed
+  and no lookup runs). Recording proxy: looked up once per client connection
+  at its first request (`Requestheaders`, in the connection's goroutine, not
+  in go-mitmproxy's accept loop, which calls `ClientConnected` inline), kept
+  by `ClientConn.Id` until `ClientDisconnected`; CONNECT and plain-HTTP
+  requests are reported, requests inside an intercepted tunnel are not
+  reported again. No go-mitmproxy patch was needed for this:
+  `ClientConn.Conn` exposes both addresses (the dial hook of D5 is still
+  P2b). SOCKS5 CONNECT and UDP ASSOCIATE (the owner of the control
+  connection; each new destination of an association reported once, from a
+  seen-set of 256 destinations; past that, every datagram to a destination
+  not in the set is reported, the audit log's rate limit folding the repeats,
+  so no forwarded datagram goes unobserved) and the
+  transparent listener put the attribution in the dial / association context
+  (`traffic.WithAttribution`). The transparent listener looks the owner up
+  with the *original* destination: a redirected client socket is connected to
+  it, not to the listener.
+- Traffic store: `exchanges`, `raw_tcp_streams` and `raw_udp_datagrams` got
+  nullable `task_id` and `conversation_id` (partial indexes), added at open by
+  an idempotent `ALTER TABLE` when missing; only attributed connections set
+  them (the scope columns issue #15 needs). The traffic archive (task
+  archive's `traffic.json`) is version 3: each exchange carries `task_id` /
+  `conversation_id` (omitted when NULL) and a restore writes them back, so an
+  attributed exchange stays attributed. v1/v2 archives still import, with
+  NULL scope (scope fields in them are ignored). The hot row still wins
+  (`INSERT OR IGNORE`): a restore never changes a live row's scope. Only
+  exchanges are archived; raw TCP/UDP captures are not (unchanged).
+- Audit log (`[isolation/audit]`, slog). Task connections, Info:
+  `task connection listener=connect|http|socks-tcp|socks-udp|transparent
+  uid=… scope="task N"|"conversation N" dest=host:port would=allow|block|unknown
+  [code=…] [cover=pin|name_only|stored|derived|gate_off] [reason=…] repeats=N`.
+  `would` is a dry run of the scope's target gate (`DryRunTarget`: block
+  rules, exemptions, pins, cached DNS; no decided row, no first-use record,
+  no approval request, no dial), with D7 applied (a target covered only by a
+  derived exemption is `block`, `cover=derived`) and `unknown` for a scope
+  this server does not hold. Anomalies, Warn: `unattributed connection
+  listener=… owner=unattributed|unknown [uid=…] dest=… reason=… repeats=N`.
+  Server and untasked connections are not logged. Rate limits: one line per
+  (owner, uid, listener, destination) per minute (the next one carries the
+  folded count), at most 20 lines/s per process, a 1024-event queue that
+  drops rather than blocks; dropped and rate-limited counts are logged once
+  per minute.
+- CDP proxy (enforced whenever the per-task layout is in force, in every
+  mode): each token records the uid the browser ran as when it was issued; a
+  request is served only when its client socket is owned by root or by the
+  uid the browser currently serves, which must also be the token's uid. Any
+  other owner, or a failed lookup, gets 403 with a valid token; an open
+  WebSocket session ends at its next message once the browser switched uid.
+- Seams left. P2b (gating): `sink.Requestheaders` / `sink.attribute`
+  (`traffic/pace.go`), `socks5Server.handleConn` and
+  `transparentServer.handleConn` carry `TODO(P2b)` markers; the dial contexts
+  carry the `Attribution`, which `Manager.scopeTarget` maps to the
+  `intercept.TargetScope` `DialSOCKS5` needs; the SOCKS5 UDP relay still pins
+  the first datagram source of the client's IP and should check that
+  socket's owner (sock_diag UDP). P2c (registry): the same accept/dial points,
+  keyed by `Attribution.Scope`.
+
 ## 6. Decisions (owner review, PR #13)
 
 | # | Decision | Status |
@@ -904,7 +989,7 @@ flag; with layout `shared` and flag `off` nothing changes.
 |---|---|---|
 | P0 | This document and the `egressfw` prototype | done |
 | P1 | (P1c done: release lifecycle draining → stop-and-join → reap → IPC and file cleanup → released, quarantine with reason and retry, writable-mount sweeper, Norma output ownership. P1b done: per-scope identity for Bash, custom tools, stdio MCP, the shared browser and the file tools; per-task layout, idempotent migration, `revert-layout`, reap on release, self-test extension. P1a done: flag, `exec_layout` and transition rules, `exec_identities` allocator with epochs, sweep interface defaulting to "not clean", allocation at task admission/chat/conversation start, `Manager.TaskIdentity` for the spawn sites.) Identity and filesystem foundation: `exec_identities` with epochs and monotonic allocation, identity in ctx for bash/custom tools/MCP/browser/file tools, per-task layout and migration, home/tmp/spill/scripts, umask, archive restore; release: reap + verification, best-effort IPC/shm/tmp cleanup, start-up writable-mount sweep; `exec_layout` state, flag transitions and `revert-layout`; self-test extension; root tests. Slice: `SocketOwner` logging (audit only) to validate attribution early. | 12-15 days |
-| P2 | Proxy attribution and per-task gating: sock_diag `SocketOwner`, uid→scope registry, MITM addon + go-mitmproxy dial hook (D5), SOCKS5/transparent scope in ctx, CDP proxy owner check, platform 403 codes, D7/D8, recon-sources list (D6) with audit log; per-scope connection registry and teardown on every trigger, tests per path. | 9-11 days |
+| P2 | (P2a done: sock_diag `SocketOwner`, uid→scope from active identities, attribution of the recording proxy, SOCKS5 and transparent listeners, scope columns in the traffic store, audit log with gate dry run, CDP proxy owner check.) Proxy attribution and per-task gating: sock_diag `SocketOwner`, uid→scope registry, MITM addon + go-mitmproxy dial hook (D5), SOCKS5/transparent scope in ctx, CDP proxy owner check, platform 403 codes, D7/D8, recon-sources list (D6) with audit log; per-scope connection registry and teardown on every trigger, tests per path. | 9-11 days |
 | P3 | Firewall and DNS: `egressfw` wired behind the flag, start-up ordering and fail-closed checks, pin/scope feeder and reconciliation, own-address/DB deny, ct mark + conntrack flush + `SOCK_DESTROY` on revocation, DNS stub, `RenderLocal` for the CDP port, watchdog, compose `NET_ADMIN`, docs. | 7-9 days |
 | P4 | Rollout: real-tools matrix in the image (CI with a lab target), skill/tool wrapper updates (explicit proxy flags), audit-mode release and calibration, rollback drill (shared→on→off→on, `revert-layout`), flip the default. | 5-6 days |
 | P5 (optional) | Redirect unlisted TCP to the transparent listener (D4), allow-by-DNS-answer (D3), google/nftables netlink backend, IPv6 for the transparent listener. | 5-8 days |

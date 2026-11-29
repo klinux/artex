@@ -29,6 +29,7 @@ import (
 	"github.com/Autumn-27/artex/archivestore"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/egressfw"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
@@ -284,11 +285,17 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			return a.TaskTimeoutWrapupMaxTurns, true
 		})
 		if s.sharedBrowserOn {
-			s.browser = newSharedBrowser(ctx, sharedBrowserConfig{
+			bcfg := sharedBrowserConfig{
 				ProfileDir:          filepath.Join(m.dir, sharedBrowserProfileDir),
 				Priv:                s.execPriv,
 				OperatorLockTimeout: s.sharedBrowserLockTimeout,
-			})
+			}
+			if m.PerTaskLayout() {
+				// Every scope has its own uid: the CDP token alone does not tell
+				// them apart (design 5.7, D10).
+				bcfg.SocketOwner = egressfw.SocketOwner
+			}
+			s.browser = newSharedBrowser(ctx, bcfg)
 		}
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.execPrivFor, s.browser) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		domainReg := s.buildDomainReg()

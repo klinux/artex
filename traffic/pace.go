@@ -3,7 +3,10 @@ package traffic
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/egress"
@@ -28,6 +31,9 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 		return
 	}
 	id := f.ConnContext.ClientConn.Id
+	if s.t != nil {
+		s.attribute(f)
+	}
 	if egress.IsPaceMarker(f.Request.Header.Get("Proxy-Authorization")) {
 		s.paced.Store(id, struct{}{})
 	}
@@ -47,6 +53,7 @@ func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
 		s.paced.Delete(c.Id)
 	}
 	if s.t != nil {
+		s.t.forgetClient(c)
 		s.t.snaps.requestSweep()
 	}
 }
@@ -64,4 +71,38 @@ func pace(f *mproxy.Flow) {
 	if err := egress.Wait(ctx, host); err != nil {
 		slog.Warn("[traffic] pacing request stopped waiting, sending unpaced", "host", host, "err", err)
 	}
+}
+
+// attribute looks up (once per client connection) and reports the task
+// attribution of a CONNECT or plain-HTTP request (design 5.7, P2a: observe
+// only). A request inside an intercepted tunnel is not reported again: its
+// CONNECT was, with the same destination and the same owner.
+//
+// TODO(P2b): gate here. A CONNECT and each plain-HTTP request of an
+// attributed connection is decided with the scope's target gate (D7: no
+// derived exemptions), answering 403 with the platform code; an unknown or
+// unattributed policed owner is refused (407/403).
+func (s *sink) attribute(f *mproxy.Flow) {
+	attr, looked := s.t.clientAttribution(f)
+	if !looked || f.ConnContext.ClientConn.Tls || f.Request.URL == nil {
+		return
+	}
+	switch {
+	case f.Request.Method == http.MethodConnect:
+		s.t.observe(ConnConnect, f.Request.URL.Host, attr, looked)
+	default:
+		s.t.observe(ConnHTTP, hostPort(f.Request.URL), attr, looked)
+	}
+}
+
+// hostPort is the URL's host:port with the scheme's default port.
+func hostPort(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if strings.EqualFold(u.Scheme, "https") || strings.EqualFold(u.Scheme, "wss") {
+			port = "443"
+		}
+	}
+	return net.JoinHostPort(u.Hostname(), port)
 }

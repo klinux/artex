@@ -154,15 +154,18 @@ func (t *Traffic) RecordRawTCPStream(rec RawTCPCapture, previewBytes int) (strin
 	}
 	defer tx.Rollback() //nolint:errcheck
 
+	taskID, convID := scopeArgs(rec.Scope)
 	if _, err := tx.Exec(`
 INSERT INTO raw_tcp_streams(
   id, protocol, host, port, started_at, ended_at, duration_ms,
-  c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob
-) VALUES(?, 'tcp', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob,
+  task_id, conversation_id
+) VALUES(?, 'tcp', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, strings.ToLower(strings.TrimSpace(rec.Host)), rec.Port,
 		started.UnixMilli(), ended.UnixMilli(), durMs,
 		rec.C2SBytes, rec.S2CBytes, trunc,
 		c2sPrev, nullIfEmpty(c2sBlob), s2cPrev, nullIfEmpty(s2cBlob),
+		taskID, convID,
 	); err != nil {
 		return "", fmt.Errorf("insert raw_tcp_streams: %w", err)
 	}

@@ -307,6 +307,11 @@ func run() int {
 		slog.Info("[isolation] per-task self-test passed: a task uid cannot reach the server's secrets nor another task's files and processes")
 	}
 
+	// Proxy task attribution (design 5.7, P2a): in audit mode the recording
+	// proxy, SOCKS5 and transparent listeners attribute each connection to its
+	// task by socket owner and log what the gate would decide. Off: nothing.
+	server.StartTrafficAttribution(ctx, mgr, priv)
+
 	// Executor uids (design 5.1, P1c): retry the releases left quarantined and
 	// sweep the uids released in earlier epochs, in the background (the sweep
 	// walks every writable mount; none of those uids is allocatable meanwhile).
