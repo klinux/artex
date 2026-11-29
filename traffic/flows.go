@@ -103,6 +103,18 @@ type FlowInfo struct {
 	Admits []AdmittedBy
 }
 
+// AdmittedWhere reports whether any decision the flow holds matches (fail
+// closed: a flow whose gate reported nothing matches nothing here; a re-check
+// catches it).
+func (fi FlowInfo) AdmittedWhere(match func(AdmittedBy) bool) bool {
+	for _, a := range fi.Admits {
+		if match(a) {
+			return true
+		}
+	}
+	return false
+}
+
 // clone copies fi (its Admits are owned by the registry).
 func (fi FlowInfo) clone() FlowInfo {
 	fi.Admits = cloneAdmits(fi.Admits)

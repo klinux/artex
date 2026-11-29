@@ -1,0 +1,308 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/traffic"
+)
+
+// The fine-grained triggers of design 5.7.1 (P2c-2), end to end: the real
+// API changes the policy, the server's task gate decides, the recording
+// proxy and SOCKS5 carry the flows. Each trigger closes the active flows it
+// covers and refuses the admissions it covers that have not dialled yet (a
+// plain-HTTP request whose body is still trickling in), and leaves every
+// other flow working.
+
+// triggerRig is a gated recording proxy and SOCKS5 listener in front of one
+// HTTP backend; every upstream connection the interceptor opens goes to it.
+type triggerRig struct {
+	*gateServer
+	tr        *traffic.Traffic
+	pa        *portAttributor
+	socksAddr string
+	proxyHost string
+	dials     atomic.Int64
+	hits      atomic.Int64
+	a, b      db.TargetScopeRef
+}
+
+var rigHosts = tableResolver{
+	"app.example.com":   "203.0.113.7",
+	"other.example.com": "203.0.113.8",
+	"pypi.example.org":  "151.101.0.223",
+	"crt.example.net":   "198.51.100.20",
+}
+
+func newTriggerRig(t *testing.T) *triggerRig {
+	t.Helper()
+	g := newGateServer(t)
+	prev := egress.CurrentProfile()
+	t.Cleanup(func() { egress.SetProfile(prev) })
+	egress.SetProfile(egress.Profile{Name: "off"})
+	r := &triggerRig{gateServer: g}
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.hits.Add(1)
+		_, _ = io.Copy(io.Discard, req.Body)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(backend.Close)
+	ic := g.m.interceptor
+	ic.SetResolver(rigHosts)
+	ic.SetBaseDialer(func(ctx context.Context, network, _ string) (net.Conn, error) {
+		r.dials.Add(1)
+		return (&net.Dialer{}).DialContext(ctx, network, backend.Listener.Addr().String())
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	tr, err := traffic.Open(t.TempDir(), addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = tr.Start() }()
+	r.tr = tr
+	r.pa = &portAttributor{byPort: map[uint16]traffic.Attribution{}}
+	tr.SetAttributor(r.pa)
+	tr.SetGate(&taskGate{scope: g.m.scopeTarget, ic: ic})
+	if r.socksAddr, err = tr.StartSOCKS5(traffic.SOCKS5Config{Addr: "127.0.0.1:0"}); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(tr.ProxyAddr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.proxyHost = u.Host
+	g.m.mu.Lock()
+	old := g.m.traffic
+	g.m.traffic = tr
+	g.m.mu.Unlock()
+	t.Cleanup(func() {
+		g.m.mu.Lock()
+		g.m.traffic = old
+		g.m.mu.Unlock()
+		_ = tr.Close()
+	})
+	on := true
+	r.a = taskRef(t, g.newTask(t, db.TaskCreateOptions{TargetGate: &on}))
+	r.b = taskRef(t, g.newTask(t, db.TaskCreateOptions{TargetGate: &on}))
+	// The proxy is up once a connection is accepted.
+	for i := 0; ; i++ {
+		c, err := net.Dial("tcp", r.proxyHost)
+		if err == nil {
+			c.Close()
+			break
+		}
+		if i > 50 {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return r
+}
+
+// pin approves host:443 for scope with ips, through a target request.
+func (r *triggerRig) pin(t *testing.T, scope db.TargetScopeRef, host string, ips ...string) *db.TargetPin {
+	t.Helper()
+	p, ok, err := r.m.pg.ResolveTargetRequest(openTargetRow(t, r.m.pg, scope, host, ips...), true, "operator", "192.0.2.1")
+	if err != nil || !ok || p == nil {
+		t.Fatalf("pin %s: %+v %v %v", host, p, ok, err)
+	}
+	return p
+}
+
+// dialAs connects to addr with a client socket attributed to scope.
+func (r *triggerRig) dialAs(t *testing.T, addr string, scope db.TargetScopeRef) net.Conn {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	r.pa.mu.Lock()
+	r.pa.byPort[uint16(c.LocalAddr().(*net.TCPAddr).Port)] = traffic.Attribution{Class: traffic.OwnerTask, UID: 20001, Scope: scope}
+	r.pa.mu.Unlock()
+	return c
+}
+
+// rigFlow is an open SOCKS5 stream to the backend, by way of host:port.
+type rigFlow struct {
+	c  net.Conn
+	br *bufio.Reader
+}
+
+// get sends one keep-alive request over the stream.
+func (f rigFlow) get() bool {
+	_ = f.c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(f.c, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		return false
+	}
+	resp, err := http.ReadResponse(f.br, nil)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode == 200
+}
+
+// open opens a SOCKS5 CONNECT stream of scope to host:port and makes one
+// request on it.
+func (r *triggerRig) open(t *testing.T, scope db.TargetScopeRef, host string, port int) rigFlow {
+	t.Helper()
+	c := r.dialAs(t, r.socksAddr, scope)
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	req := []byte{5, 1, 0, 5, 1, 0, 3, byte(len(host))}
+	req = append(req, host...)
+	req = binary.BigEndian.AppendUint16(req, uint16(port))
+	if _, err := c.Write(req); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 2+10)
+	if _, err := io.ReadFull(c, reply); err != nil || reply[3] != 0 {
+		t.Fatalf("socks %s:%d for %+v: reply %v %v", host, port, scope, reply, err)
+	}
+	f := rigFlow{c, bufio.NewReader(c)}
+	if !f.get() {
+		t.Fatalf("socks %s:%d for %+v: no answer", host, port, scope)
+	}
+	return f
+}
+
+// rigPending is a plain-HTTP request of the recording proxy that the gate
+// admitted and that has not dialled yet: its body is still coming.
+type rigPending struct {
+	c  net.Conn
+	br *bufio.Reader
+}
+
+// pending sends the headers and half the body of a POST to host:port, and
+// waits for its admission.
+func (r *triggerRig) pending(t *testing.T, scope db.TargetScopeRef, host string, port int) rigPending {
+	t.Helper()
+	dest := net.JoinHostPort(host, strconv.Itoa(port))
+	before := r.flowsTo(scope, traffic.ConnHTTP, dest)
+	c := r.dialAs(t, r.proxyHost, scope)
+	fmt.Fprintf(c, "POST http://%s/ HTTP/1.1\r\nHost: %s\r\nContent-Length: 10\r\n\r\nhello", dest, dest)
+	waitCond(t, "the admission of "+dest, func() bool { return r.flowsTo(scope, traffic.ConnHTTP, dest) > before })
+	return rigPending{c, bufio.NewReader(c)}
+}
+
+// finish sends the rest of the body; it reports whether the request went
+// through.
+func (p rigPending) finish() bool {
+	_ = p.c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.WriteString(p.c, "world"); err != nil {
+		return false
+	}
+	resp, err := http.ReadResponse(p.br, nil)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode == 200
+}
+
+func (r *triggerRig) flowsTo(scope db.TargetScopeRef, kind, dest string) int {
+	n := 0
+	for _, f := range r.tr.Flows(scope) {
+		if f.Kind == kind && f.Dest == dest {
+			n++
+		}
+	}
+	return n
+}
+
+func waitCond(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// expect checks what a trigger did: each closed flow is closed, each
+// refused pending admission dials nothing and fails, each kept flow and
+// pending admission still works.
+func (r *triggerRig) expect(t *testing.T, closed []rigFlow, refused []rigPending, kept []rigFlow, completes []rigPending) {
+	t.Helper()
+	for n, f := range closed {
+		if !isClosed(f.c) {
+			t.Fatalf("covered flow %d stayed open", n)
+		}
+	}
+	dials := r.dials.Load()
+	for n, p := range refused {
+		if p.finish() {
+			t.Fatalf("covered pending admission %d went through", n)
+		}
+	}
+	if got := r.dials.Load(); got != dials {
+		t.Fatalf("covered pending admissions dialled %d times", got-dials)
+	}
+	for n, f := range kept {
+		if !f.get() {
+			t.Fatalf("flow %d not covered by the trigger stopped working", n)
+		}
+	}
+	for n, p := range completes {
+		if !p.finish() {
+			t.Fatalf("pending admission %d not covered by the trigger was refused", n)
+		}
+	}
+}
+
+// Pin revoked (operator, through the API): the flows of that scope admitted
+// by that pin are closed, its pending admissions dial nothing; another pin's
+// flows of the scope and the other scope's flows to the same host keep
+// working.
+func TestTriggerPinRevoked(t *testing.T) {
+	r := newTriggerRig(t)
+	pa := r.pin(t, r.a, "app.example.com", "203.0.113.7")
+	r.pin(t, r.a, "other.example.com", "203.0.113.8")
+	r.pin(t, r.b, "app.example.com", "203.0.113.7")
+
+	active := r.open(t, r.a, "app.example.com", 443)
+	pending := r.pending(t, r.a, "app.example.com", 443)
+	otherPin := r.open(t, r.a, "other.example.com", 443)
+	otherPinPending := r.pending(t, r.a, "other.example.com", 443)
+	otherScope := r.open(t, r.b, "app.example.com", 443)
+	otherScopePending := r.pending(t, r.b, "app.example.com", 443)
+
+	code, out := r.do(t, "POST", fmt.Sprintf("/api/tasks/%d/target-pins/%d/revoke", r.a.TaskID, pa.ID), "")
+	if code != 200 || out["status"] != db.TargetPinRevoked {
+		t.Fatalf("revoke: %d %v", code, out)
+	}
+	r.expect(t, []rigFlow{active}, []rigPending{pending},
+		[]rigFlow{otherPin, otherScope}, []rigPending{otherPinPending, otherScopePending})
+	if r.flowsTo(r.a, traffic.ConnSOCKSTCP, "app.example.com:443") != 0 {
+		t.Fatalf("flows of the revoked pin left: %v", r.tr.Flows(r.a))
+	}
+	// Revoking it again (no longer active) closes nothing new.
+	if code, _ := r.do(t, "POST", fmt.Sprintf("/api/tasks/%d/target-pins/%d/revoke", r.a.TaskID, pa.ID), ""); code != 200 {
+		t.Fatalf("revoke again: %d", code)
+	}
+	if !otherPin.get() {
+		t.Fatal("a repeated revocation closed another pin's flow")
+	}
+}

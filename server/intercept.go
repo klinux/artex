@@ -620,6 +620,10 @@ func (s *Server) revokeTargetPin(w http.ResponseWriter, r *http.Request, scope d
 		writeErr(w, 404, "pin not found")
 		return
 	}
+	if pin.Status == db.TargetPinRevoked {
+		// Its open flows and its admissions not dialled yet (design 5.7.1).
+		s.m.revokePinFlows(scope, pin)
+	}
 	writeJSON(w, 200, pin)
 }
 

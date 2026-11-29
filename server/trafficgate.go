@@ -73,12 +73,32 @@ func admittedBy(a intercept.TaskAdmission) traffic.AdmittedBy {
 // 5.7.1, traffic.RevokeScope). Coarse triggers of P2c-1: the task paused or
 // terminal, deleted or archived, the conversation deleted, the uid release
 // (at the draining step, before the reap).
-// TODO(P2c-2): the fine-grained triggers (pin revoked or superseded,
-// exemption or recon source removed, block or scope rule changed) use
-// traffic.RevokeWhere with a predicate.
 func (m *Manager) revokeScopeFlows(scope pgdb.TargetScopeRef, why string) {
 	if m == nil || m.traffic == nil {
 		return
 	}
 	m.traffic.RevokeScope(scope, why)
+}
+
+// Fine-grained triggers (design 5.7.1, P2c-2). Each runs after the change
+// is stored, so a decision taken from then on sees it; traffic.RevokeWhere
+// also refuses the decisions of the scope in flight. The predicates read
+// only the registry's FlowInfo (they run under the registry lock).
+
+// revokePinFlows closes the flows of scope admitted by pin, which the
+// operator revoked: by pin's key, at pin's version or an earlier one (the
+// versions it superseded; a later version of the key is another pin).
+func (m *Manager) revokePinFlows(scope pgdb.TargetScopeRef, pin *pgdb.TargetPin) {
+	if m == nil || m.traffic == nil || pin == nil {
+		return
+	}
+	m.traffic.RevokeWhere(scope, func(fi traffic.FlowInfo) bool {
+		return fi.AdmittedWhere(func(a traffic.AdmittedBy) bool { return admittedByPin(a, pin) })
+	}, fmt.Sprintf("pin v%d of %s revoked", pin.Version, pgdb.TargetKey(pin.Host, pin.Port)))
+}
+
+// admittedByPin: a was admitted by pin or by a version of its key that pin
+// superseded.
+func admittedByPin(a traffic.AdmittedBy, pin *pgdb.TargetPin) bool {
+	return a.PinID != 0 && a.PinHost == pin.Host && a.PinPort == pin.Port && a.PinVersion <= pin.Version
 }
