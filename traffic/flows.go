@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"strconv"
 	"sync"
 	"time"
 
@@ -236,6 +237,12 @@ func (r *flowRegistry) revokeAll(match func(FlowInfo) bool, reason string) int {
 // revoke revokes the handles of scope (nil: every scope) that match.
 func (r *flowRegistry) revoke(scope *db.TargetScopeRef, match func(FlowInfo) bool, reason string) int {
 	r.mu.Lock()
+	r.bumpLocked(scope)
+	return r.revokeLocked(scope, match, reason)
+}
+
+// bumpLocked bumps the epoch of scope (nil: the global one). r.mu is held.
+func (r *flowRegistry) bumpLocked(scope *db.TargetScopeRef) {
 	if scope != nil {
 		if r.epoch == nil {
 			r.epoch = map[db.TargetScopeRef]uint64{}
@@ -244,6 +251,11 @@ func (r *flowRegistry) revoke(scope *db.TargetScopeRef, match func(FlowInfo) boo
 	} else {
 		r.global++
 	}
+}
+
+// revokeLocked revokes the matching handles of scope (nil: every scope); it
+// is called with r.mu held and releases it.
+func (r *flowRegistry) revokeLocked(scope *db.TargetScopeRef, match func(FlowInfo) bool, reason string) int {
 	var hs []*flowHandle
 	for s, m := range r.byScope {
 		if scope != nil && s != *scope {
@@ -267,6 +279,62 @@ func (r *flowRegistry) revoke(scope *db.TargetScopeRef, match func(FlowInfo) boo
 		h.closeAll()
 	}
 	return len(hs)
+}
+
+// scopedAdmit is one decision of a scope's flows, as a re-check sees it.
+type scopedAdmit struct {
+	scope db.TargetScopeRef
+	by    AdmittedBy
+}
+
+// recheck decides again every decision the flows of scope (nil: every
+// scope) hold and revokes the flows holding one that check refuses
+// (check reports whether it is still admitted). check runs without the
+// registry lock, so it may query the gate's stores.
+//
+// The epoch is bumped first: a decision in flight (taken before the change
+// that caused the re-check) is refused at its registration; one that begins
+// later sees the change. The re-check is per decision, not per flow: a flow
+// that adopted a refused decision meanwhile (keep-alive) is revoked too.
+func (r *flowRegistry) recheck(scope *db.TargetScopeRef, check func(db.TargetScopeRef, AdmittedBy) bool, reason string) int {
+	r.mu.Lock()
+	r.bumpLocked(scope)
+	var todo []scopedAdmit
+	for s, m := range r.byScope {
+		if scope != nil && s != *scope {
+			continue
+		}
+		for h := range m {
+		next:
+			for _, a := range h.info.Admits {
+				for _, d := range todo {
+					if d.scope == s && d.by.equal(a) {
+						continue next
+					}
+				}
+				todo = append(todo, scopedAdmit{s, cloneAdmits([]AdmittedBy{a})[0]})
+			}
+		}
+	}
+	r.mu.Unlock()
+	var refused []scopedAdmit
+	for _, d := range todo {
+		if !check(d.scope, d.by) {
+			refused = append(refused, d)
+		}
+	}
+	if len(refused) == 0 {
+		return 0
+	}
+	r.mu.Lock()
+	return r.revokeLocked(scope, func(fi FlowInfo) bool {
+		for _, d := range refused {
+			if d.scope == fi.Scope && fi.AdmittedWhere(d.by.equal) {
+				return true
+			}
+		}
+		return false
+	}, reason)
 }
 
 func (r *flowRegistry) list(scope db.TargetScopeRef) []FlowInfo {
@@ -458,6 +526,56 @@ func (t *Traffic) RevokeAllWhere(match func(FlowInfo) bool, reason string) int {
 	n := t.flows.revokeAll(match, reason)
 	if n > 0 {
 		slog.Info("[traffic] closed admitted flows of every scope", "flows", n, "reason", reason)
+	}
+	return n
+}
+
+// Rechecker is implemented by a Gate that can decide again, without side
+// effects (nothing resolved, logged or requested), whether a decision it
+// took for scope would still be admitted under the current policy: nil if
+// so.
+type Rechecker interface {
+	Recheck(ctx context.Context, scope db.TargetScopeRef, a AdmittedBy) error
+}
+
+// RecheckScope decides again, with the installed gate, every flow of scope
+// (open or admitted and not dialled yet) and closes those it no longer
+// admits; decisions of the scope in flight are refused. For a change that
+// can narrow what the scope may reach (a block rule of its own, its target
+// gate turned on). Without a gate that can re-check, every flow of the scope
+// is closed (fail closed). It returns the number of flows closed.
+func (t *Traffic) RecheckScope(scope db.TargetScopeRef, reason string) int {
+	return t.recheck(&scope, reason)
+}
+
+// RecheckAll is RecheckScope for every scope (a global block rule).
+func (t *Traffic) RecheckAll(reason string) int {
+	return t.recheck(nil, reason)
+}
+
+// recheckTimeout bounds the re-check of one decision.
+const recheckTimeout = 10 * time.Second
+
+func (t *Traffic) recheck(scope *db.TargetScopeRef, reason string) int {
+	if t == nil {
+		return 0
+	}
+	rc, _ := t.currentGate().(Rechecker)
+	n := t.flows.recheck(scope, func(s db.TargetScopeRef, a AdmittedBy) bool {
+		if rc == nil {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), recheckTimeout)
+		defer cancel()
+		err := rc.Recheck(ctx, s, a)
+		if err != nil {
+			slog.Info("[traffic] admitted flow refused on re-check", "task_id", s.TaskID, "conversation_id", s.ConversationID,
+				"dest", net.JoinHostPort(a.Host, strconv.Itoa(a.Port)), "err", err)
+		}
+		return err == nil
+	}, reason)
+	if n > 0 {
+		slog.Info("[traffic] closed admitted flows the gate no longer admits", "flows", n, "reason", reason)
 	}
 	return n
 }

@@ -49,6 +49,8 @@ func (s *Server) assetInterceptCreateRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	// A new block rule: every admitted flow is re-checked (design 5.7.1).
+	s.m.recheckAllFlows("asset block rule added")
 	writeJSON(w, 200, rule)
 }
 
@@ -76,6 +78,7 @@ func (s *Server) assetInterceptUpdateRule(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.m.recheckAllFlows("asset block rule changed")
 	writeJSON(w, 200, rule)
 }
 
@@ -116,6 +119,9 @@ func (s *Server) assetInterceptToggleRule(w http.ResponseWriter, r *http.Request
 	if err := pg.ToggleAssetInterceptRule(id, req.Enabled); err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if req.Enabled {
+		s.m.recheckAllFlows("asset block rule enabled")
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
 }

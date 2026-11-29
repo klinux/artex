@@ -155,6 +155,63 @@ func (i *Interceptor) AdmitTaskConnection(ctx context.Context, scope TargetScope
 	return a, nil
 }
 
+// RecheckTaskAdmission decides again, without any side effect, whether
+// admission a of an agent process of scope would still be admitted (design
+// 5.7.1: a block rule or the scope's rules changed; the connection registry
+// closes the flows that are no longer). It runs the decision of
+// AdmitTaskConnection on the addresses a admitted (nothing is resolved: the
+// flow is connected to those), and writes no decided row, records no first
+// use, raises no approval request and dials nothing. nil: still admitted; a
+// refusal carries the platform code (a target no pin covers any more is
+// TARGET_APPROVAL_PENDING, without a request).
+func (i *Interceptor) RecheckTaskAdmission(ctx context.Context, scope TargetScope, toolName string, a TaskAdmission) error {
+	addr := a.Target()
+	if i == nil || i.targets == nil {
+		return &dialError{code: TargetGateUnavailable, target: addr, reason: "the target gate is not available"}
+	}
+	t, err := parseTargetAddr(addr)
+	if err != nil {
+		return &dialError{code: TargetGateUnavailable, target: addr, reason: "the address of the connection could not be read (" + err.Error() + ")"}
+	}
+	if len(a.Addrs) == 0 {
+		return &dialError{code: TargetGateUnavailable, target: addr, reason: "the admission holds no address"}
+	}
+	if scope.Enabled == nil || !scope.Enabled() {
+		ref, err := scope.ref()
+		if err != nil {
+			return &dialError{code: TargetGateUnavailable, target: addr, reason: err.Error()}
+		}
+		rules, err := i.targets.BlockRules(ref)
+		if err != nil {
+			return &dialError{code: TargetGateUnavailable, target: addr, reason: "the asset rules could not be read: " + err.Error()}
+		}
+		ct := &checkedTarget{Target: t, ips: a.Addrs}
+		if rule, hit := blockRule(rules, ct); hit {
+			return &dialError{code: TargetRuleBlocked, target: addr, reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
+		}
+		return nil
+	}
+	var recon map[string]int64
+	if rs, ok := i.targets.(reconStore); ok {
+		if recon, err = rs.ReconSourceKeys(); err != nil {
+			return &dialError{code: TargetGateUnavailable, target: addr, reason: "the recon sources could not be read: " + err.Error()}
+		}
+	}
+	input, _ := json.Marshal(map[string]string{"dial": addr})
+	ctx = WithCall(ctx, toolName, input)
+	proxied := a.ViaUpstream
+	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, fresh: true, dry: true,
+		noDerived: true, recon: recon, proxied: &proxied, addrs: a.Addrs}
+	unpinned, res := c.run([]Target{t})
+	if res.Code != "" {
+		return &dialError{code: res.Code, target: addr, reason: res.Reason}
+	}
+	if len(unpinned) > 0 {
+		return &dialError{code: TargetApprovalPending, target: addr, reason: notCovered(unpinned[0], scope)}
+	}
+	return nil
+}
+
 // admitGateOff applies the asset block rules of the scope (global and the
 // task's) to the name and to its fresh addresses.
 func (i *Interceptor) admitGateOff(ctx context.Context, scope TargetScope, toolName string, t Target, o TaskConnOptions) (TaskAdmission, error) {

@@ -210,6 +210,11 @@ func (s *Server) pgRenameConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "conversation not found")
 		return
 	}
+	if req.TargetGate != nil && *req.TargetGate {
+		// The gate turned on: what it admitted while off is re-checked
+		// (design 5.7.1).
+		s.m.recheckScopeFlows(db.TargetScopeRef{ConversationID: c.ID}, "conversation target gate turned on")
+	}
 	writeJSON(w, 200, updated)
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
 
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
@@ -57,6 +58,21 @@ func (g *taskGate) Admit(ctx context.Context, kind string, attr traffic.Attribut
 		UDP4: a.UDP4Addr,
 		By:   admittedBy(a),
 	}, nil
+}
+
+// Recheck implements traffic.Rechecker: decision a of scope decided again,
+// without side effects, under the current policy (design 5.7.1: a block
+// rule or the scope's target gate changed). A scope not live here is
+// refused.
+func (g *taskGate) Recheck(ctx context.Context, ref pgdb.TargetScopeRef, a traffic.AdmittedBy) error {
+	dest := net.JoinHostPort(a.Host, strconv.Itoa(a.Port))
+	scope, ok := g.scope(ref)
+	if !ok {
+		return intercept.NewTargetRefusal(intercept.TargetGateUnavailable, dest, scopeLabel(ref)+" is not live on this server")
+	}
+	return g.ic.RecheckTaskAdmission(ctx, scope, "artex-proxy/recheck", intercept.TaskAdmission{
+		Host: a.Host, Port: a.Port, Addrs: a.Addrs, Cover: a.Cover, ViaUpstream: a.ViaUpstream,
+	})
 }
 
 // admittedBy is what the connection registry records of an admission.
@@ -163,6 +179,25 @@ func (m *Manager) reconRemovedFlows(src pgdb.ReconSource) {
 	m.traffic.RevokeAllWhere(func(fi traffic.FlowInfo) bool {
 		return fi.AdmittedWhere(func(a traffic.AdmittedBy) bool { return a.Cover == "recon" && a.ReconID == src.ID })
 	}, "recon source "+pgdb.TargetKey(src.Host, src.Port)+" removed")
+}
+
+// recheckScopeFlows re-checks the flows of scope with the gate and closes
+// those it no longer admits: a rule of the scope changed or its target gate
+// was turned on.
+func (m *Manager) recheckScopeFlows(scope pgdb.TargetScopeRef, why string) {
+	if m == nil || m.traffic == nil {
+		return
+	}
+	m.traffic.RecheckScope(scope, why)
+}
+
+// recheckAllFlows re-checks the flows of every scope: a global asset block
+// rule changed.
+func (m *Manager) recheckAllFlows(why string) {
+	if m == nil || m.traffic == nil {
+		return
+	}
+	m.traffic.RecheckAll(why)
 }
 
 // admittedByPin: a was admitted by pin or by a version of its key that pin

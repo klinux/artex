@@ -483,3 +483,62 @@ func TestTriggerReconSourceRemoved(t *testing.T) {
 	r.expect(t, []rigFlow{activeA, activeB}, []rigPending{pendingA, pendingB},
 		[]rigFlow{otherRecon, pinned}, []rigPending{otherReconPending, pinnedPending})
 }
+
+// Block rule added or the scope's rules changed: every open or pending flow
+// of the scopes the change applies to is decided again by the gate (on the
+// addresses it admitted, without side effects); those it now refuses are
+// closed (active) or refused at the dial (pending), the others keep
+// working.
+func TestTriggerRuleChangedRecheck(t *testing.T) {
+	t.Run("global block rule", func(t *testing.T) {
+		r := newTriggerRig(t)
+		for _, s := range []db.TargetScopeRef{r.a, r.b} {
+			r.pin(t, s, "app.example.com", "203.0.113.7")
+			r.pin(t, s, "other.example.com", "203.0.113.8")
+		}
+		activeA, pendingA := r.open(t, r.a, "app.example.com", 443), r.pending(t, r.a, "app.example.com", 443)
+		activeB, pendingB := r.open(t, r.b, "app.example.com", 443), r.pending(t, r.b, "app.example.com", 443)
+		keptA, keptPendingA := r.open(t, r.a, "other.example.com", 443), r.pending(t, r.a, "other.example.com", 443)
+		keptB := r.open(t, r.b, "other.example.com", 443)
+		code, out := r.do(t, "POST", "/api/asset-intercept/rules", `{"enabled":true,"kind":"exact_ip","pattern":"203.0.113.7","note":"out of scope"}`)
+		if code != 200 {
+			t.Fatalf("add rule: %d %v", code, out)
+		}
+		t.Cleanup(func() { _ = r.m.pg.DeleteAssetInterceptRule(int64(out["id"].(float64))) })
+		r.expect(t, []rigFlow{activeA, activeB}, []rigPending{pendingA, pendingB},
+			[]rigFlow{keptA, keptB}, []rigPending{keptPendingA})
+	})
+	t.Run("task block rule", func(t *testing.T) {
+		r := newTriggerRig(t)
+		for _, s := range []db.TargetScopeRef{r.a, r.b} {
+			r.pin(t, s, "app.example.com", "203.0.113.7")
+		}
+		r.pin(t, r.a, "other.example.com", "203.0.113.8")
+		active, pending := r.open(t, r.a, "app.example.com", 443), r.pending(t, r.a, "app.example.com", 443)
+		otherHost, otherHostPending := r.open(t, r.a, "other.example.com", 443), r.pending(t, r.a, "other.example.com", 443)
+		otherScope, otherScopePending := r.open(t, r.b, "app.example.com", 443), r.pending(t, r.b, "app.example.com", 443)
+		code, out := r.do(t, "POST", fmt.Sprintf("/api/tasks/%d/intercept-rules", r.a.TaskID),
+			`{"enabled":true,"action":"block","kind":"exact_domain","pattern":"app.example.com"}`)
+		if code != 200 {
+			t.Fatalf("add task rule: %d %v", code, out)
+		}
+		r.expect(t, []rigFlow{active}, []rigPending{pending},
+			[]rigFlow{otherHost, otherScope}, []rigPending{otherHostPending, otherScopePending})
+	})
+	t.Run("target gate turned on", func(t *testing.T) {
+		r := newTriggerRig(t)
+		off := false
+		open := taskRef(t, r.newTask(t, db.TaskCreateOptions{TargetGate: &off}))
+		r.pin(t, open, "other.example.com", "203.0.113.8")
+		r.pin(t, r.b, "app.example.com", "203.0.113.7")
+		// Admitted while the gate was off: only the block rules applied.
+		active, pending := r.open(t, open, "app.example.com", 443), r.pending(t, open, "app.example.com", 443)
+		pinned, pinnedPending := r.open(t, open, "other.example.com", 443), r.pending(t, open, "other.example.com", 443)
+		otherScope, otherScopePending := r.open(t, r.b, "app.example.com", 443), r.pending(t, r.b, "app.example.com", 443)
+		if code, out := r.do(t, "PATCH", fmt.Sprintf("/api/tasks/%d", open.TaskID), `{"target_gate":true}`); code != 200 {
+			t.Fatalf("gate on: %d %v", code, out)
+		}
+		r.expect(t, []rigFlow{active}, []rigPending{pending},
+			[]rigFlow{pinned, otherScope}, []rigPending{pinnedPending, otherScopePending})
+	})
+}

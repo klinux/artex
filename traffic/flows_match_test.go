@@ -2,9 +2,15 @@ package traffic
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // What admitted a flow (P2c-2): the registry records the gate's AdmittedBy
@@ -103,5 +109,113 @@ func TestFlowRegistryRevokeAll(t *testing.T) {
 	}
 	if h := r.register(inFlight, ConnHTTP, "x:80", AdmittedBy{}, nil); h.errFlow() == nil {
 		t.Fatal("a decision in flight across a revocation of every scope is live")
+	}
+}
+
+// recheckGate re-checks a decision as refused when its host is listed.
+type recheckGate struct {
+	byGate
+	mu      sync.Mutex
+	refuse  map[string]bool
+	checked []string
+	during  func()
+}
+
+func (g *recheckGate) Recheck(_ context.Context, scope db.TargetScopeRef, a AdmittedBy) error {
+	g.mu.Lock()
+	g.checked = append(g.checked, fmt.Sprintf("%d %s", scope.TaskID, a.Host))
+	refuse, during := g.refuse[a.Host], g.during
+	g.mu.Unlock()
+	if during != nil {
+		during()
+	}
+	if refuse {
+		return errors.New("refused")
+	}
+	return nil
+}
+
+// A re-check closes the flows of the scope whose decision the gate now
+// refuses (open: closed; admitted and not dialled: its dial refused), keeps
+// the others and the other scope's (same decision), refuses a decision in
+// flight, and catches a flow that adopted a refused decision meanwhile.
+// Without a gate that can re-check, every flow of the scope is closed.
+func TestFlowsRecheck(t *testing.T) {
+	tr := &Traffic{}
+	g := &recheckGate{refuse: map[string]bool{"blocked.test": true}}
+	tr.SetGate(g)
+	by := func(host string) AdmittedBy {
+		return AdmittedBy{Cover: "pin", Host: host, Port: 443, Addrs: []string{"203.0.113.7"}}
+	}
+	var dials atomic.Int32
+	admit := func(scope db.TargetScopeRef, host string) (Admission, *countCloser) {
+		c := &countCloser{}
+		h := tr.flows.register(tr.flows.begin(scope), ConnSOCKSTCP, host+":443", by(host), c)
+		return track(Admission{Dial: func(context.Context, string) (net.Conn, error) {
+			dials.Add(1)
+			a, b := net.Pipe()
+			go b.Close()
+			return a, nil
+		}}, h), c
+	}
+	open, openClient := admit(scope7, "blocked.test")
+	upstream := &countCloser{}
+	if err := open.handle.attach(upstream); err != nil {
+		t.Fatal(err)
+	}
+	pending, _ := admit(scope7, "blocked.test")
+	kept, keptClient := admit(scope7, "ok.test")
+	other, otherClient := admit(scope8, "blocked.test")
+	inFlight := tr.flows.begin(scope7)
+	dialled := dials.Load()
+
+	if n := tr.RecheckScope(scope7, "test"); n != 2 {
+		t.Fatalf("closed %d, want 2", n)
+	}
+	if openClient.n.Load() != 1 || upstream.n.Load() != 1 {
+		t.Fatal("the refused open flow was not closed")
+	}
+	if _, err := pending.Dial(context.Background(), "tcp"); err == nil || dials.Load() != dialled {
+		t.Fatal("the refused pending admission dialled")
+	}
+	if keptClient.n.Load() != 0 || !kept.handle.live() || otherClient.n.Load() != 0 || !other.handle.live() {
+		t.Fatal("a flow the re-check admits (or of another scope) was closed")
+	}
+	if h := tr.flows.register(inFlight, ConnHTTP, "x:80", by("ok.test"), nil); h.errFlow() == nil {
+		t.Fatal("a decision in flight across a re-check is live")
+	}
+	g.mu.Lock()
+	checked := fmt.Sprint(g.checked)
+	g.mu.Unlock()
+	if checked != "[7 blocked.test 7 ok.test]" && checked != "[7 ok.test 7 blocked.test]" {
+		t.Fatalf("re-checked %s: once per distinct decision of the scope", checked)
+	}
+
+	// A keep-alive re-admission adopts the refused handle while the gate
+	// is re-checking: the new handle holds the refused decision and is
+	// closed.
+	old, oldClient := admit(scope8, "blocked.test")
+	var nh *flowHandle
+	g.mu.Lock()
+	g.during = func() {
+		g.mu.Lock()
+		g.during = nil
+		g.mu.Unlock()
+		nh = tr.flows.register(tr.flows.begin(scope8), ConnHTTP, "blocked.test:443", by("blocked-later.test"), oldClient)
+		nh.adopt(old.handle)
+	}
+	g.mu.Unlock()
+	tr.RecheckAll("test")
+	if oldClient.n.Load() != 1 || nh.live() || otherClient.n.Load() != 1 {
+		t.Fatalf("adopted refused decision survived: old %d new live %v", oldClient.n.Load(), nh.live())
+	}
+	if !kept.handle.live() {
+		t.Fatal("RecheckAll closed an admitted flow")
+	}
+
+	// No re-check possible: fail closed.
+	tr.SetGate(byGate{})
+	if n := tr.RecheckScope(scope7, "test"); n != 1 || kept.handle.live() {
+		t.Fatalf("without a re-check closed %d", n)
 	}
 }

@@ -31,6 +31,10 @@ const maxUnpinnedTargets = 5
 // address is what was written, nothing was resolved.
 const literalResolver = "literal"
 
+// admittedResolver is the resolver recorded when a re-check takes the
+// addresses an admission approved: nothing was resolved.
+const admittedResolver = "admitted"
+
 // targetStore is what the gate reads and writes. The database implements it.
 type targetStore interface {
 	// BlockRules returns the asset block rules that apply to the scope: the
@@ -130,6 +134,10 @@ type targetCheck struct {
 	// proxied, when set, says whether a proxy picks the address of this
 	// connection, in place of the interceptor's upstream-proxy checks.
 	proxied *bool
+	// addrs, when set, are the addresses of a name instead of a lookup: a
+	// re-check of an admission compares the addresses it admitted
+	// (RecheckTaskAdmission).
+	addrs []string
 }
 
 // derived reports whether a derived exemption covers key for this check.
@@ -327,6 +335,10 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 
 // resolve fills the addresses of a name. fresh skips the cache.
 func (c *targetCheck) resolve(ct *checkedTarget, fresh bool) {
+	if c.addrs != nil {
+		ct.resolver, ct.ips, ct.resolvedAt, ct.err = admittedResolver, append([]string(nil), c.addrs...), time.Now().UTC(), nil
+		return
+	}
 	ct.resolver = c.i.resolve.name()
 	res, err := c.i.resolve.lookup(c.ctx, ct.Host, fresh)
 	ct.ips, ct.resolvedAt, ct.err = res.ips, res.at, err
