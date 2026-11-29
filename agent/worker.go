@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -268,6 +269,20 @@ func proxyEnv(proxyAddr, caCert string) []string {
 	return env
 }
 
+// proxyWithoutUserinfo returns proxyAddr without its user:password. An address
+// that does not parse is returned as is when it has no '@', else as "".
+func proxyWithoutUserinfo(proxyAddr string) string {
+	u, err := url.Parse(proxyAddr)
+	if err != nil || u.Host == "" {
+		if strings.Contains(proxyAddr, "@") {
+			return ""
+		}
+		return proxyAddr
+	}
+	u.User = nil
+	return u.String()
+}
+
 // workerDefaultTmpl is the built-in EDITABLE body (section [A]) of the worker
 // system prompt, seeded into agent_prompts. The trafficTool block and the
 // intermediate artifact output rules are NOT here — they are code-owned and
@@ -432,7 +447,9 @@ func cachePrefixEnabled() bool {
 //
 // Custom DB prompts that reference {{.Now}} remain volatile inside staticPart.
 func workerSystemParts(proxyAddr, caCert, dataDir, runDir string) (staticPart, dynamicHead string) {
-	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
+	// The prompt names the proxy without its credential: prompts are sent to the
+	// LLM provider and kept in transcripts. Bash has the full URL in its env.
+	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyWithoutUserinfo(proxyAddr), DataDir: dataDir, Now: nowStr()})
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.

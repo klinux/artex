@@ -501,6 +501,16 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 		if tr != nil {
 			m.traffic = tr
+			// Proxy client authentication (traffic/proxyauth.go). The credential
+			// rides in tr.ProxyAddr(), which only ARTEX's own clients receive.
+			auth := traffic.ProxyAuthFromEnv()
+			tr.SetProxyAuth(auth)
+			switch auth.Mode {
+			case traffic.ProxyAuthOff:
+				log.Printf("[traffic] WARNING: recording proxy authentication is off (%s=off): any client that reaches %s can use it as an open proxy", traffic.ProxyAuthEnv, proxyAddr)
+			default:
+				log.Printf("[traffic] recording proxy authentication: %s (password from %s: %t)", auth.Mode, traffic.ProxyPasswordEnv, os.Getenv(traffic.ProxyPasswordEnv) != "")
+			}
 			m.reloadRewriteRules() // in place before the proxy accepts a connection
 			m.reloadTamperHooks()  // opt-in behind ARTEX_TAMPER_HOOKS_ENABLED=1
 			if scfg, ok := traffic.SOCKS5ConfigFromEnv(); ok {
@@ -523,7 +533,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 				}
 			}
 			go func() {
-				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
+				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, proxyWithoutCredentials(tr.ProxyAddr()))
 				if err := tr.Start(); err != nil {
 					log.Printf("[traffic] proxy stopped: %v", err)
 				}
@@ -1082,7 +1092,7 @@ func (m *Manager) targetGateEndpoints() []string {
 	if on {
 		out = append(out, searchBackendEndpoints[backend])
 	}
-	return append(out, searchProxy, m.ProxyAddr(), m.GlobalProxy())
+	return append(out, searchProxy, proxyWithoutCredentials(m.ProxyAddr()), m.GlobalProxy())
 }
 
 // UpdateTaskMetadata changes list-only task metadata without interrupting any

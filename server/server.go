@@ -3682,7 +3682,7 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	count, _ := tr.Count() // global total, for the stat card
 	writeJSON(w, 200, map[string]any{
 		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
+		"proxy":     proxyWithoutCredentials(s.m.ProxyAddr()),
 		"count":     count,   // total recorded (unfiltered)
 		"total":     matched, // rows matching the current filter (for pagination)
 		"page":      page,
