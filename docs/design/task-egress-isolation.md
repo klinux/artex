@@ -193,16 +193,49 @@ Additional findings that shape the design:
 - Scope = task or conversation (`db.TargetScopeRef` already has both). Each gets its
   own uid lazily, at the first agent process.
 - Table `exec_identities(uid PK, task_id NULL, conversation_id NULL, state
-  active|draining|free, allocated_at, released_at)`, unique on the scope. The
-  allocation survives restarts because files on disk carry the uid.
-- Release (task deleted/archived, conversation deleted): (1) `RenderTaskRemove`
-  (network closed first); (2) reap: a shim mode `__artex-exec-reap <uid>` drops to the
-  uid and calls `kill(-1, SIGKILL)` until `ESRCH` (kill -1 reaches exactly the
-  processes of that uid, forks included); (3) files: run dirs removed or chowned to
-  `root:root` on archive; (4) state `free` after a quarantine sweep finds no file
-  of the uid under `<data>` and `/tmp`. Pick the least recently freed uid.
-- Archive restore (`task_archive_package.go:246`) chowns to the restored task's new uid.
-- Exhausted range: new runs fail with a clear error; nothing falls back to 10001.
+  active|released|free, allocated_at, released_at, released_epoch)`, unique on the
+  scope. The allocation is persisted: files on the data volume carry the uid.
+
+**Reuse policy (D1): no reuse during the container's lifetime.** A uid's traces
+are not all enumerable. Files can sit in any writable mount (`<data>`, `/tmp`,
+`/var/tmp`, `/dev/shm`, the container's writable layer, `$HOME`-like paths of
+the image); SysV shared memory, semaphores and message queues survive their
+creator; POSIX message queues cannot even be listed without mounting the mqueue
+filesystem, which needs `CAP_SYS_ADMIN`. Proving "nothing of uid N remains" while
+the container runs is therefore not reliable, so it is not attempted:
+
+- Allocation is monotonic within an *epoch*. The epoch is the container's life,
+  identified by the IPC namespace inode (`/proc/self/ns/ipc`) plus the server
+  start time; it changes on every container start. A uid released in the current
+  epoch is never handed out again in it.
+- At a new epoch, `/dev/shm`, `/dev/mqueue`, SysV IPC and all processes are gone
+  (tmpfs and the IPC namespace die with the container). What persists is the data
+  volume and the container's writable layer (`/tmp`, `/var/tmp`, any writable path
+  of the image when the container is restarted, not recreated). A uid released in
+  an earlier epoch becomes `free` only after a sweep of every writable mount listed
+  in `/proc/self/mountinfo` (excluding read-only, `proc`, `sysfs`, `devpts`,
+  `mqueue`, `tmpfs` that start empty) finds no inode owned by the uid or its gid
+  (`find <mnt> -xdev \( -uid N -o -gid N \)`). The sweep runs at start-up before any
+  agent process, in the background for large volumes; until it finishes those uids
+  stay `released`.
+- Recommended compose hardening that makes the sweep small and the guarantee
+  stronger: `tmpfs: [/tmp, /var/tmp]` and, once verified with the tools,
+  `read_only: true` for the root filesystem.
+- Exhaustion (10 000 allocations in one epoch): new runs are refused with "restart
+  ARTEX to recycle executor ids"; nothing falls back to a shared uid.
+
+Release (task stopped for good, deleted or archived; conversation deleted), in
+order: (1) close the network: `RenderTaskRemove`, connection-registry teardown and
+conntrack flush (section 5.7.1); (2) reap: a shim mode `__artex-exec-reap <uid>`
+drops to the uid and calls `kill(-1, SIGKILL)` until `ESRCH` (kill -1 reaches
+exactly that uid's processes, forks included), then verifies no `/proc/<pid>`
+has that real, effective or saved uid; (3) best-effort cleanup, not relied on for
+reuse: remove SysV objects owned by the uid (`/proc/sysvipc/{shm,sem,msg}` +
+`IPC_RMID`), its `/dev/shm` entries and its files in `/tmp` and `/var/tmp`;
+(4) run dirs removed, or re-owned `root:root` on archive; (5) state `released`
+with the current epoch. A task that is merely paused keeps its uid.
+
+- Archive restore (`task_archive_package.go:246`) allocates a new uid and chowns to it.
 
 ### 5.2 Applying the identity per scope
 
@@ -305,8 +338,10 @@ Notes:
 - The filter runs at priority 0, after output DNAT, so it judges the translated
   destination; the DNS NAT runs at -101 to win over Docker's own 127.0.0.11 NAT.
   In resolver mode, DNS is matched on `ct original` (pre-NAT) address and port.
-- No `ct state established accept`: every packet is judged against the current
-  sets, so a revoked pin closes established connections too.
+- No `ct state established accept`: every outgoing packet is judged against the
+  current sets, so after a revocation the next packet of an established direct
+  flow is rejected. That alone leaves the socket open, inbound data arriving and
+  NAT bindings in conntrack; section 5.7.1 adds the teardown.
 - The whole policed range is closed by default: an allocated uid without a chain
   reaches only the local listeners and DNS.
 - The Deny config takes the container's own addresses (all interfaces), the
@@ -375,6 +410,49 @@ Later (optional): allow-by-answer for operator-flagged names (D3).
   owns the token.
 - The pace marker keeps working unchanged (user name of Proxy-Authorization).
 
+#### 5.7.1 Revocation closes existing connections
+
+Removing a set element stops new direct connections, but every proxied flow has an
+upstream socket owned by the server (uid 0), which the firewall never polices: an
+open CONNECT tunnel, an intercepted or passthrough TLS flow, a pooled plain-HTTP
+upstream, a SOCKS5 TCP stream or UDP association, or a transparent flow would keep
+going. A **per-scope connection registry** in the server closes them.
+
+- Entry: `{scope, kind (connect-intercept | connect-passthrough | http | socks-tcp |
+  socks-udp | transparent), target host:port, upstream IPs, pin id or exemption,
+  client conn, upstream conn / UDP relay socket, opened_at}`. Registered when the
+  gate admits the flow (MITM `ServerConnected` / the dial hook of D5, SOCKS5 CONNECT
+  and UDP ASSOCIATE, transparent accept), removed on close. Plain-HTTP upstream
+  connections are never pooled across scopes (pool key includes the scope).
+- Triggers and what they close:
+
+  | Event | Closes |
+  |---|---|
+  | pin revoked | entries of that scope admitted by that pin |
+  | pin superseded with new IPs | entries whose upstream IP is not in the new set |
+  | exemption removed / recon-source removed | entries admitted by it, all scopes |
+  | company scope or asset block rule changed | entries of the scopes it applies to that the gate now refuses (re-check each entry) |
+  | task stopped, paused, deleted, archived; conversation deleted | every entry of the scope |
+  | uid released, isolation turned off | every entry of the scope |
+
+- Close = close the upstream socket and the client socket (the client sees
+  EOF/RST); a SOCKS UDP association closes its control TCP connection and its relay
+  socket. Each close is logged with the event that caused it.
+- Ordering on revocation: DB change → gate caches invalidated (new flows refused) →
+  `RenderTaskUpdate` → registry close → direct-flow teardown. The approval UI
+  reports what was closed.
+
+Direct flows (the agent's own sockets):
+
+- The output chain marks new policed flows: `ct state new ct mark set meta skuid`
+  (rendered by `egressfw` in P3). On revocation, after the set update:
+  `conntrack -D --mark <uid> [-d <ip>]` (netlink in production) drops the entries
+  and their NAT bindings, so no later rule can treat them as established; and the
+  task's sockets to the revoked addresses are destroyed with `SOCK_DESTROY`
+  (`NETLINK_SOCK_DIAG`, what `ss -K` does; needs `CONFIG_INET_DIAG_DESTROY`).
+  Where `SOCK_DESTROY` is unavailable, outgoing packets are already rejected, so
+  the flow is dead from the agent's side; on task stop the reap ends it anyway.
+
 ### 5.8 Shared browser and MCP
 
 - Shared browser: one Chromium at a time, launched as the scope's uid with that
@@ -412,33 +490,50 @@ Later (optional): allow-by-answer for operator-flagged names (D3).
 | Proxy or DNS stub down | connections fail (the uid can reach nothing else). |
 | uid range exhausted | new runs refused; no fallback to a shared uid. |
 | SocketOwner lookup fails | connection refused. |
+| Registry close or conntrack flush fails on a revocation | retry; if still failing, reap the scope's uid and pause the task (no flow outlives a revocation). |
 
-### 5.11 Rollout
+### 5.11 Rollout and rollback
 
-`ARTEX_TASK_ISOLATION=off|audit|on`
+Two pieces of state: the flag `ARTEX_TASK_ISOLATION=off|audit|on` (enforcement)
+and the persisted **layout** (setting `exec_layout = shared|per-task`, which says
+who owns the run directories). The first start with `audit` or `on` migrates the
+layout to `per-task` (section 5.3). After that, `off` only turns enforcement off;
+it keeps the per-task identities, because running every task as 10001 again would
+leave their directories (`root:T 0750`, files `T:T`) unreadable to the agents.
 
-- `off` (default initially): today's behaviour (single executor uid, no table).
-- `audit`: per-task uids, proxy attribution with "would block" logs, ruleset with
-  `Config.Audit` (every reject becomes log+accept). For calibration with the real
-  tools.
-- `on`: enforce. Refuses to start if prerequisites (section 5.10) are missing.
-- After a release in `audit` with clean logs, make `on` the default for new installs.
+| Layout | Flag | Identities | Proxy gating per task | Firewall + DNS stub |
+|---|---|---|---|---|
+| shared | off | uid 10001 (today) | no (today) | none |
+| per-task | off | per-task uids | no (today's gate) | table removed |
+| per-task | audit | per-task uids | log "would block" | `Config.Audit` (log, accept) |
+| per-task | on | per-task uids | enforced | enforced |
 
-## 6. Decisions that need the owner's input
-
-| # | Question | Recommendation |
+| Transition | Allowed | What happens |
 |---|---|---|
-| D1 | uid range and reuse | 20000-29999, gid = uid, quarantine reuse after reap + file sweep. Anything above 65535 breaks rootless/Podman/userns-remap. |
-| D2 | DNS mode | Redirect to an ARTEX stub (logs, rate limits, works with tools' own resolvers). Accept DNS exfiltration as residual risk. |
-| D3 | Name-only / CDN pins for direct tools | Proxy only in v1; firewall sets hold approved IPs only. Optional later: allow-by-DNS-answer for names an operator flags, scoped to the task and bounded by TTL. Do not copy egress-guard's "any subdomain of a scope suffix". |
-| D4 | Unlisted direct TCP: reject or redirect to the transparent listener | v1 reject. Phase 5: redirect policed-uid TCP that matches no set to the transparent listener (IPv4), which gates per task and *raises an approval* instead of a bare error, and records raw traffic. |
-| D5 | Upstream dial hook in go-mitmproxy | Vendor a small patch (`replace` directive, ~20 lines: a `DialContext` option used by `getUpstreamConn`) and offer it upstream. Alternative: chain the MITM to ARTEX's own SOCKS5 with the scope carried in-process. |
-| D6 | Third-party recon sources (subfinder/bbot passive APIs, crt.sh, ...) for task traffic | An operator-edited "recon sources" exemption list applied by the proxy to task connections (seeded empty; examples in docs), instead of per-task approvals for every API. |
-| D7 | Derived exemptions (LLM gateways, search) for task-attributed proxy traffic | Do not honour: agents' shells have no reason to call the LLM API; it is an exfiltration and cost channel. |
-| D8 | Capture off | With isolation on, agents always get a local ARTEX proxy (a non-recording mode of the MITM listener); only the server talks to the global proxy. |
-| D9 | Chat sessions | One uid per conversation (same machinery); not one shared chat uid. |
-| D10 | Shared browser across tasks | Keep one instance that switches uid with the scope (today's lease model). Per-task browsers only if concurrency demands it. |
-| D11 | egress-guard | Keep as an optional outer layer (it also covers the server's own traffic); update its README to point at this mechanism as the primary control. |
+| shared/off → audit or on | yes | one-time layout migration, then the new mode |
+| per-task: off ↔ audit ↔ on | yes, at restart | enforcement changes only; nothing is re-owned |
+| per-task → shared | only via `artex isolation revert-layout` | requires no running task; reaps all task uids, re-owns run dirs, spill, homes and profiles to the 10001 layout (`shareRunDirs`, `execpriv_unix.go:466`), clears `exec_identities`, sets `exec_layout=shared`; refuses while the flag is not `off` |
+| per-task + older binary | no | an older binary does not know the layout: run `revert-layout` before a downgrade; the new binary records the layout version so the refusal is explicit |
+
+`on` refuses to start if the prerequisites in section 5.10 are missing. After a
+release in `audit` with clean logs, `on` becomes the default for new installs
+(fresh installs start directly in `per-task`).
+
+## 6. Decisions (owner review, PR #13)
+
+| # | Decision | Status |
+|---|---|---|
+| D1 | uid range 20000-29999 (fits a 16-bit userns map), gid = uid, persisted per scope | **Approved with correction**: no reuse within a container's lifetime; reuse in a later epoch only after the writable-mount sweep (section 5.1). |
+| D2 | DNS: redirect every port-53 packet of task uids to an ARTEX stub; DNS exfiltration accepted as residual risk | Approved |
+| D3 | Name-only / CDN pins: proxy only; firewall sets hold approved IPs only; no "any subdomain of a scope suffix" | Approved (allow-by-answer for operator-flagged names stays optional, P5) |
+| D4 | Unlisted direct TCP: reject in v1; redirect to the transparent listener later | Approved |
+| D5 | Vendored go-mitmproxy patch with an upstream `DialContext` hook (`replace` directive), offered upstream | Approved |
+| D6 | "Recon sources" list for passive-recon APIs on task traffic | **Approved with conditions**: proxy only, never added to the direct firewall; initially empty; exact host + port entries only, no wildcards or suffixes; every change logged with approver, time and before/after (as `target_gate_exemption_log`, `db/target_pins.go:509`); removal closes admitted flows (5.7.1). |
+| D7 | Derived exemptions (LLM gateways, search) not honoured for task-attributed proxy traffic | Approved |
+| D8 | With isolation on, agents always get a local ARTEX proxy, also with capture off; only the server uses the global proxy | Approved |
+| D9 | One uid per conversation | Approved |
+| D10 | One shared browser that switches uid with the scope | Approved |
+| D11 | egress-guard kept as an optional outer layer; README updated | Approved |
 
 ## 7. Test plan
 
@@ -459,8 +554,28 @@ task, remove (twice) closes; DNS redirect catches every port-53 destination;
 audit mode accepts.
 
 To add during implementation:
-- netns: established TCP connection is cut when its pin is revoked; IPv6 DNS;
-  CDP-port refresh with `RenderLocal`; watchdog detects a deleted table.
+- netns: an established direct TCP flow of a task stops on revocation (next
+  outgoing packet rejected, the socket destroyed by `SOCK_DESTROY`, its conntrack
+  entry gone by mark); a DNS-redirect NAT binding is dropped; IPv6 DNS; CDP-port
+  refresh with `RenderLocal`; watchdog detects a deleted table.
+- Connection registry (one test per path, each with a live transfer when the pin
+  is revoked, and again for task stop): CONNECT intercepted TLS, CONNECT
+  passthrough, plain HTTP with a pooled upstream (and no reuse across scopes),
+  SOCKS5 TCP, SOCKS5 UDP association (control and relay both closed), transparent
+  flow. Assert the client sees EOF/RST within a bound, the upstream socket is
+  closed, and an unrelated scope's flow to the same host stays open. Pin
+  superseded with new IPs closes only flows to dropped IPs; removing a recon
+  source closes its flows in every scope.
+- Lifecycle: reap kills a fork bomb of one uid only and verification finds no
+  process; a released uid is never re-allocated in the same epoch (also after
+  many allocations); after a simulated new epoch, a uid with a file left in a
+  writable mount (`/var/tmp`, the writable layer, the data volume) stays
+  `released` and one with none becomes `free`; best-effort cleanup removes the
+  uid's SysV shm/sem/msg and `/dev/shm` entries; exhaustion refuses new runs.
+- Rollback: shared → on migrates; on → off keeps identities and agents still
+  read their run dirs; off → on restores enforcement without re-owning;
+  `revert-layout` refuses while a task runs or the flag is not off, and afterwards
+  `off` behaves exactly like today (existing isolation tests pass).
 - Root tests (`*_root_linux_test.go`, existing pattern): per-task uid applied by the
   bash shim, drop shim, custom tool, MCP, browser; file tools refuse another
   task's run dir; `kill`/`ptrace`/`/proc/<pid>/environ` of another task's process
@@ -495,13 +610,18 @@ without flags; entries marked *verify* are expectations to confirm, not facts.
 
 ## 8. Phased implementation plan
 
+Proxy attribution needs per-task uids (with every task on 10001, `SocketOwner`
+cannot tell scopes apart), so identity comes first. Each phase ships behind the
+flag; with layout `shared` and flag `off` nothing changes.
+
 | Phase | Content | Effort |
 |---|---|---|
 | P0 | This document and the `egressfw` prototype | done |
-| P1 | Proxy task attribution and per-task gating: sock_diag `SocketOwner`, uid→scope registry (with the single uid for now = "unknown task": refuse or keep today's behaviour behind the flag), MITM addon + go-mitmproxy dial hook (D5), SOCKS5/transparent scope in ctx, CDP proxy owner check, platform 403 codes. Useful on its own: closes problem 3. | 5-7 days |
-| P2 | Per-task uids: allocator table and lifecycle (allocate, reap, quarantine), identity in ctx for bash/custom tools/MCP/browser/file tools, layout and migration, per-task home/tmp/spill/scripts, umask, archive restore, self-test extension, root tests. | 8-12 days |
-| P3 | Firewall wiring: `egressfw` behind `ARTEX_TASK_ISOLATION`, start-up ordering and fail-closed checks, pin/scope feeder and reconciliation, own-address/DB deny, DNS stub, `RenderLocal` for the CDP port, watchdog, compose `NET_ADMIN`, docs. | 6-8 days |
-| P4 | Real-tools matrix in the image (CI job with a lab target), skill/tool wrapper updates (explicit proxy flags), audit-mode release, calibration, flip default. | 4-5 days |
+| P1 | Identity and filesystem foundation: `exec_identities` with epochs and monotonic allocation, identity in ctx for bash/custom tools/MCP/browser/file tools, per-task layout and migration, home/tmp/spill/scripts, umask, archive restore; release: reap + verification, best-effort IPC/shm/tmp cleanup, start-up writable-mount sweep; `exec_layout` state, flag transitions and `revert-layout`; self-test extension; root tests. Slice: `SocketOwner` logging (audit only) to validate attribution early. | 12-15 days |
+| P2 | Proxy attribution and per-task gating: sock_diag `SocketOwner`, uid→scope registry, MITM addon + go-mitmproxy dial hook (D5), SOCKS5/transparent scope in ctx, CDP proxy owner check, platform 403 codes, D7/D8, recon-sources list (D6) with audit log; per-scope connection registry and teardown on every trigger, tests per path. | 9-11 days |
+| P3 | Firewall and DNS: `egressfw` wired behind the flag, start-up ordering and fail-closed checks, pin/scope feeder and reconciliation, own-address/DB deny, ct mark + conntrack flush + `SOCK_DESTROY` on revocation, DNS stub, `RenderLocal` for the CDP port, watchdog, compose `NET_ADMIN`, docs. | 7-9 days |
+| P4 | Rollout: real-tools matrix in the image (CI with a lab target), skill/tool wrapper updates (explicit proxy flags), audit-mode release and calibration, rollback drill (shared→on→off→on, `revert-layout`), flip the default. | 5-6 days |
 | P5 (optional) | Redirect unlisted TCP to the transparent listener (D4), allow-by-DNS-answer (D3), google/nftables netlink backend, IPv6 for the transparent listener. | 5-8 days |
 
-Total for P1-P4: roughly 23-32 engineer-days.
+Total for P1-P4: roughly 33-41 engineer-days (was 23-32; the difference is tunnel
+teardown, uid release/sweep and rollback).
