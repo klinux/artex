@@ -63,8 +63,8 @@ type TaskIsolationOptions struct {
 	Mode     string // ARTEX_TASK_ISOLATION
 	UIDRange string // ARTEX_TASK_UID_RANGE
 	Priv     ExecPrivilege
-	// Sweeper decides whether a uid released in an earlier epoch may be reused;
-	// nil is execid.NotCleanSweeper (never).
+	// Sweeper, when set, sweeps the uids released in earlier epochs during the
+	// resolution (tests). nil leaves the sweep to StartIdentityMaintenance.
 	Sweeper execid.Sweeper
 	// Epoch overrides execid.CurrentEpoch (tests).
 	Epoch execid.Epoch
@@ -72,8 +72,9 @@ type TaskIsolationOptions struct {
 
 // ResolveTaskIsolation reads the flag and the persisted layout, applies the
 // transition rules of design 5.11, and, when identities are on, validates the
-// uid range against the legacy executor ids and the stored allocations and runs
-// the start-up sweep bookkeeping. Every error means the server must not start.
+// uid range against the legacy executor ids and the stored allocations, and
+// quarantines the releases a previous server left unfinished. Every error means
+// the server must not start.
 //
 // With the flag off and the shared layout it only reads the layout setting.
 func ResolveTaskIsolation(ctx context.Context, pg *pgdb.DB, o TaskIsolationOptions) (TaskIsolation, error) {
@@ -118,12 +119,22 @@ func ResolveTaskIsolation(ctx context.Context, pg *pgdb.DB, o TaskIsolationOptio
 	if len(outside) > 0 {
 		return TaskIsolation{}, fmt.Errorf("task isolation: %d active executor uid(s) lie outside %s=%s (first %d); a range must keep every uid already handed out", len(outside), execid.EnvUIDRange, iso.Range, outside[0])
 	}
-	sweeper := o.Sweeper
-	if sweeper == nil {
-		sweeper = execid.NotCleanSweeper{}
+	// A draining row is a release the previous server did not finish: none runs
+	// before this start completes, so it is quarantined and retried
+	// (RunIdentityMaintenance) like any other failed release.
+	stale, err := pg.QuarantineStaleDrainingIdentities(ctx, "the server stopped before the release finished")
+	if err != nil {
+		return TaskIsolation{}, fmt.Errorf("quarantine unfinished exec identity releases: %w", err)
 	}
-	if err := sweepReleasedIdentities(ctx, pg, iso.Epoch, sweeper); err != nil {
-		return TaskIsolation{}, err
+	if len(stale) > 0 {
+		log.Printf("[isolation] %d executor uid release(s) unfinished by the previous server quarantined, retried after the layout: %v", len(stale), stale)
+	}
+	// The sweep of uids released in earlier epochs runs in the background after
+	// the layout (StartIdentityMaintenance); o.Sweeper runs it here (tests).
+	if o.Sweeper != nil {
+		if err := sweepReleasedIdentities(ctx, pg, iso.Epoch, o.Sweeper); err != nil {
+			return TaskIsolation{}, err
+		}
 	}
 	return iso, nil
 }
@@ -167,21 +178,82 @@ func sweepReleasedIdentities(ctx context.Context, pg *pgdb.DB, epoch execid.Epoc
 type taskIdentities struct {
 	iso TaskIsolation
 	pg  *pgdb.DB
-	// cache holds active uids only; releaseScopeIdentity deletes a released
-	// scope's entry.
-	cache sync.Map // pgdb.TargetScopeRef -> execid.Identity
+	// mu guards cache and releasing.
+	mu sync.Mutex
+	// cache holds active uids only. A scope leaves it when its release begins.
+	cache map[pgdb.TargetScopeRef]execid.Identity
+	// releasing holds the scopes whose release runs in this process (design
+	// 5.1, "P1c status"), with its reason: no lookup or allocation hands them a
+	// uid, also before the database row is draining and for a scope without a
+	// row.
+	releasing map[pgdb.TargetScopeRef]string
 	// layout is the per-task layout, set by ApplyTaskLayout; nil with the shared
 	// layout (identities are then only recorded).
 	layout *taskLayout
 	// adopting holds the scopes whose fresh uid still has to take over the
 	// scope's directories (a failed adoption is retried at the next lookup).
 	adopting sync.Map // pgdb.TargetScopeRef -> struct{}
+	// releases counts the release pipelines running in the background.
+	releases sync.WaitGroup
+	// release holds the platform steps of a release and the start-up sweep
+	// (tests replace parts of it).
+	release releaseSteps
+}
+
+// cached returns the scope's cached active uid; refused is set (with the reason)
+// while the scope's release runs.
+func (r *taskIdentities) cached(scope pgdb.TargetScopeRef) (id execid.Identity, ok bool, refused string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if why, busy := r.releasing[scope]; busy {
+		return execid.Identity{}, false, why
+	}
+	id, ok = r.cache[scope]
+	return id, ok, ""
+}
+
+// remember caches an active uid read from the database, unless the scope's
+// release began meanwhile (then the uid must not be used: ok=false).
+func (r *taskIdentities) remember(scope pgdb.TargetScopeRef, id execid.Identity) (refused string, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if why, busy := r.releasing[scope]; busy {
+		return why, false
+	}
+	if r.cache == nil {
+		r.cache = map[pgdb.TargetScopeRef]execid.Identity{}
+	}
+	r.cache[scope] = id
+	return "", true
+}
+
+// startReleasing marks the scope's release as running in this process and drops
+// its cached uid. It fails when a release of the scope already runs here.
+func (r *taskIdentities) startReleasing(scope pgdb.TargetScopeRef, why string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if prev, busy := r.releasing[scope]; busy {
+		return fmt.Errorf("%s: %w (%s)", scopeLabel(scope), pgdb.ErrExecIdentityDraining, prev)
+	}
+	if r.releasing == nil {
+		r.releasing = map[pgdb.TargetScopeRef]string{}
+	}
+	r.releasing[scope] = why
+	delete(r.cache, scope)
+	return nil
+}
+
+func (r *taskIdentities) stopReleasing(scope pgdb.TargetScopeRef) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.releasing, scope)
+	delete(r.cache, scope)
 }
 
 // SetTaskIsolation installs the start-up result of ResolveTaskIsolation. It must
 // run before any task or conversation starts. Without it identities are off.
 func (m *Manager) SetTaskIsolation(iso TaskIsolation) {
-	m.identities = &taskIdentities{iso: iso, pg: m.pg}
+	m.identities = &taskIdentities{iso: iso, pg: m.pg, release: defaultReleaseSteps()}
 }
 
 // TaskIsolation returns the start-up state; the zero value means off/shared.
@@ -209,8 +281,8 @@ func (m *Manager) TaskIdentity(scope pgdb.TargetScopeRef) (execid.Identity, bool
 	if r == nil || !r.iso.Identities {
 		return execid.Identity{}, false
 	}
-	if id, ok := r.cache.Load(scope); ok {
-		return id.(execid.Identity), true
+	if id, ok, refused := r.cached(scope); ok || refused != "" {
+		return id, ok
 	}
 	uid, ok, err := r.pg.ExecIdentityForScope(context.Background(), scope)
 	if err != nil {
@@ -221,7 +293,9 @@ func (m *Manager) TaskIdentity(scope pgdb.TargetScopeRef) (execid.Identity, bool
 		return execid.Identity{}, false
 	}
 	id := execid.IdentityFor(uid)
-	r.cache.Store(scope, id)
+	if _, ok := r.remember(scope, id); !ok {
+		return execid.Identity{}, false
+	}
 	return id, true
 }
 
@@ -234,8 +308,10 @@ func (m *Manager) EnsureTaskIdentity(ctx context.Context, scope pgdb.TargetScope
 	if r == nil || !r.iso.Identities {
 		return execid.Identity{}, false, nil
 	}
-	if id, ok := r.cache.Load(scope); ok {
-		return id.(execid.Identity), true, nil
+	if id, ok, refused := r.cached(scope); ok {
+		return id, true, nil
+	} else if refused != "" {
+		return execid.Identity{}, false, fmt.Errorf("%s cannot start: %w (%s)", scopeLabel(scope), pgdb.ErrExecIdentityDraining, refused)
 	}
 	uid, fresh, err := r.pg.AllocateExecIdentity(ctx, scope, r.iso.Range.Low, r.iso.Range.High, string(r.iso.Epoch))
 	if err == nil && r.layout != nil {
@@ -259,10 +335,18 @@ func (m *Manager) EnsureTaskIdentity(ctx context.Context, scope pgdb.TargetScope
 		if errors.Is(err, pgdb.ErrExecIdentityNoScope) {
 			return execid.Identity{}, false, fmt.Errorf("%s cannot start: %w", scopeLabel(scope), err)
 		}
+		// A scope whose uid is being released or is quarantined is refused: it
+		// gets neither that uid nor a new one until the release completes.
+		if errors.Is(err, pgdb.ErrExecIdentityDraining) || errors.Is(err, pgdb.ErrExecIdentityQuarantined) {
+			return execid.Identity{}, false, fmt.Errorf("%s cannot start: %w", scopeLabel(scope), err)
+		}
 		return execid.Identity{}, false, fmt.Errorf("%s cannot start: allocate an executor uid: %w", scopeLabel(scope), err)
 	}
 	id := execid.IdentityFor(uid)
-	r.cache.Store(scope, id)
+	if refused, ok := r.remember(scope, id); !ok {
+		// The release began after the allocation; it drains this uid.
+		return execid.Identity{}, false, fmt.Errorf("%s cannot start: %w (%s)", scopeLabel(scope), pgdb.ErrExecIdentityDraining, refused)
+	}
 	if fresh {
 		log.Printf("[isolation] %s: executor uid %d allocated (mode %s, epoch %s)", scopeLabel(scope), uid, r.iso.Mode, r.iso.Epoch)
 	}

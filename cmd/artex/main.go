@@ -303,6 +303,11 @@ func run() int {
 		slog.Info("[isolation] per-task self-test passed: a task uid cannot reach the server's secrets nor another task's files and processes")
 	}
 
+	// Executor uids (design 5.1, P1c): retry the releases left quarantined and
+	// sweep the uids released in earlier epochs, in the background (the sweep
+	// walks every writable mount; none of those uids is allocatable meanwhile).
+	server.StartIdentityMaintenance(ctx, mgr)
+
 	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir, server.WithSecretScrub(), server.WithTrustedProxies(trusted), server.WithExecPrivilege(priv), server.WithIsolationStatus(isolation), server.WithSharedBrowser(*sharedBrowser), server.WithSharedBrowserLockTimeout(*sharedBrowserLockTimeout))
 	// ReadTimeout bounds how long the request headers and body may take to arrive.
 	// It does not limit how long a handler runs, so an event stream stays open.

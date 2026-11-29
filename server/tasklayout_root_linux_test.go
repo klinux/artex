@@ -38,8 +38,9 @@ type perTaskFixture struct {
 	s                *Server
 	priv             ExecPrivilege
 	data, keyDir     string
-	taskA, taskB     int64 // open tasks: A had a uid recorded before the migration
-	taskC            int64 // a closed task
+	tmp              string // TMPDIR, the walk root of the release sweep
+	taskA, taskB     int64  // open tasks: A had a uid recorded before the migration
+	taskC            int64  // a closed task
 	fileA, spillA    string
 	epoch            execid.Epoch
 	isoOpts          TaskIsolationOptions
@@ -67,6 +68,10 @@ func newPerTaskFixture(t *testing.T) *perTaskFixture {
 		t.Fatal(err)
 	}
 	t.Setenv("TMPDIR", tmp)
+	// The release sweeps "every writable mount": here the test's own tree.
+	oldWalk := sweepWalk
+	sweepWalk = func() (execid.Walk, error) { return execid.Walk{Roots: []string{tmp}}, nil }
+	t.Cleanup(func() { sweepWalk = oldWalk })
 	data := filepath.Join(tmp, "data")
 	keyDir := filepath.Join(tmp, "keys")
 	for _, d := range []string{data, keyDir} {
@@ -109,7 +114,7 @@ func newPerTaskFixture(t *testing.T) *perTaskFixture {
 		clean()
 		m.Close()
 	})
-	f := &perTaskFixture{t: t, m: m, priv: priv, data: data, keyDir: keyDir, epoch: "pertask-epoch"}
+	f := &perTaskFixture{t: t, m: m, priv: priv, data: data, keyDir: keyDir, tmp: tmp, epoch: "pertask-epoch"}
 	f.s = &Server{m: m, execPriv: priv, ctx: context.Background()}
 	f.isoOpts = TaskIsolationOptions{Mode: "audit", UIDRange: perTaskTestRange, Priv: priv, Epoch: f.epoch}
 	var ids [3]int64
@@ -697,7 +702,7 @@ func TestPerTaskUnverifiedReapKeepsUIDAsRoot(t *testing.T) {
 	uidA := f.uid(f.taskA)
 	withProc(t, fakeProc{names: []string{"20"}, errs: map[string]error{"20": syscall.EACCES}})
 	scope := db.TargetScopeRef{TaskID: f.taskA}
-	if err := f.m.releaseScopeIdentity(context.Background(), scope); err == nil || !strings.Contains(err.Error(), "verify the reap") {
+	if err := f.m.releaseScopeIdentity(context.Background(), scope, "test", nil); err == nil || !strings.Contains(err.Error(), "verify the reap") {
 		t.Fatalf("release with an unreadable /proc: %v", err)
 	}
 	if r, ok, err := f.m.pg.ExecIdentityByUID(context.Background(), uidA); err != nil || !ok || r.State != db.ExecIdentityQuarantined || r.TaskID != f.taskA || !strings.Contains(r.Reason, "verify the reap") {

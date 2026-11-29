@@ -716,6 +716,9 @@ func RunExecShimIfRequested(argv []string) {
 	if len(argv) >= 2 && argv[1] == execReapArg {
 		runReapShim(argv[2:])
 	}
+	if len(argv) >= 2 && argv[1] == execIPCRemoveArg {
+		runIPCRemoveShim(argv[2:])
+	}
 }
 
 func runBashShim(argv []string) {
