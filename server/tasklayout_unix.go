@@ -678,11 +678,17 @@ func (l *taskLayout) apply(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read exec identities: %w", err)
 	}
+	// A scope whose uid is draining or quarantined gets no uid here (the
+	// allocation refuses it) and its directories become root-only, as the end
+	// of its release leaves them; the release is retried after the layout.
+	held := map[pgdb.TargetScopeRef]bool{}
 	for _, r := range rows {
-		if r.State != pgdb.ExecIdentityActive {
-			continue
+		switch r.State {
+		case pgdb.ExecIdentityActive:
+			owner[r.Scope()] = execid.IdentityFor(r.UID)
+		case pgdb.ExecIdentityDraining, pgdb.ExecIdentityQuarantined:
+			held[r.Scope()] = true
 		}
-		owner[pgdb.TargetScopeRef{TaskID: r.TaskID, ConversationID: r.ConversationID}] = execid.IdentityFor(r.UID)
 	}
 	tasks, err := pg.ListTasks()
 	if err != nil {
@@ -690,7 +696,7 @@ func (l *taskLayout) apply(ctx context.Context) error {
 	}
 	for _, t := range tasks {
 		scope := pgdb.TargetScopeRef{TaskID: t.ID}
-		if _, ok := owner[scope]; ok || !openTask(t) {
+		if _, ok := owner[scope]; ok || held[scope] || !openTask(t) {
 			continue
 		}
 		id, ok, err := l.m.EnsureTaskIdentity(ctx, scope)
@@ -1054,18 +1060,43 @@ func procStatusUID(data []byte, pid int, uid uint32) (bool, error) {
 	return match, nil
 }
 
+// refuseUnfinishedReleases fails revert-layout while any uid is draining or
+// quarantined, listing them: the rollback would leave their releases unfinished
+// with no per-task server to finish them.
+func refuseUnfinishedReleases(rows []pgdb.ExecIdentity) error {
+	var list []string
+	for _, r := range rows {
+		if r.State != pgdb.ExecIdentityDraining && r.State != pgdb.ExecIdentityQuarantined {
+			continue
+		}
+		item := fmt.Sprintf("uid %d of %s (%s", r.UID, scopeLabel(pgdb.TargetScopeRef{TaskID: r.TaskID, ConversationID: r.ConversationID}), r.State)
+		if r.Reason != "" {
+			item += ": " + r.Reason
+		}
+		list = append(list, item+")")
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	return fmt.Errorf("revert-layout: %d executor uid release(s) are unfinished: %s. Finish them first with the per-task layout: start the server (its start-up retries every quarantined uid), fix each cause and retry it with POST /api/isolation/identities/<uid>/retry until GET /api/isolation/identities shows none draining or quarantined, then stop every server and run revert-layout again", len(list), strings.Join(list, "; "))
+}
+
 // RevertTaskLayout is `artex isolation revert-layout` (design 5.11): from the
 // per-task layout back to the shared one, for a rollback or before a downgrade to
 // a binary that does not know exec_layout. It refuses unless the flag is off and
-// no task is running (execid.CheckRevertLayout). It then reaps every active task
-// uid, gives every scope's directories to the untasked executor in the shared
+// no task is running (execid.CheckRevertLayout), and while any uid is draining or
+// quarantined: such a release is unfinished (its processes, IPC objects or files
+// may still be there), and only a server with the per-task layout can finish it
+// (its start-up retries them, or POST /api/isolation/identities/<uid>/retry). It
+// then reaps every active task uid, gives every scope's directories to the untasked executor in the shared
 // layout (shareRunDirs), removes the per-uid homes, temp and script directories,
 // records exec_layout = shared, and marks every active uid released. Each step is
 // idempotent and the layout is recorded only after the files are converted, so an
 // interrupted run is simply run again.
 //
 // It holds the instance lock exclusively for its whole run, so it refuses to run
-// while a server holds the lock (every server does, shared, for its lifetime).
+// while a server holds the lock (every server does for its lifetime: shared
+// with the shared layout and isolation off, exclusively otherwise).
 //
 // Deviation from the design, recorded there: the exec_identities rows are marked
 // released instead of deleted, so the uids keep the no-reuse guarantee of 5.1.
@@ -1110,6 +1141,9 @@ func RevertTaskLayout(ctx context.Context, pg *pgdb.DB, mode execid.Mode, priv E
 	}
 	rows, err := pg.ExecIdentities(ctx)
 	if err != nil {
+		return err
+	}
+	if err := refuseUnfinishedReleases(rows); err != nil {
 		return err
 	}
 	for _, r := range rows {

@@ -38,8 +38,9 @@ type perTaskFixture struct {
 	s                *Server
 	priv             ExecPrivilege
 	data, keyDir     string
-	taskA, taskB     int64 // open tasks: A had a uid recorded before the migration
-	taskC            int64 // a closed task
+	tmp              string // TMPDIR, the walk root of the release sweep
+	taskA, taskB     int64  // open tasks: A had a uid recorded before the migration
+	taskC            int64  // a closed task
 	fileA, spillA    string
 	epoch            execid.Epoch
 	isoOpts          TaskIsolationOptions
@@ -67,6 +68,15 @@ func newPerTaskFixture(t *testing.T) *perTaskFixture {
 		t.Fatal(err)
 	}
 	t.Setenv("TMPDIR", tmp)
+	// The release sweeps "every writable mount": here the test's own tree.
+	oldWalk := sweepWalk
+	sweepWalk = func() (execid.Walk, error) { return execid.Walk{Roots: []string{tmp}}, nil }
+	t.Cleanup(func() { sweepWalk = oldWalk })
+	// No disposable root unless a test names its own (releaseRoots): the
+	// fixture's tree is itself under the real /tmp.
+	oldDisposable := sweepDisposable
+	sweepDisposable = func() (execid.Disposable, error) { return execid.Disposable{}, nil }
+	t.Cleanup(func() { sweepDisposable = oldDisposable })
 	data := filepath.Join(tmp, "data")
 	keyDir := filepath.Join(tmp, "keys")
 	for _, d := range []string{data, keyDir} {
@@ -109,7 +119,7 @@ func newPerTaskFixture(t *testing.T) *perTaskFixture {
 		clean()
 		m.Close()
 	})
-	f := &perTaskFixture{t: t, m: m, priv: priv, data: data, keyDir: keyDir, epoch: "pertask-epoch"}
+	f := &perTaskFixture{t: t, m: m, priv: priv, data: data, keyDir: keyDir, tmp: tmp, epoch: "pertask-epoch"}
 	f.s = &Server{m: m, execPriv: priv, ctx: context.Background()}
 	f.isoOpts = TaskIsolationOptions{Mode: "audit", UIDRange: perTaskTestRange, Priv: priv, Epoch: f.epoch}
 	var ids [3]int64
@@ -690,18 +700,18 @@ func TestPerTaskReapKillsOnlyOneUIDAsRoot(t *testing.T) {
 
 // TestPerTaskUnverifiedReapKeepsUIDAsRoot: when /proc cannot be read after the
 // reap (here: permission denied on a status), the reap is not verified, so the
-// release fails and the uid stays active.
+// release fails and the uid is quarantined, still bound to its task.
 func TestPerTaskUnverifiedReapKeepsUIDAsRoot(t *testing.T) {
 	f := newPerTaskFixture(t)
 	f.start()
 	uidA := f.uid(f.taskA)
 	withProc(t, fakeProc{names: []string{"20"}, errs: map[string]error{"20": syscall.EACCES}})
 	scope := db.TargetScopeRef{TaskID: f.taskA}
-	if err := f.m.releaseScopeIdentity(context.Background(), scope); err == nil || !strings.Contains(err.Error(), "verify the reap") {
+	if err := f.m.releaseScopeIdentity(context.Background(), scope, "test", nil); err == nil || !strings.Contains(err.Error(), "verify the reap") {
 		t.Fatalf("release with an unreadable /proc: %v", err)
 	}
-	if uid, ok, err := f.m.pg.ExecIdentityForScope(context.Background(), scope); err != nil || !ok || uid != uidA {
-		t.Fatalf("uid after an unverified reap: %d %v %v, want %d still active", uid, ok, err, uidA)
+	if r, ok, err := f.m.pg.ExecIdentityByUID(context.Background(), uidA); err != nil || !ok || r.State != db.ExecIdentityQuarantined || r.TaskID != f.taskA || !strings.Contains(r.Reason, "verify the reap") {
+		t.Fatalf("uid after an unverified reap: %+v %v %v, want %d quarantined", r, ok, err, uidA)
 	}
 }
 
@@ -732,6 +742,30 @@ func TestPerTaskRevertLayoutAsRoot(t *testing.T) {
 		t.Fatalf("layout changed by a refused revert: %+v", s)
 	}
 	if err := server.Release(); err != nil {
+		t.Fatal(err)
+	}
+	// An unfinished release (draining or quarantined) refuses the revert, which
+	// lists the uids and points to the retry; nothing changes.
+	stale := uidA + 50
+	if _, err := f.m.pg.Exec(`INSERT INTO exec_identities(uid,task_id,state,allocated_epoch,quarantined_at,state_reason) VALUES ($1,987654,'quarantined',$2,now(),'files: 1 inode(s) left')`, int64(stale), string(f.epoch)); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{db.ExecIdentityQuarantined, db.ExecIdentityDraining} {
+		if _, err := f.m.pg.Exec(`UPDATE exec_identities SET state=$1, draining_at=now() WHERE uid=$2`, state, int64(stale)); err != nil {
+			t.Fatal(err)
+		}
+		err := RevertTaskLayout(context.Background(), f.m.pg, execid.ModeOff, f.priv, f.data)
+		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("uid %d of task 987654 (%s", stale, state)) || !strings.Contains(err.Error(), "/api/isolation/identities/<uid>/retry") {
+			t.Fatalf("revert with a %s uid: %v", state, err)
+		}
+		if s, _ := f.m.pg.ExecLayout(); s.Layout != string(execid.LayoutPerTask) {
+			t.Fatalf("layout changed by a revert refused for a %s uid: %+v", state, s)
+		}
+		if row := identityRow(t, f.m, uidA); row.State != db.ExecIdentityActive {
+			t.Fatalf("uid A changed by a refused revert: %+v", row)
+		}
+	}
+	if _, err := f.m.pg.Exec(`UPDATE exec_identities SET state='released', released_epoch=$2 WHERE uid=$1`, int64(stale), string(f.epoch)); err != nil {
 		t.Fatal(err)
 	}
 	if err := RevertTaskLayout(context.Background(), f.m.pg, execid.ModeOff, f.priv, f.data); err != nil {

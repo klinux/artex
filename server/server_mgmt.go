@@ -248,10 +248,25 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "task is being deleted")
 		return
 	}
+	n, _ := strconv.ParseInt(id, 10, 64)
 	deleted := false
 	defer func() {
 		if !deleted {
 			s.abortTaskDelete(id)
+		}
+	}()
+	// Under task isolation the task's executor uid is marked draining before
+	// anything is torn down (design 5.1, "P1c status"): from here on the task
+	// cannot get a uid, so nothing new of it can start.
+	rel, err := s.m.beginScopeRelease(r.Context(), db.TargetScopeRef{TaskID: n}, "task deleted")
+	if err != nil {
+		writeErr(w, http.StatusConflict, "task deletion cancelled: "+err.Error())
+		return
+	}
+	released := false
+	defer func() {
+		if !released {
+			rel.abort(errors.New("the task delete was cancelled before the task's agents stopped"))
 		}
 	}()
 
@@ -269,7 +284,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
-	result, err := s.m.DeleteTask(id, opts)
+	result, err := s.m.deleteTask(id, n, opts)
 	if err != nil {
 		var committed *taskDeleteCommittedError
 		if errors.As(err, &committed) {
@@ -280,6 +295,8 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 			delete(s.taskAgents, id)
 			s.taskAgentMu.Unlock()
 			deleted = true
+			released = true
+			rel.finishAsync()
 			writeCommittedTaskDelete(w, result, err)
 			return
 		}
@@ -294,6 +311,10 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	delete(s.taskAgents, id)
 	s.taskAgentMu.Unlock()
 	deleted = true
+	// The task's work is joined: reap, clean and release its uid (background:
+	// the file sweep walks every writable mount; the uid stays draining).
+	released = true
+	rel.finishAsync()
 	writeJSON(w, 200, result)
 }
 

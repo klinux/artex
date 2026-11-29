@@ -165,6 +165,18 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 			s.abortTaskDelete(taskID)
 		}
 	}()
+	// Under task isolation the task's executor uid is marked draining before
+	// anything is torn down (design 5.1, "P1c status"). An archive that fails
+	// from here on leaves the uid quarantined; a retried archive takes it over.
+	rel, err := s.m.beginScopeRelease(s.ctx, pgdb.TargetScopeRef{TaskID: job.TaskID}, "task archived")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if !committed {
+			rel.abort(fmt.Errorf("the archive failed: %v", runErr))
+		}
+	}()
 	s.cancelTaskChat(taskID, agent.AbortTaskDeleted)
 	drainCtx, cancel := context.WithTimeout(s.ctx, taskDeleteDrainTimeout)
 	defer cancel()
@@ -297,8 +309,13 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	delete(s.taskAgents, taskID)
 	s.taskAgentMu.Unlock()
 	s.m.forgetTask(taskID, job.TaskID)
-	// Archived: the task's uid is reaped and released; a restore gets a new one.
-	s.m.releaseScopeIdentityLogged(pgdb.TargetScopeRef{TaskID: job.TaskID})
+	// Archived and joined: the task's uid is reaped, cleaned and released; a
+	// restore gets a new one. A failure leaves it quarantined (logged and in the
+	// archive's warnings); the archive itself is complete.
+	if err := rel.finish(s.ctx); err != nil {
+		log.Printf("[task-archive] task %s: %v", taskID, err)
+		_ = s.m.pg.AppendTaskArchiveWarning(job.ID, err.Error())
+	}
 	return nil
 }
 

@@ -1717,19 +1717,43 @@ func (m *Manager) extractLessons(taskID int64) {
 // task's asset rows. Files are staged before the database operation; traffic is
 // staged while PostgreSQL excludes asset/anchor writers. Both are restored on a
 // database failure and purged only after its commit.
+//
+// Under task isolation the task's executor uid is released (design 5.1): marked
+// draining before anything is removed, then reaped and cleaned once the task is
+// forgotten. A failure leaves it quarantined; the delete itself is not failed
+// by it.
 func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResult, error) {
-	result := DeleteTaskResult{Deleted: id}
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
+		return DeleteTaskResult{Deleted: id}, err
+	}
+	rel, err := m.beginScopeRelease(context.Background(), pgdb.TargetScopeRef{TaskID: n}, "task deleted")
+	if err != nil {
+		return DeleteTaskResult{Deleted: id}, err
+	}
+	result, err := m.deleteTask(id, n, opts)
+	var committed *taskDeleteCommittedError
+	if err != nil && !errors.As(err, &committed) {
+		rel.abort(fmt.Errorf("the task delete failed: %w", err))
 		return result, err
 	}
+	if ferr := rel.finish(context.Background()); ferr != nil {
+		log.Printf("[isolation] %v", ferr)
+	}
+	return result, err
+}
+
+// deleteTask is DeleteTask without the release of the executor uid: the caller
+// began it before tearing the task down and finishes it once the task's work is
+// joined (pgDeleteTask).
+func (m *Manager) deleteTask(id string, n int64, opts DeleteTaskOptions) (DeleteTaskResult, error) {
+	result := DeleteTaskResult{Deleted: id}
 	registered, err := m.pg.GetTask(n)
 	if err != nil {
 		return result, err
 	}
 	if registered == nil {
 		m.forgetTask(id, n)
-		m.releaseScopeIdentityLogged(pgdb.TargetScopeRef{TaskID: n})
 		return result, nil
 	}
 
@@ -1785,8 +1809,6 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		}
 	}
 	m.forgetTask(id, n)
-	// The task is gone: its executor uid is reaped and released (design 5.1).
-	m.releaseScopeIdentityLogged(pgdb.TargetScopeRef{TaskID: n})
 	if err := errors.Join(finalizeErrs...); err != nil {
 		return result, &taskDeleteCommittedError{err: err}
 	}

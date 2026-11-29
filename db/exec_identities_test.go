@@ -204,14 +204,7 @@ func TestExecIdentityEpochs(t *testing.T) {
 	if err != nil || len(cands) != 1 || cands[0] != b {
 		t.Fatalf("sweep candidates in e2: %v %v", cands, err)
 	}
-	var sw execid.Sweeper = execid.NotCleanSweeper{}
-	for _, uid := range cands {
-		if clean, _ := sw.Clean(ctx, uid); clean {
-			if _, err := d2.MarkExecIdentityFree(ctx, uid, "e2"); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
+	// Not clean: nothing is marked free.
 	c, _ := mustAlloc(t, d2, taskScope(3), lo, hi, "e2")
 	if c == b || c == a {
 		t.Fatalf("task 3 in e2 got %d (a=%d, released b=%d)", c, a, b)
@@ -248,8 +241,18 @@ func TestExecIdentityEpochs(t *testing.T) {
 		t.Fatal("uid released in e3 freed in e3")
 	}
 
-	if out, err := d2.ActiveExecIdentitiesOutside(ctx, 21001, 21002); err != nil || len(out) != 1 || out[0] != a {
-		t.Fatalf("active outside 21001-21002: %v %v (a=%d)", out, err, a)
+	if out, err := d2.RetainedExecIdentitiesOutside(ctx, 21001, 21002); err != nil || len(out) != 1 || out[0].UID != a {
+		t.Fatalf("retained outside 21001-21002: %v %v (a=%d)", out, err, a)
+	}
+	// Draining and quarantined rows are retained too; released and free ones
+	// are not.
+	for _, state := range []string{ExecIdentityDraining, ExecIdentityQuarantined, ExecIdentityActive} {
+		if _, err := d2.Exec(`UPDATE exec_identities SET state=$1, draining_at=now(), quarantined_at=now(), state_reason='test' WHERE uid=$2`, state, int64(a)); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := d2.RetainedExecIdentitiesOutside(ctx, 21001, 21002); err != nil || len(out) != 1 || out[0].UID != a || out[0].State != state {
+			t.Fatalf("%s outside 21001-21002: %+v %v (a=%d)", state, out, err, a)
+		}
 	}
 }
 

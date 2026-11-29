@@ -218,21 +218,71 @@ func (s *Server) pgDeleteConversation(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.cancelConversation(c.ID)
-	s.cancelSideWhere(func(p sidequestion.Parent) bool { return p.ConversationID == c.ID })
+	// Under task isolation the conversation's executor uid is marked draining
+	// before anything is torn down (design 5.1, "P1c status").
+	rel, err := s.m.beginScopeRelease(r.Context(), db.TargetScopeRef{ConversationID: c.ID}, "conversation deleted")
+	if err != nil {
+		writeErr(w, http.StatusConflict, "conversation deletion cancelled: "+err.Error())
+		return
+	}
+	if err := s.stopConversationWork(r.Context(), c.ID); err != nil {
+		rel.abort(err)
+		writeErr(w, http.StatusConflict, "conversation still running; deletion cancelled: "+err.Error())
+		return
+	}
 	if err := pg.DeleteConversation(c.ID); err != nil {
+		rel.abort(fmt.Errorf("the conversation delete failed: %w", err))
 		writeErr(w, 500, err.Error())
 		return
 	}
 	s.removeConversationSpill(c.ID)
+	rel.finishAsync()
 	writeJSON(w, 200, map[string]any{"deleted": c.ID})
 }
 
+// stopConversationWork is the stop-and-join of a conversation's release: its chat
+// run and side questions are cancelled, then waited for (their agent processes
+// end with them; the reap that follows kills any they left behind).
+func (s *Server) stopConversationWork(ctx context.Context, id int64) error {
+	s.cancelConversation(id)
+	done := s.cancelSideWhere(func(p sidequestion.Parent) bool { return p.ConversationID == id })
+	ctx, cancel := context.WithTimeout(ctx, taskDeleteDrainTimeout)
+	defer cancel()
+	if err := s.waitChatIdle(ctx, s.convBusyKey(id)); err != nil {
+		return fmt.Errorf("its chat run did not stop: %w", err)
+	}
+	for _, ch := range done {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return fmt.Errorf("a side question did not stop: %w", ctx.Err())
+		}
+	}
+	return nil
+}
+
+// waitChatIdle waits until the chat run under busyKey has returned.
+func (s *Server) waitChatIdle(ctx context.Context, busyKey string) error {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		s.chatMu.Lock()
+		busy := s.chatBusy[busyKey]
+		s.chatMu.Unlock()
+		if !busy {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 // removeConversationSpill removes the command-output spill directory of a deleted
-// conversation's chat session (<data>/spill/sessions/conv-<id>), and releases the
-// conversation's executor uid (design 5.1).
+// conversation's chat session (<data>/spill/sessions/conv-<id>).
 func (s *Server) removeConversationSpill(id int64) {
-	s.m.releaseScopeIdentityLogged(db.TargetScopeRef{ConversationID: id})
 	dir := agent.SessionSpillDir(s.m.dir, s.convBusyKey(id))
 	if err := os.RemoveAll(dir); err != nil {
 		log.Printf("[conv %d] remove the spill directory %s: %v", id, dir, err)
@@ -288,25 +338,62 @@ func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusBadRequest, fmt.Sprintf("ids must contain 1-%d entries", maxConversationDeleteBatch))
 		return
 	}
+	// Under task isolation every executor uid is marked draining before any
+	// teardown; a conversation whose release cannot begin is not deleted.
+	rels := make(map[int64]*scopeRelease, len(ids))
+	failed := map[int64]string{}
 	for _, id := range ids {
-		s.cancelConversation(id)
-		s.cancelSideWhere(func(p sidequestion.Parent) bool { return p.ConversationID == id })
+		rel, err := s.m.beginScopeRelease(r.Context(), db.TargetScopeRef{ConversationID: id}, "conversation deleted")
+		if err != nil {
+			failed[id] = err.Error()
+			continue
+		}
+		rels[id] = rel
 	}
-	deleted, err := pg.DeleteConversations(ids)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+	var live []int64
+	for _, id := range ids {
+		rel, ok := rels[id]
+		if !ok {
+			continue
+		}
+		if err := s.stopConversationWork(r.Context(), id); err != nil {
+			rel.abort(err)
+			delete(rels, id)
+			failed[id] = "conversation still running: " + err.Error()
+			continue
+		}
+		live = append(live, id)
+	}
+	var deleted []int64
+	if len(live) > 0 {
+		var err error
+		deleted, err = pg.DeleteConversations(live)
+		if err != nil {
+			for _, rel := range rels {
+				rel.abort(fmt.Errorf("the conversation delete failed: %w", err))
+			}
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	deletedSet := make(map[int64]struct{}, len(deleted))
 	for _, id := range deleted {
 		deletedSet[id] = struct{}{}
 		s.removeConversationSpill(id)
+		rels[id].finishAsync()
+		delete(rels, id)
+	}
+	// Not found: nothing ran, nothing to release.
+	for _, rel := range rels {
+		_ = rel.finish(context.Background())
 	}
 	items := make([]conversationDeleteItem, 0, len(ids))
 	for _, id := range ids {
 		_, ok := deletedSet[id]
 		item := conversationDeleteItem{ID: id, OK: ok}
-		if !ok {
+		if why, bad := failed[id]; bad {
+			item.Error = why
+		} else if !ok {
 			item.Error = "conversation not found"
 		}
 		items = append(items, item)

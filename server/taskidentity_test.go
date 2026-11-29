@@ -120,19 +120,36 @@ func TestResolveTaskIsolationRefusals(t *testing.T) {
 	if _, _, err := m.pg.AllocateExecIdentity(ctx, db.TargetScopeRef{TaskID: mustTaskID(t, held.ID)}, 24000, 24010, "test-epoch"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ResolveTaskIsolation(ctx, m.pg, opts("audit", "24001-24010")); err == nil || !strings.Contains(err.Error(), "outside") {
-		t.Fatalf("narrowed range: %v", err)
+	// Active, draining and quarantined uids are retained (each may still have
+	// processes); a released one is not.
+	for _, state := range []string{db.ExecIdentityActive, db.ExecIdentityDraining, db.ExecIdentityQuarantined} {
+		if _, err := m.pg.Exec(`UPDATE exec_identities SET state=$1, draining_at=now(), quarantined_at=now(), state_reason='test' WHERE uid=24000`, state); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveTaskIsolation(ctx, m.pg, opts("audit", "24001-24010")); err == nil || !strings.Contains(err.Error(), "outside") || !strings.Contains(err.Error(), "24000 ("+state+")") {
+			t.Fatalf("narrowed range, uid %s: %v", state, err)
+		}
+		if _, err := ResolveTaskIsolation(ctx, m.pg, opts("audit", "24000-24010")); err != nil {
+			t.Fatalf("range keeping the %s uid: %v", state, err)
+		}
 	}
-	if _, err := ResolveTaskIsolation(ctx, m.pg, opts("audit", "24000-24010")); err != nil {
-		t.Fatalf("range keeping the uid: %v", err)
+	if _, err := m.pg.Exec(`UPDATE exec_identities SET state='released', released_epoch='test-epoch' WHERE uid=24000`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveTaskIsolation(ctx, m.pg, opts("audit", "24001-24010")); err != nil {
+		t.Fatalf("narrowed range past a released uid: %v", err)
 	}
 }
 
 type cleanSweeper struct{ checked []uint32 }
 
-func (s *cleanSweeper) Clean(_ context.Context, uid uint32) (bool, error) {
-	s.checked = append(s.checked, uid)
-	return true, nil
+func (s *cleanSweeper) Sweep(_ context.Context, uids []uint32) (map[uint32]bool, error) {
+	clean := map[uint32]bool{}
+	for _, uid := range uids {
+		s.checked = append(s.checked, uid)
+		clean[uid] = true
+	}
+	return clean, nil
 }
 
 func TestTaskIdentityAuditAllocates(t *testing.T) {
@@ -221,7 +238,9 @@ func TestTaskIdentityAuditAllocates(t *testing.T) {
 	}
 
 	// A new epoch with a sweeper that proves the released uid clean frees it.
-	if _, _, err := m.pg.ReleaseExecIdentity(ctx, db.TargetScopeRef{ConversationID: convs[1]}, "test-e1"); err != nil {
+	if uid, _, err := m.pg.BeginExecIdentityRelease(ctx, db.TargetScopeRef{ConversationID: convs[1]}, "test"); err != nil {
+		t.Fatal(err)
+	} else if err := m.pg.CompleteExecIdentityRelease(ctx, uid, "test-e1"); err != nil {
 		t.Fatal(err)
 	}
 	sw := &cleanSweeper{}

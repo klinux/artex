@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"fmt"
-	"log"
 	"strconv"
 	"strings"
 
@@ -16,8 +15,9 @@ import (
 // 5.2, 5.3 and 5.11): with exec_layout = per-task every task and conversation runs
 // its agent processes and file tool accesses under its own uid, and its
 // directories belong to that uid. This file holds the platform-independent part:
-// mapping a run to its scope and its ExecPrivilege, and the release of a scope's
-// uid. The directories, the migration and the reap are in tasklayout_unix.go.
+// mapping a run to its scope and its ExecPrivilege. The directories, the
+// migration and the reap are in tasklayout_unix.go, the release of a scope's uid
+// in taskrelease.go.
 
 // convSessionPrefix is the chat session id prefix of a conversation (convBusyKey).
 const convSessionPrefix = "conv-"
@@ -85,50 +85,6 @@ func (m *Manager) execPrivForScope(base ExecPrivilege, es agent.ExecScope, alloc
 		}
 	}
 	return l.scopePriv(base, id)
-}
-
-// releaseScopeIdentity gives up the scope's uid for good (design 5.1): its
-// processes are killed and the kernel is checked to hold none, then the uid is
-// marked released in this epoch and leaves the cache. It is never handed out again
-// in this container's lifetime. The best-effort cleanup of the uid's IPC objects,
-// /dev/shm and temp files is phase P1c.
-//
-// When the reap cannot prove the uid has no process left, the uid stays active
-// (bound to a scope that is gone, so nothing runs under it and no sweep frees it)
-// and the error is returned.
-func (m *Manager) releaseScopeIdentity(ctx context.Context, scope pgdb.TargetScopeRef) error {
-	r := m.identities
-	if r == nil || !r.iso.Identities {
-		return nil
-	}
-	defer r.cache.Delete(scope)
-	uid, ok, err := r.pg.ExecIdentityForScope(ctx, scope)
-	if err != nil {
-		return fmt.Errorf("release the executor uid of %s: %w", scopeLabel(scope), err)
-	}
-	if !ok {
-		return nil
-	}
-	// Without the per-task layout no process ever ran as the uid (identities
-	// were only recorded), so there is nothing to reap.
-	if r.layout != nil {
-		if err := reapExecUID(uid); err != nil {
-			return fmt.Errorf("release the executor uid %d of %s: %w", uid, scopeLabel(scope), err)
-		}
-	}
-	if _, _, err := r.pg.ReleaseExecIdentity(ctx, scope, string(r.iso.Epoch)); err != nil {
-		return fmt.Errorf("release the executor uid %d of %s: %w", uid, scopeLabel(scope), err)
-	}
-	log.Printf("[isolation] %s: executor uid %d released (epoch %s); it is not handed out again in this container's lifetime", scopeLabel(scope), uid, r.iso.Epoch)
-	return nil
-}
-
-// releaseScopeIdentityLogged is releaseScopeIdentity for the delete paths, which
-// do not fail on it.
-func (m *Manager) releaseScopeIdentityLogged(scope pgdb.TargetScopeRef) {
-	if err := m.releaseScopeIdentity(context.Background(), scope); err != nil {
-		log.Printf("[isolation] %v", err)
-	}
 }
 
 // adoptScopeFiles gives the scope's directories to its uid, allocating one when it
