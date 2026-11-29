@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# Read-only token for every job unless a job asks for more.
+permissions:
+  contents: read
+
 jobs:
   # Which areas a pull request changes. Each job below runs only for its area;
   # pushes to main, and any failure of this job, run every job.
@@ -208,7 +212,8 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm ci
+      # No dependency install scripts on the runner (same as the Dockerfile).
+      - run: npm ci --ignore-scripts
       - run: npx tsc --noEmit
       - run: npm run test:polling
       - run: npm run test:replay
