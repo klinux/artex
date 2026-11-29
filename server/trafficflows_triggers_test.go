@@ -443,3 +443,43 @@ func TestTriggerExemptionRemoved(t *testing.T) {
 	r.expect(t, []rigFlow{activeA, activeB}, []rigPending{pendingA, pendingB},
 		[]rigFlow{otherExemption, pinned}, []rigPending{otherExemptionPending, pinnedPending})
 }
+
+// Recon source removed (D6): the flows it admitted are closed in every
+// scope (active and pending); another recon source's and a pin's keep
+// working.
+func TestTriggerReconSourceRemoved(t *testing.T) {
+	r := newTriggerRig(t)
+	clearRecon := func() {
+		list, _ := r.m.pg.ListReconSources()
+		for _, s := range list {
+			_, _ = r.m.pg.RemoveReconSource(s.ID, "test")
+		}
+	}
+	clearRecon()
+	t.Cleanup(clearRecon)
+	add := func(host string) float64 {
+		code, out := r.do(t, "POST", "/api/target-gate/recon-sources", fmt.Sprintf(`{"host":%q,"port":443}`, host))
+		src, _ := out["recon_source"].(map[string]any)
+		if code != 201 || src == nil {
+			t.Fatalf("add %s: %d %v", host, code, out)
+		}
+		return src["id"].(float64)
+	}
+	crt := add("crt.example.net")
+	add("other.example.com")
+	r.pin(t, r.a, "app.example.com", "203.0.113.7")
+	activeA := r.open(t, r.a, "crt.example.net", 443)
+	pendingA := r.pending(t, r.a, "crt.example.net", 443)
+	activeB := r.open(t, r.b, "crt.example.net", 443)
+	pendingB := r.pending(t, r.b, "crt.example.net", 443)
+	otherRecon := r.open(t, r.b, "other.example.com", 443)
+	otherReconPending := r.pending(t, r.a, "other.example.com", 443)
+	pinned := r.open(t, r.a, "app.example.com", 443)
+	pinnedPending := r.pending(t, r.a, "app.example.com", 443)
+
+	if code, out := r.do(t, "DELETE", fmt.Sprintf("/api/target-gate/recon-sources/%d", int64(crt)), ""); code != 200 {
+		t.Fatalf("remove: %d %v", code, out)
+	}
+	r.expect(t, []rigFlow{activeA, activeB}, []rigPending{pendingA, pendingB},
+		[]rigFlow{otherRecon, pinned}, []rigPending{otherReconPending, pinnedPending})
+}

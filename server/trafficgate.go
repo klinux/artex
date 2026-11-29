@@ -154,6 +154,17 @@ func (m *Manager) exemptionsChangedFlows() {
 	}, "stored exemption removed")
 }
 
+// reconRemovedFlows closes the flows of every scope recon source src
+// admitted (D6; its id names one entry for good).
+func (m *Manager) reconRemovedFlows(src pgdb.ReconSource) {
+	if m == nil || m.traffic == nil {
+		return
+	}
+	m.traffic.RevokeAllWhere(func(fi traffic.FlowInfo) bool {
+		return fi.AdmittedWhere(func(a traffic.AdmittedBy) bool { return a.Cover == "recon" && a.ReconID == src.ID })
+	}, "recon source "+pgdb.TargetKey(src.Host, src.Port)+" removed")
+}
+
 // admittedByPin: a was admitted by pin or by a version of its key that pin
 // superseded.
 func admittedByPin(a traffic.AdmittedBy, pin *pgdb.TargetPin) bool {
