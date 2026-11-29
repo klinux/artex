@@ -1,0 +1,93 @@
+name: deploy-demo
+
+# Builds the image, pushes it to ghcr.io/klinux/artex (private) and deploys it to
+# the demo host (artex.fuseone.io). Runs by hand or on a v* tag; a push to main
+# only runs the CI workflow.
+#
+# Required (repository settings, environment "demo"):
+#   secrets.DEMO_SSH_KEY          private key whose public half is a forced-command
+#                                 key on the host (deploy/demo/README.md)
+#   secrets.DEMO_SSH_KNOWN_HOSTS  the host's pinned SSH host key line
+#   vars.DEMO_HOST                host address
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: deploy-demo
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - id: tag
+        run: |
+          echo "tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ steps.tag.outputs.tag }}
+            ${{ startsWith(github.ref, 'refs/tags/v') && format('ghcr.io/{0}:{1}', github.repository, github.ref_name) || '' }}
+          build-args: |
+            ARTEX_VERSION=${{ steps.tag.outputs.version }}
+            ARTEX_REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: image
+    runs-on: ubuntu-latest
+    environment: demo
+    permissions:
+      packages: read
+    steps:
+      - name: Deploy to the demo host
+        env:
+          SSH_KEY: ${{ secrets.DEMO_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEMO_SSH_KNOWN_HOSTS }}
+          HOST: ${{ vars.DEMO_HOST }}
+          TAG: ${{ needs.image.outputs.tag }}
+          # Short-lived token (packages: read), passed on stdin to the forced
+          # command, which logs in with a throwaway Docker config to pull.
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "$HOST" ] || { echo "vars.DEMO_HOST is not set" >&2; exit 1; }
+          dir="$(mktemp -d)"
+          trap 'rm -rf "$dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$dir/key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$dir/known_hosts"
+          chmod 600 "$dir/key"
+          printf '%s\n' "$REGISTRY_TOKEN" | ssh -i "$dir/key" \
+            -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$dir/known_hosts" \
+            "root@$HOST" "deploy $TAG"

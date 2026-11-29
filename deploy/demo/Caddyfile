@@ -1,0 +1,29 @@
+{
+	auto_https off
+	admin off
+	servers {
+		# Cloudflare ranges, written by firewall/apply.sh. The client IP ARTEX sees
+		# (login rate limit, audit) comes from CF-Connecting-IP only through them.
+		import /etc/caddy/cloudflare-ips.caddy
+		client_ip_headers CF-Connecting-IP
+	}
+}
+
+# Only this name is served: another hostname pointed at this IP gets no
+# certificate (TLS fails) or no site.
+https://artex.fuseone.io:2053 {
+	tls /certs/origin.pem /certs/origin.key
+
+	# Cloudflare Access adds this header to every request it lets through.
+	# Caddy checks that it is present, not its signature: the firewall already
+	# limits the port to Cloudflare, and this stops requests that reach the
+	# origin through Cloudflare without passing the Access policy.
+	@no_access not header Cf-Access-Jwt-Assertion *
+	respond @no_access "Forbidden" 403
+
+	encode zstd gzip
+	reverse_proxy artex:8787 {
+		header_up X-Forwarded-For {client_ip}
+		header_up X-Forwarded-Proto https
+	}
+}
