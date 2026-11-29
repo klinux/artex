@@ -297,6 +297,12 @@ func StartTrafficAttribution(ctx context.Context, m *Manager, priv ExecPrivilege
 	if err := egressfw.ProbeUDPSocketOwner(); err != nil {
 		slog.Error("[isolation] UDP socket owner lookup unavailable: every SOCKS5 UDP datagram will be dropped", "err", err)
 	}
+	// D8: agents get the local proxy also with capture off; it then only
+	// forwards (no TLS interception, nothing recorded).
+	m.traffic.SetForwardOnly(func() bool { return !m.TrafficEnabled() })
+	if m.pg != nil {
+		m.syncBrowserMCPProxy() // the browser MCP gets the local proxy too
+	}
 	audit := newConnAudit(m.auditEvaluator)
 	go audit.run(ctx)
 	m.traffic.SetAttributor(&taskAttributor{

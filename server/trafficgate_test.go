@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -115,6 +116,41 @@ func TestTaskGateEnforcing(t *testing.T) {
 	defer mu.Unlock()
 	if len(dialled) != 1 || dialled[0] != "198.51.100.20:443" {
 		t.Fatalf("dialled %v, want the approved address only", dialled)
+	}
+}
+
+// D8: with per-task isolation (audit or on, per-task layout) agents get the
+// local recording proxy also with capture off, and the proxy only forwards
+// then; without isolation the capture-off address is the global proxy.
+func TestAgentsAlwaysGetLocalProxyUnderIsolation(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := traffic.Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	m := &Manager{traffic: tr, globalProxy: "http://global.example:3128"}
+	m.SetTaskIsolation(TaskIsolation{Mode: execid.ModeOff, Layout: execid.LayoutShared})
+	if got := m.ProxyAddr(); got != "http://global.example:3128" {
+		t.Fatalf("off, capture off: %q", got)
+	}
+	for _, mode := range []execid.Mode{execid.ModeAudit, execid.ModeOn} {
+		m.SetTaskIsolation(TaskIsolation{Mode: mode, Layout: execid.LayoutPerTask})
+		m.identities.layout = &taskLayout{}
+		if got := m.ProxyAddr(); got != tr.ProxyAddr() || got == "" {
+			t.Fatalf("%s, capture off: %q, want the local proxy %q", mode, got, tr.ProxyAddr())
+		}
+		if ca := m.ProxyCACert(); ca != "" {
+			t.Fatalf("%s, capture off: CA %q handed out for a forward-only proxy", mode, ca)
+		}
+		m.trafficOn = true
+		if got := m.ProxyAddr(); got != tr.ProxyAddr() {
+			t.Fatalf("%s, capture on: %q", mode, got)
+		}
+		m.trafficOn = false
+	}
+	if !strings.HasPrefix(tr.ProxyAddr(), "http://") {
+		t.Fatalf("proxy addr %q", tr.ProxyAddr())
 	}
 }
 

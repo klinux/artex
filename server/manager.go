@@ -22,6 +22,7 @@ import (
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/enrich"
+	"github.com/Autumn-27/artex/execid"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/traffic"
@@ -914,13 +915,27 @@ func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 //
 // So the global proxy takes effect in both modes: at the MITM's upstream when
 // capturing, in the agent's own bash env / WebFetch when not.
+//
+// With per-task isolation (audit or on, per-task layout) agents always get
+// the local recording proxy, also with capture off (D8): only there can their
+// connections be attributed and gated per task; the global proxy is then only
+// the recording proxy's upstream (the server's). With capture off that proxy
+// forwards without intercepting TLS or recording (traffic.SetForwardOnly), so
+// no CA is handed out (ProxyCACert stays empty).
 func (m *Manager) ProxyAddr() string {
-	if m.traffic != nil && m.TrafficEnabled() {
+	if m.traffic != nil && (m.TrafficEnabled() || m.agentProxyForced()) {
 		return m.traffic.ProxyAddr()
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.globalProxy
+}
+
+// agentProxyForced reports whether agents must use the local ARTEX proxy
+// whatever the capture setting (D8): per-task isolation in audit or on mode
+// with the per-task layout.
+func (m *Manager) agentProxyForced() bool {
+	return m.traffic != nil && m.TaskIsolation().Mode != execid.ModeOff && m.PerTaskLayout()
 }
 
 // toolUsesProxy reports whether a custom tool's own configuration sends its
