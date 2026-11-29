@@ -401,7 +401,9 @@ func (s *socks5Server) handleConn(client net.Conn) {
 	// 3. Apply the egress governor and target gate before dialing.
 	targetAddr := net.JoinHostPort(host, strconv.Itoa(port))
 	s.t.observe(ConnSOCKSTCP, targetAddr, attr, looked)
-	upstream, rep := s.dialTarget(host, port, targetAddr, attr, looked)
+	var flow *flowHandle
+	defer func() { flow.release() }()
+	upstream, rep := s.dialTarget(host, port, targetAddr, attr, looked, client, &flow)
 	if rep != socks5RepSuccess {
 		_ = writeSOCKS5Reply(client, rep, nil)
 		return
@@ -656,7 +658,9 @@ func writeSOCKS5Reply(conn net.Conn, rep byte, bindAddr net.Addr) error {
 	return err
 }
 
-func (s *socks5Server) dialTarget(host string, port int, targetAddr string, attr Attribution, looked bool) (net.Conn, byte) {
+// dialTarget dials the target; with a gate, *flow is set to the admission's
+// registry handle (flows.go), which the caller releases when the relay ends.
+func (s *socks5Server) dialTarget(host string, port int, targetAddr string, attr Attribution, looked bool, client net.Conn, flow **flowHandle) (net.Conn, byte) {
 	baseCtx := context.Background()
 	if s.cfg.BaseContext != nil {
 		if ctx := s.cfg.BaseContext(); ctx != nil {
@@ -689,10 +693,11 @@ func (s *socks5Server) dialTarget(host string, port int, targetAddr string, attr
 		defer dialCancel()
 		if g := s.t.currentGate(); gates(g, attr, looked) {
 			// gate.go: decided for the owner, dialed to the approved addresses.
-			a, err := admitConn(dialCtx, g, ConnSOCKSTCP, attr, looked, targetAddr, false)
+			a, err := s.t.admitConn(dialCtx, g, ConnSOCKSTCP, attr, looked, targetAddr, false, client)
 			if err != nil {
 				return nil, err
 			}
+			*flow = a.handle
 			return a.dial(dialCtx, "tcp")
 		}
 		return s.cfg.DialContext(dialCtx, "tcp", targetAddr)

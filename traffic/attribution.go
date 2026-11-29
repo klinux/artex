@@ -25,8 +25,8 @@ import (
 //   - P2b (gating): sink.Requestheaders (CONNECT and each plain-HTTP request,
 //     see the TODO there) and the dial contexts of SOCKS5 / transparent, which
 //     carry the Attribution for DialSOCKS5 to map to an intercept.TargetScope.
-//   - P2c (connection registry): the same points, where an admitted flow gets
-//     its registry entry keyed by Attribution.Scope.
+//   - P2c (connection registry, flows.go): the same points; every admission
+//     gets its registry entry, keyed by Attribution.Scope, at the decision.
 //
 // With no Attributor installed (ARTEX_TASK_ISOLATION=off) nothing is looked
 // up: the listeners behave exactly as before and nothing is attributed.
@@ -201,6 +201,12 @@ type clientAttr struct {
 	// admission and upstream connection of this client connection belongs to
 	// it (gate.go). nil until the gate admitted something.
 	route *egressRoute
+	// flows are the registry handles of the connection's admissions, by
+	// normalised destination (flows.go); released when the client
+	// connection closes.
+	flows map[string]*flowHandle
+	// closed: the client connection was forgotten (forgetClient).
+	closed bool
 }
 
 // clientAttribution returns the attribution of the flow's client connection.
@@ -260,7 +266,19 @@ func (t *Traffic) flowScope(f *mproxy.Flow) db.TargetScopeRef {
 
 // forgetClient drops a closed client connection's attribution.
 func (t *Traffic) forgetClient(c *mproxy.ClientConn) {
-	if c != nil {
-		t.clientAttrs.Delete(c.Id)
+	if c == nil {
+		return
+	}
+	v, ok := t.clientAttrs.LoadAndDelete(c.Id)
+	if !ok {
+		return
+	}
+	ca := v.(*clientAttr)
+	ca.mu.Lock()
+	hs := ca.flows
+	ca.flows, ca.closed = nil, true
+	ca.mu.Unlock()
+	for _, h := range hs {
+		h.release()
 	}
 }

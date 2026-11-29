@@ -310,6 +310,8 @@ type Traffic struct {
 	// gate decides the connections of attributed owners (gate.go); nil
 	// while isolation does not enforce.
 	gate atomic.Pointer[Gate]
+	// flows is the connection registry of admitted flows (flows.go).
+	flows flowRegistry
 	// forwardOnly, when set and true, makes the proxy forward without
 	// intercepting TLS or recording (SetForwardOnly).
 	forwardOnly atomic.Pointer[func() bool]

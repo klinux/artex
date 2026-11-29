@@ -356,7 +356,9 @@ func (s *transparentServer) handleConn(client net.Conn) {
 	host := origIP.String()
 	targetAddr := net.JoinHostPort(host, strconv.Itoa(origPort))
 	s.t.observe(ConnTransparent, targetAddr, attr, looked)
-	upstream, err := s.dialTarget(targetAddr, attr, looked)
+	var flow *flowHandle
+	defer func() { flow.release() }()
+	upstream, err := s.dialTarget(targetAddr, attr, looked, client, &flow)
 	if err != nil {
 		return
 	}
@@ -444,7 +446,9 @@ func (s *transparentServer) recoverOriginalDst(client net.Conn) (net.IP, int, er
 	}
 }
 
-func (s *transparentServer) dialTarget(targetAddr string, attr Attribution, looked bool) (net.Conn, error) {
+// dialTarget dials the target; with a gate, *flow is set to the admission's
+// registry handle (flows.go), which the caller releases when the relay ends.
+func (s *transparentServer) dialTarget(targetAddr string, attr Attribution, looked bool, client net.Conn, flow **flowHandle) (net.Conn, error) {
 	baseCtx := context.Background()
 	if s.cfg.BaseContext != nil {
 		if ctx := s.cfg.BaseContext(); ctx != nil {
@@ -474,10 +478,11 @@ func (s *transparentServer) dialTarget(targetAddr string, attr Attribution, look
 		dialCtx, dialCancel := context.WithTimeout(stopCtx, s.cfg.DialTimeout)
 		defer dialCancel()
 		if g := s.t.currentGate(); gates(g, attr, looked) {
-			a, err := admitConn(dialCtx, g, ConnTransparent, attr, looked, targetAddr, false)
+			a, err := s.t.admitConn(dialCtx, g, ConnTransparent, attr, looked, targetAddr, false, client)
 			if err != nil {
 				return nil, err
 			}
+			*flow = a.handle
 			return a.dial(dialCtx, "tcp")
 		}
 		return s.cfg.DialContext(dialCtx, "tcp", targetAddr)

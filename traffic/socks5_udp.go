@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -284,7 +285,19 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 		allowedPeers  = map[string]string{} // resolved "ip:port" -> logical dst host
 		datagramCount int
 		byteCount     int64
+		// flows: the registry handle of each destination's latest admission
+		// (flows.go); a revocation closes the association.
+		flows = map[string]*flowHandle{}
 	)
+	defer func() {
+		assocMu.Lock()
+		hs := flows
+		flows = nil
+		assocMu.Unlock()
+		for _, h := range hs {
+			h.release()
+		}
+	}()
 
 	// consumeBudget reserves one datagram + payload length against the
 	// association's bounds. Returns false if either limit would be exceeded.
@@ -346,9 +359,23 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 
 			// Enforce per-datagram destination policy (target gate + egress governor)
 			// BEFORE forwarding. A denied destination drops that datagram cleanly.
-			dstUDPAddr, err := s.resolveAndPaceUDP4(assocCtx, targetAddr, attr, looked)
+			dstUDPAddr, flow, err := s.resolveAndPaceUDP4(assocCtx, targetAddr, attr, looked, closerFunc(closeAssoc))
 			if err != nil {
 				continue
+			}
+			if flow != nil {
+				assocMu.Lock()
+				old := flows[targetAddr]
+				flows[targetAddr] = flow
+				assocMu.Unlock()
+				if old != nil {
+					old.release()
+				}
+				// Revoked while the datagram was paced: not sent (the
+				// revocation closed the association).
+				if flow.errFlow() != nil {
+					continue
+				}
 			}
 
 			if !consumeBudget(len(payloadCopy)) {
@@ -497,15 +524,20 @@ func (s *socks5Server) acceptClientUDPSource(from *net.UDPAddr, expectedIP net.I
 	return (*pinned).IP.Equal(fromIP4) && (*pinned).Port == from.Port
 }
 
-func (s *socks5Server) resolveAndPaceUDP4(assocCtx context.Context, targetAddr string, attr Attribution, looked bool) (*net.UDPAddr, error) {
+// resolveAndPaceUDP4 decides, resolves and paces one datagram's destination.
+// With a gate it returns the admission's registry handle (flows.go), whose
+// revocation runs closeAssoc.
+func (s *socks5Server) resolveAndPaceUDP4(assocCtx context.Context, targetAddr string, attr Attribution, looked bool, closeAssoc io.Closer) (*net.UDPAddr, *flowHandle, error) {
 	// 1. Target gate + fresh DNS resolution (IPv4).
 	resCtx, resCancel := context.WithTimeout(assocCtx, s.cfg.DialTimeout)
 	defer resCancel()
 	var dstAddr *net.UDPAddr
+	var flow *flowHandle
 	var err error
 	if g := s.t.currentGate(); gates(g, attr, looked) {
 		var a Admission
-		if a, err = admitConn(resCtx, g, ConnSOCKSUDP, attr, looked, targetAddr, false); err == nil {
+		if a, err = s.t.admitConn(resCtx, g, ConnSOCKSUDP, attr, looked, targetAddr, false, closeAssoc); err == nil {
+			flow = a.handle
 			if a.UDP4 == nil {
 				err = errSOCKS5UDPBadDestination
 			} else {
@@ -516,10 +548,12 @@ func (s *socks5Server) resolveAndPaceUDP4(assocCtx context.Context, targetAddr s
 		dstAddr, err = s.cfg.ResolveUDP4(resCtx, targetAddr)
 	}
 	if err != nil {
-		return nil, err
+		flow.release()
+		return nil, nil, err
 	}
 	if dstAddr == nil || dstAddr.IP == nil || dstAddr.IP.To4() == nil || dstAddr.Port <= 0 {
-		return nil, errSOCKS5UDPBadDestination
+		flow.release()
+		return nil, nil, errSOCKS5UDPBadDestination
 	}
 
 	// 2. Egress governor (same egress.Do path as HTTP / SOCKS5 TCP / transparent TCP).
@@ -530,9 +564,10 @@ func (s *socks5Server) resolveAndPaceUDP4(assocCtx context.Context, targetAddr s
 		return struct{}{}, nil
 	})
 	if err != nil {
-		return nil, err
+		flow.release()
+		return nil, nil, err
 	}
-	return dstAddr, nil
+	return dstAddr, flow, nil
 }
 
 func (s *socks5Server) recordUDPCapture(rec RawUDPCapture) {
