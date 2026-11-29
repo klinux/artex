@@ -844,8 +844,13 @@ agent traffic is refused on it yet, except at the CDP proxy.
 - Traffic store: `exchanges`, `raw_tcp_streams` and `raw_udp_datagrams` got
   nullable `task_id` and `conversation_id` (partial indexes), added at open by
   an idempotent `ALTER TABLE` when missing; only attributed connections set
-  them (the scope columns issue #15 needs). The task archive does not carry
-  them yet (a restored exchange is unattributed).
+  them (the scope columns issue #15 needs). The traffic archive (task
+  archive's `traffic.json`) is version 3: each exchange carries `task_id` /
+  `conversation_id` (omitted when NULL) and a restore writes them back, so an
+  attributed exchange stays attributed. v1/v2 archives still import, with
+  NULL scope (scope fields in them are ignored). The hot row still wins
+  (`INSERT OR IGNORE`): a restore never changes a live row's scope. Only
+  exchanges are archived; raw TCP/UDP captures are not (unchanged).
 - Audit log (`[isolation/audit]`, slog). Task connections, Info:
   `task connection listener=connect|http|socks-tcp|socks-udp|transparent
   uid=… scope="task N"|"conversation N" dest=host:port would=allow|block|unknown

@@ -12,11 +12,16 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 const (
 	archiveVersionV1 = 1
 	archiveVersionV2 = 2
+	// archiveVersionV3 adds the task/conversation scope of each exchange
+	// (design task-egress-isolation 5.7). v1/v2 archives import unscoped.
+	archiveVersionV3 = 3
 )
 
 // ArchiveSnapshot is the portable traffic subset embedded in one task archive.
@@ -47,6 +52,10 @@ type ArchiveExchange struct {
 	RespBlob       string  `json:"resp_blob,omitempty"`
 	Rewritten      bool    `json:"rewritten,omitempty"`
 	RewriteRuleIDs []int64 `json:"rewrite_rule_ids,omitempty"`
+	// TaskID / ConversationID are the exchange's scope (v3+); zero = NULL
+	// (unattributed). At most one is set.
+	TaskID         int64 `json:"task_id,omitempty"`
+	ConversationID int64 `json:"conversation_id,omitempty"`
 }
 
 // ExportHosts writes an exact-host snapshot to dir. It holds the traffic writer
@@ -68,21 +77,24 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 		placeholders[i] = "?"
 		args[i] = host
 	}
-	rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path
+	rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,conversation_id
 FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,id`, args...)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
-	snapshot := ArchiveSnapshot{Version: archiveVersionV2}
+	snapshot := ArchiveSnapshot{Version: archiveVersionV3}
 	blobs := map[string]struct{}{}
 	for rows.Next() {
 		var item ArchiveExchange
 		var legacyPath string
+		var taskID, convID sql.NullInt64
 		if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
-			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath); err != nil {
+			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath,
+			&taskID, &convID); err != nil {
 			return 0, err
 		}
+		item.TaskID, item.ConversationID = taskID.Int64, convID.Int64
 		var reqBlob, respBlob sql.NullString
 		err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
 FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob)
@@ -151,13 +163,17 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 	return int64(len(snapshot.Exchanges)), nil
 }
 
-// ImportArchive imports only missing exchange IDs. Current hot rows always win,
-// and repeated restore attempts are safe after a partial external failure.
+// ImportArchive imports only missing exchange IDs. Current hot rows always win
+// (INSERT OR IGNORE: nothing of an existing row, its scope included, is
+// overwritten), and repeated restore attempts are safe after a partial
+// external failure.
 // Version 1 archives carry no rewrite provenance (imported as unrewritten).
 // Version 2 archives carry per-exchange rewritten + rewrite_rule_ids and
 // reconstruct minimal applied rows in exchange_rewrites (phase='archived',
 // outcome='applied', rule_snapshot=NULL) so RewriteInfo and the rewritten list
 // filter return the same provenance without inventing a rule snapshot.
+// Version 3 archives also carry each exchange's task_id / conversation_id;
+// v1/v2 exchanges import with NULL scope.
 func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if t == nil {
 		return 0, nil
@@ -173,7 +189,7 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if err := json.Unmarshal(raw, &snapshot); err != nil {
 		return 0, err
 	}
-	if snapshot.Version != archiveVersionV1 && snapshot.Version != archiveVersionV2 {
+	if snapshot.Version < archiveVersionV1 || snapshot.Version > archiveVersionV3 {
 		return 0, fmt.Errorf("unsupported traffic archive version %d", snapshot.Version)
 	}
 	t.wmu.Lock()
@@ -207,9 +223,15 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	defer tx.Rollback() //nolint:errcheck
 	var imported int64
 	for _, item := range snapshot.Exchanges {
-		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
-			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen)
+		// Scope fields are honoured only from v3; an older archive carrying
+		// them (hand-edited) still imports unscoped, like v1 rewrite fields.
+		var taskID, convID any
+		if snapshot.Version >= archiveVersionV3 {
+			taskID, convID = scopeArgs(db.TargetScopeRef{TaskID: item.TaskID, ConversationID: item.ConversationID})
+		}
+		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,task_id,conversation_id)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?)`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
+			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen, taskID, convID)
 		if err != nil {
 			return imported, err
 		}

@@ -259,8 +259,8 @@ VALUES('ex-skipped-only',0,'request',5,'skipped','not rewritten: binary'),('ex-s
 	if err := json.Unmarshal(raw1, &snap); err != nil {
 		t.Fatal(err)
 	}
-	if snap.Version != 2 {
-		t.Fatalf("archive version = %d, want 2", snap.Version)
+	if snap.Version != archiveVersionV3 {
+		t.Fatalf("archive version = %d, want %d", snap.Version, archiveVersionV3)
 	}
 	if len(snap.Exchanges) != 4 {
 		t.Fatalf("archive exchanges = %d, want 4", len(snap.Exchanges))
@@ -435,7 +435,7 @@ func TestTrafficArchiveUnknownVersionRefused(t *testing.T) {
 	}
 	defer tr.Close()
 
-	for _, ver := range []int{-1, 0, 3, 99} {
+	for _, ver := range []int{-1, 0, 4, 99} {
 		dir := filepath.Join(t.TempDir(), "traffic")
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
