@@ -34,7 +34,7 @@ import (
 type triggerRig struct {
 	*gateServer
 	tr        *traffic.Traffic
-	pa        *portAttributor
+	pa        *rigAttributor
 	socksAddr string
 	proxyHost string
 	dials     atomic.Int64
@@ -42,6 +42,32 @@ type triggerRig struct {
 	a, b      db.TargetScopeRef
 	res       *rigResolver
 }
+
+// rigAttributor attributes a client connection by its source port, which
+// the test registers right after connecting: a listener that attributes at
+// accept may ask first, so a missing port is waited for briefly.
+type rigAttributor struct {
+	mu     sync.Mutex
+	byPort map[uint16]traffic.Attribution
+}
+
+func (a *rigAttributor) Attribute(peer, _ netip.AddrPort) traffic.Attribution {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		a.mu.Lock()
+		at, ok := a.byPort[peer.Port()]
+		a.mu.Unlock()
+		if ok {
+			return at
+		}
+		if time.Now().After(deadline) {
+			return traffic.Attribution{Class: traffic.OwnerUnknown, Reason: "test"}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (a *rigAttributor) Observe(traffic.ConnEvent) {}
 
 // rigResolver is a table of names the test may change.
 type rigResolver struct {
@@ -101,7 +127,7 @@ func newTriggerRig(t *testing.T) *triggerRig {
 	}
 	go func() { _ = tr.Start() }()
 	r.tr = tr
-	r.pa = &portAttributor{byPort: map[uint16]traffic.Attribution{}}
+	r.pa = &rigAttributor{byPort: map[uint16]traffic.Attribution{}}
 	tr.SetAttributor(r.pa)
 	tr.SetGate(&taskGate{scope: g.m.scopeTarget, ic: ic})
 	if r.socksAddr, err = tr.StartSOCKS5(traffic.SOCKS5Config{Addr: "127.0.0.1:0"}); err != nil {
@@ -369,4 +395,51 @@ func TestTriggerPinSuperseded(t *testing.T) {
 	r.m.pinChangedFlows(&v3)
 	r.expect(t, []rigFlow{old}, []rigPending{oldPending},
 		[]rigFlow{fresh, otherScope}, []rigPending{freshPending, otherScopePending})
+}
+
+// setExemptions replaces the stored exemption list through the API; the
+// previous list comes back when the test ends.
+func (r *triggerRig) setExemptions(t *testing.T, list ...string) {
+	t.Helper()
+	body := `{"exemptions":[`
+	for n, e := range list {
+		host, port, _ := net.SplitHostPort(e)
+		if n > 0 {
+			body += ","
+		}
+		body += fmt.Sprintf(`{"host":%q,"port":%s}`, host, port)
+	}
+	if code, out := r.do(t, "PUT", "/api/target-gate/exemptions", body+"]}"); code != 200 {
+		t.Fatalf("set exemptions: %d %v", code, out)
+	}
+}
+
+func (r *triggerRig) keepExemptions(t *testing.T) {
+	t.Helper()
+	prev, _, err := r.m.interceptor.Exemptions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _, _ = r.m.interceptor.SetExemptions(prev, "test") })
+}
+
+// Stored exemption removed: the flows it admitted are closed in every scope
+// (active and pending); another exemption's and a pin's keep working.
+func TestTriggerExemptionRemoved(t *testing.T) {
+	r := newTriggerRig(t)
+	r.keepExemptions(t)
+	r.setExemptions(t, "pypi.example.org:443", "other.example.com:443")
+	r.pin(t, r.a, "app.example.com", "203.0.113.7")
+	activeA := r.open(t, r.a, "pypi.example.org", 443)
+	pendingA := r.pending(t, r.a, "pypi.example.org", 443)
+	activeB := r.open(t, r.b, "pypi.example.org", 443)
+	pendingB := r.pending(t, r.b, "pypi.example.org", 443)
+	otherExemption := r.open(t, r.b, "other.example.com", 443)
+	otherExemptionPending := r.pending(t, r.a, "other.example.com", 443)
+	pinned := r.open(t, r.a, "app.example.com", 443)
+	pinnedPending := r.pending(t, r.a, "app.example.com", 443)
+
+	r.setExemptions(t, "other.example.com:443")
+	r.expect(t, []rigFlow{activeA, activeB}, []rigPending{pendingA, pendingB},
+		[]rigFlow{otherExemption, pinned}, []rigPending{otherExemptionPending, pinnedPending})
 }

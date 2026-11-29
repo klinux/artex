@@ -150,14 +150,17 @@ next:
 type flowRegistry struct {
 	mu      sync.Mutex
 	byScope map[db.TargetScopeRef]map[*flowHandle]struct{}
-	// epoch counts the revocations of each scope (begin/register).
-	epoch map[db.TargetScopeRef]uint64
+	// epoch counts the revocations of each scope (begin/register), global
+	// those across every scope (revokeAll).
+	epoch  map[db.TargetScopeRef]uint64
+	global uint64
 }
 
-// flowToken is the scope's epoch when a decision began.
+// flowToken is the scope's epoch (and the global one) when a decision began.
 type flowToken struct {
-	scope db.TargetScopeRef
-	epoch uint64
+	scope  db.TargetScopeRef
+	epoch  uint64
+	global uint64
 }
 
 type flowHandle struct {
@@ -178,7 +181,7 @@ type flowHandle struct {
 func (r *flowRegistry) begin(scope db.TargetScopeRef) flowToken {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return flowToken{scope: scope, epoch: r.epoch[scope]}
+	return flowToken{scope: scope, epoch: r.epoch[scope], global: r.global}
 }
 
 // register adds a handle for an admission decided since tok, by what by
@@ -187,7 +190,7 @@ func (r *flowRegistry) register(tok flowToken, kind, dest string, by AdmittedBy,
 	h := &flowHandle{reg: r, info: FlowInfo{Scope: tok.scope, Kind: kind, Dest: dest, OpenedAt: time.Now(),
 		Admits: cloneAdmits([]AdmittedBy{by})}, client: client}
 	r.mu.Lock()
-	if r.epoch[tok.scope] != tok.epoch {
+	if r.epoch[tok.scope] != tok.epoch || r.global != tok.global {
 		r.mu.Unlock()
 		// Refused like any refusal: the listener answers the client.
 		h.revoked, h.done, h.client = "the scope's flows were revoked while the connection was being decided", true, nil
@@ -222,20 +225,39 @@ func (r *flowRegistry) remove(h *flowHandle) {
 // predicate would not match: fail closed, the client opens a new
 // connection). It returns the number of handles revoked.
 func (r *flowRegistry) revokeWhere(scope db.TargetScopeRef, match func(FlowInfo) bool, reason string) int {
+	return r.revoke(&scope, match, reason)
+}
+
+// revokeAll is revokeWhere across every scope; it bumps the global epoch.
+func (r *flowRegistry) revokeAll(match func(FlowInfo) bool, reason string) int {
+	return r.revoke(nil, match, reason)
+}
+
+// revoke revokes the handles of scope (nil: every scope) that match.
+func (r *flowRegistry) revoke(scope *db.TargetScopeRef, match func(FlowInfo) bool, reason string) int {
 	r.mu.Lock()
-	if r.epoch == nil {
-		r.epoch = map[db.TargetScopeRef]uint64{}
-	}
-	r.epoch[scope]++
-	var hs []*flowHandle
-	for h := range r.byScope[scope] {
-		if match == nil || match(h.info.clone()) {
-			hs = append(hs, h)
-			delete(r.byScope[scope], h)
+	if scope != nil {
+		if r.epoch == nil {
+			r.epoch = map[db.TargetScopeRef]uint64{}
 		}
+		r.epoch[*scope]++
+	} else {
+		r.global++
 	}
-	if len(r.byScope[scope]) == 0 {
-		delete(r.byScope, scope)
+	var hs []*flowHandle
+	for s, m := range r.byScope {
+		if scope != nil && s != *scope {
+			continue
+		}
+		for h := range m {
+			if match == nil || match(h.info.clone()) {
+				hs = append(hs, h)
+				delete(m, h)
+			}
+		}
+		if len(m) == 0 {
+			delete(r.byScope, s)
+		}
 	}
 	r.mu.Unlock()
 	for _, h := range hs {
@@ -414,8 +436,6 @@ func (t *Traffic) RevokeScope(scope db.TargetScopeRef, reason string) int {
 
 // RevokeWhere closes the flows of scope that match (nil: all), as
 // RevokeScope. Each close is logged with reason (the event that caused it).
-// TODO(P2c-2): the fine-grained triggers of 5.7.1 call this with predicates
-// (pin, exemption or recon source, upstream IPs, a re-check by the gate).
 func (t *Traffic) RevokeWhere(scope db.TargetScopeRef, match func(FlowInfo) bool, reason string) int {
 	if t == nil {
 		return 0
@@ -423,6 +443,21 @@ func (t *Traffic) RevokeWhere(scope db.TargetScopeRef, match func(FlowInfo) bool
 	n := t.flows.revokeWhere(scope, match, reason)
 	if n > 0 {
 		slog.Info("[traffic] closed admitted flows", "task_id", scope.TaskID, "conversation_id", scope.ConversationID, "flows", n, "reason", reason)
+	}
+	return n
+}
+
+// RevokeAllWhere closes the flows of every scope that match (nil: all), as
+// RevokeWhere; decisions of any scope in flight are refused. For a change
+// that applies to every scope (a stored exemption or a recon source
+// removed).
+func (t *Traffic) RevokeAllWhere(match func(FlowInfo) bool, reason string) int {
+	if t == nil {
+		return 0
+	}
+	n := t.flows.revokeAll(match, reason)
+	if n > 0 {
+		slog.Info("[traffic] closed admitted flows of every scope", "flows", n, "reason", reason)
 	}
 	return n
 }

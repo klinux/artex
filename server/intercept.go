@@ -664,6 +664,8 @@ func (s *Server) targetGateSetExemptions(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	// The flows a removed exemption admitted, in every scope (design 5.7.1).
+	s.m.exemptionsChangedFlows()
 	writeJSON(w, 200, map[string]any{"exemptions": list, "digest": digest})
 }
 

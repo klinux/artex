@@ -135,6 +135,25 @@ func (m *Manager) pinChangedFlows(pin *pgdb.TargetPin) {
 	}, fmt.Sprintf("pin %s superseded by v%d without an admitted address", pgdb.TargetKey(pin.Host, pin.Port), pin.Version))
 }
 
+// exemptionsChangedFlows closes the flows of every scope a stored exemption
+// admitted that the stored list no longer holds (the list is read after the
+// change: a concurrent change can only close more).
+func (m *Manager) exemptionsChangedFlows() {
+	if m == nil || m.traffic == nil || m.interceptor == nil {
+		return
+	}
+	held := map[string]bool{}
+	list, _, err := m.interceptor.Exemptions()
+	if err == nil {
+		for _, e := range list {
+			held[pgdb.TargetKey(e.Host, e.Port)] = true
+		}
+	} // unreadable: every flow an exemption admitted is closed (fail closed)
+	m.traffic.RevokeAllWhere(func(fi traffic.FlowInfo) bool {
+		return fi.AdmittedWhere(func(a traffic.AdmittedBy) bool { return a.Cover == "stored" && !held[a.Exemption] })
+	}, "stored exemption removed")
+}
+
 // admittedByPin: a was admitted by pin or by a version of its key that pin
 // superseded.
 func admittedByPin(a traffic.AdmittedBy, pin *pgdb.TargetPin) bool {

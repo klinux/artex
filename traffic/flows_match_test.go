@@ -84,3 +84,24 @@ func TestFlowInfoAdmittedBy(t *testing.T) {
 		t.Fatalf("after adopting a revoked handle %+v", fs)
 	}
 }
+
+// A revocation across every scope matches in each of them and refuses the
+// decisions of any scope in flight.
+func TestFlowRegistryRevokeAll(t *testing.T) {
+	var r flowRegistry
+	ex := AdmittedBy{Cover: "stored", Exemption: "pypi.test:443"}
+	c7, c8, keep := &countCloser{}, &countCloser{}, &countCloser{}
+	r.register(r.begin(scope7), ConnSOCKSTCP, "pypi.test:443", ex, c7)
+	r.register(r.begin(scope8), ConnSOCKSTCP, "pypi.test:443", ex, c8)
+	kept := r.register(r.begin(scope8), ConnSOCKSTCP, "app.test:443", pinBy(1, 1), keep)
+	inFlight := r.begin(scope7)
+	n := r.revokeAll(func(fi FlowInfo) bool {
+		return fi.AdmittedWhere(func(a AdmittedBy) bool { return a.Exemption == "pypi.test:443" })
+	}, "test")
+	if n != 2 || c7.n.Load() != 1 || c8.n.Load() != 1 || keep.n.Load() != 0 || !kept.live() || r.count() != 1 {
+		t.Fatalf("revoked %d closes %d %d %d left %d", n, c7.n.Load(), c8.n.Load(), keep.n.Load(), r.count())
+	}
+	if h := r.register(inFlight, ConnHTTP, "x:80", AdmittedBy{}, nil); h.errFlow() == nil {
+		t.Fatal("a decision in flight across a revocation of every scope is live")
+	}
+}
