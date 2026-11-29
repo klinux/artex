@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -64,6 +65,15 @@ func (s *Server) browserStart(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// The scope must exist and be able to run before it may get a uid: the
+	// allocation below would otherwise let any invented id take one from the
+	// range (exec_identities has no foreign key).
+	if es.Valid() {
+		if code, err := s.browserScopeRunnable(es); err != nil {
+			writeErr(w, code, err.Error())
+			return
+		}
+	}
 	proxy, caCertPath := "", ""
 	if s.m != nil && s.m.pg != nil {
 		if servers, err := s.m.pg.ListMCP(); err == nil {
@@ -89,6 +99,38 @@ func (s *Server) browserStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, s.browser.Status())
+}
+
+// browserScopeRunnable checks that the task (live, not being deleted; an archived
+// or deleted task is not) or the conversation of a "conv-<id>" session exists. A
+// session that belongs to no conversation is left to execPrivForScope, which
+// gives it no uid.
+func (s *Server) browserScopeRunnable(es agent.ExecScope) (int, error) {
+	if es.TaskID > 0 {
+		id := strconv.FormatInt(es.TaskID, 10)
+		if s.m == nil {
+			return 404, fmt.Errorf("task %s not found", id)
+		}
+		if _, ok := s.m.Task(id); !ok || (s.engine != nil && s.engine.IsDeleting(id)) {
+			return 404, fmt.Errorf("task %s not found", id)
+		}
+		return 0, nil
+	}
+	scope, err := targetScopeOf(es)
+	if err != nil || scope.ConversationID == 0 {
+		return 0, nil
+	}
+	if s.m == nil || s.m.pg == nil {
+		return 404, fmt.Errorf("conversation %d not found", scope.ConversationID)
+	}
+	c, err := s.m.pg.GetConversation(scope.ConversationID)
+	if err != nil {
+		return 500, fmt.Errorf("look up conversation %d: %w", scope.ConversationID, err)
+	}
+	if c == nil {
+		return 404, fmt.Errorf("conversation %d not found", scope.ConversationID)
+	}
+	return 0, nil
 }
 
 func (s *Server) browserControl(w http.ResponseWriter, r *http.Request) {

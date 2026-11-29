@@ -30,6 +30,11 @@ const (
 // none proven clean: a new scope cannot get an identity in this epoch.
 var ErrExecIdentityExhausted = errors.New("no executor uid left in this container lifetime: restart ARTEX to recycle executor ids")
 
+// ErrExecIdentityNoScope means the task or conversation of an allocation does
+// not exist. exec_identities has no foreign key (a row outlives its scope), so
+// the allocation checks the scope itself: an invented id must not take a uid.
+var ErrExecIdentityNoScope = errors.New("no such task or conversation")
+
 // ExecIdentity is one row of exec_identities.
 type ExecIdentity struct {
 	UID            uint32
@@ -87,7 +92,20 @@ func (d *DB) ExecIdentityForScope(ctx context.Context, scope TargetScopeRef) (ui
 // call fails with ErrExecIdentityExhausted, and the caller must not start the
 // scope's run (fail closed). Allocations are serialized by an advisory lock;
 // the unique indexes on the active scope are the second guard.
+//
+// A new uid is only handed out to a scope that exists: a task row (in any state:
+// an archived task keeps its row and gets a uid back at its restore) or a
+// conversation row, else ErrExecIdentityNoScope. The row is locked FOR KEY SHARE
+// in the allocating transaction, so a concurrent delete waits for the commit and
+// then releases the uid it finds, instead of leaving one behind for a scope it
+// already removed.
 func (d *DB) AllocateExecIdentity(ctx context.Context, scope TargetScopeRef, low, high uint32, epoch string) (uid uint32, fresh bool, err error) {
+	return d.allocateExecIdentity(ctx, scope, low, high, epoch, true)
+}
+
+// allocateExecIdentity is AllocateExecIdentity; requireScope=false skips the
+// scope check (tests of the allocator itself, with made-up scopes).
+func (d *DB) allocateExecIdentity(ctx context.Context, scope TargetScopeRef, low, high uint32, epoch string, requireScope bool) (uid uint32, fresh bool, err error) {
 	if err := scope.check(); err != nil {
 		return 0, false, err
 	}
@@ -107,6 +125,19 @@ func (d *DB) AllocateExecIdentity(ctx context.Context, scope TargetScopeRef, low
 	}
 	if uid, ok, err := activeIdentity(ctx, tx, scope); err != nil || ok {
 		return uid, false, err
+	}
+	if requireScope {
+		q := `SELECT 1 FROM tasks WHERE id=$1 FOR KEY SHARE`
+		id := scope.TaskID
+		if scope.ConversationID > 0 {
+			q, id = `SELECT 1 FROM conversations WHERE id=$1 FOR KEY SHARE`, scope.ConversationID
+		}
+		var one int
+		if err := tx.QueryRowContext(ctx, q, id).Scan(&one); errors.Is(err, sql.ErrNoRows) {
+			return 0, false, ErrExecIdentityNoScope
+		} else if err != nil {
+			return 0, false, fmt.Errorf("check the scope of the exec identity: %w", err)
+		}
 	}
 	task, conv := scopeArgs(scope)
 	var got int64

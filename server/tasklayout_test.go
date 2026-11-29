@@ -3,7 +3,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -120,5 +124,68 @@ func TestRevertLayoutRefusesWhileAServerRuns(t *testing.T) {
 	// Past the lock now (as non-root it then fails at the first chown).
 	if err := RevertTaskLayout(ctx, m.pg, execid.ModeOff, testExecPriv, t.TempDir()); err != nil && strings.Contains(err.Error(), "a server is running") {
 		t.Fatalf("revert-layout after the server stopped: %v", err)
+	}
+}
+
+func execIdentityRows(t *testing.T, m *Manager) int {
+	t.Helper()
+	var n int
+	if err := m.pg.QueryRow(`SELECT count(*) FROM exec_identities`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// TestInventedScopesGetNoUID: exec_identities has no foreign key, so every way to
+// a uid checks its scope first. The shared browser API answers 404 for an invented
+// task or conversation before allocating; EnsureTaskIdentity (the database) and the
+// task paths (admission, engine, chat: ensureTaskIdentity) refuse them too.
+func TestInventedScopesGetNoUID(t *testing.T) {
+	m := isolationTestManager(t)
+	ctx := context.Background()
+	iso, err := ResolveTaskIsolation(ctx, m.pg, TaskIsolationOptions{Mode: "audit", UIDRange: "23100-23109", Priv: testExecPriv, Epoch: "test-e1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.SetTaskIsolation(iso)
+	// The per-task layout in force, so the browser would allocate (and prepare
+	// directories) for any scope that got past the check.
+	m.identities.layout = &taskLayout{dataDir: t.TempDir(), legacy: testExecPriv, rng: iso.Range, m: m}
+	s := &Server{m: m, execPriv: testExecPriv, ctx: ctx, browser: newSharedBrowser(ctx, sharedBrowserConfig{})}
+	for _, body := range []string{`{"task_id": 987654321}`, `{"session_id": "conv-987654321"}`} {
+		w := httptest.NewRecorder()
+		s.browserStart(w, httptest.NewRequest(http.MethodPost, "/api/browser/start", bytes.NewBufferString(body)))
+		if w.Code != 404 || !strings.Contains(w.Body.String(), "not found") {
+			t.Fatalf("browser start with %s: HTTP %d %s", body, w.Code, w.Body.String())
+		}
+	}
+	if n := execIdentityRows(t, m); n != 0 {
+		t.Fatalf("%d uid(s) allocated for invented scopes", n)
+	}
+
+	for _, scope := range []db.TargetScopeRef{{TaskID: 987654321}, {ConversationID: 987654321}} {
+		if _, _, err := m.EnsureTaskIdentity(ctx, scope); !errors.Is(err, db.ErrExecIdentityNoScope) {
+			t.Fatalf("EnsureTaskIdentity(%+v): %v", scope, err)
+		}
+	}
+	if err := m.ensureTaskIdentity(ctx, "987654321"); err == nil || !strings.Contains(err.Error(), "not a live task") {
+		t.Fatalf("ensureTaskIdentity of an invented task: %v", err)
+	}
+	// A real task that was deleted gets none either.
+	task, err := m.CreateTask("invented scopes", "deleted", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.DeleteTask(task.ID, DeleteTaskOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ensureTaskIdentity(ctx, task.ID); err == nil {
+		t.Fatal("ensureTaskIdentity of a deleted task")
+	}
+	if _, _, err := m.EnsureTaskIdentity(ctx, db.TargetScopeRef{TaskID: mustTaskID(t, task.ID)}); !errors.Is(err, db.ErrExecIdentityNoScope) {
+		t.Fatalf("EnsureTaskIdentity of a deleted task: %v", err)
+	}
+	if n := execIdentityRows(t, m); n != 0 {
+		t.Fatalf("%d uid(s) allocated for invented or deleted scopes", n)
 	}
 }

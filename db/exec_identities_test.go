@@ -20,7 +20,7 @@ func convScope(id int64) TargetScopeRef { return TargetScopeRef{ConversationID: 
 
 func mustAlloc(t *testing.T, d *DB, s TargetScopeRef, lo, hi uint32, epoch string) (uint32, bool) {
 	t.Helper()
-	uid, fresh, err := d.AllocateExecIdentity(context.Background(), s, lo, hi, epoch)
+	uid, fresh, err := d.allocateExecIdentity(context.Background(), s, lo, hi, epoch, false)
 	if err != nil {
 		t.Fatalf("allocate %+v: %v", s, err)
 	}
@@ -119,16 +119,16 @@ func TestExecIdentityAllocation(t *testing.T) {
 		t.Fatalf("lookup conversation 7: %d %v %v", got, ok, err)
 	}
 	for _, bad := range []TargetScopeRef{{}, {TaskID: 1, ConversationID: 1}} {
-		if _, _, err := d.AllocateExecIdentity(ctx, bad, lo, hi, "e1"); err == nil {
+		if _, _, err := d.allocateExecIdentity(ctx, bad, lo, hi, "e1", false); err == nil {
 			t.Errorf("scope %+v accepted", bad)
 		}
 	}
 	for _, r := range [][2]uint32{{0, 5}, {5, 4}, {65530, 65536}} {
-		if _, _, err := d.AllocateExecIdentity(ctx, taskScope(99), r[0], r[1], "e1"); err == nil {
+		if _, _, err := d.allocateExecIdentity(ctx, taskScope(99), r[0], r[1], "e1", false); err == nil {
 			t.Errorf("range %v accepted", r)
 		}
 	}
-	if _, _, err := d.AllocateExecIdentity(ctx, taskScope(99), lo, hi, ""); err == nil {
+	if _, _, err := d.allocateExecIdentity(ctx, taskScope(99), lo, hi, "", false); err == nil {
 		t.Error("empty epoch accepted")
 	}
 
@@ -157,7 +157,7 @@ func TestExecIdentityAllocation(t *testing.T) {
 	}
 
 	// Range exhausted: 20000 released, 20001-20004 active. Fail closed.
-	_, _, err := d.AllocateExecIdentity(ctx, taskScope(200), lo, hi, "e1")
+	_, _, err := d.allocateExecIdentity(ctx, taskScope(200), lo, hi, "e1", false)
 	if !errors.Is(err, ErrExecIdentityExhausted) {
 		t.Fatalf("exhausted range: %v", err)
 	}
@@ -216,7 +216,7 @@ func TestExecIdentityEpochs(t *testing.T) {
 	if c == b || c == a {
 		t.Fatalf("task 3 in e2 got %d (a=%d, released b=%d)", c, a, b)
 	}
-	if _, _, err := d2.AllocateExecIdentity(ctx, taskScope(4), lo, hi, "e2"); !errors.Is(err, ErrExecIdentityExhausted) {
+	if _, _, err := d2.allocateExecIdentity(ctx, taskScope(4), lo, hi, "e2", false); !errors.Is(err, ErrExecIdentityExhausted) {
 		t.Fatalf("not-clean uid reused: %v", err)
 	}
 	rows, err := d2.ExecIdentities(ctx)
@@ -295,7 +295,7 @@ func TestExecIdentityConcurrentAllocation(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				uid, _, err := h.AllocateExecIdentity(ctx, s, 22000, 22999, "e1")
+				uid, _, err := h.allocateExecIdentity(ctx, s, 22000, 22999, "e1", false)
 				out <- res{s, uid, err}
 			}()
 		}
@@ -397,5 +397,54 @@ func TestUnusedExecUIDsAndReleaseAll(t *testing.T) {
 	}
 	if _, err := d.ReleaseAllExecIdentities(ctx, ""); err == nil {
 		t.Fatal("release all without an epoch")
+	}
+}
+
+// TestExecIdentityNeedsAnExistingScope: an invented task or conversation id gets
+// no uid; a real one does, an archived task's row still counts (its restore
+// takes a uid before the row is live again), and a deleted task's does not.
+func TestExecIdentityNeedsAnExistingScope(t *testing.T) {
+	d := execIDsDB(t)
+	ctx := context.Background()
+	const lo, hi = 23500, 23509
+	for _, s := range []TargetScopeRef{taskScope(987654321), convScope(987654321)} {
+		if _, _, err := d.AllocateExecIdentity(ctx, s, lo, hi, "e1"); !errors.Is(err, ErrExecIdentityNoScope) {
+			t.Fatalf("allocate for invented %+v: %v", s, err)
+		}
+	}
+	var n int
+	if err := d.QueryRow(`SELECT count(*) FROM exec_identities`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("rows after invented scopes: %d %v", n, err)
+	}
+	task, err := d.CreateTask("exec identity scope", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conv, err := d.CreateConversation("agent", "exec identity scope", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []TargetScopeRef{taskScope(task.ID), convScope(conv.ID)} {
+		if _, fresh, err := d.AllocateExecIdentity(ctx, s, lo, hi, "e1"); err != nil || !fresh {
+			t.Fatalf("allocate for %+v: %v %v", s, fresh, err)
+		}
+		if _, _, err := d.ReleaseExecIdentity(ctx, s, "e1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.Exec(`UPDATE tasks SET archived_at=now(), deleted_at=now() WHERE id=$1`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.AllocateExecIdentity(ctx, taskScope(task.ID), lo, hi, "e1"); err != nil {
+		t.Fatalf("allocate for an archived task: %v", err)
+	}
+	if _, _, err := d.ReleaseExecIdentity(ctx, taskScope(task.ID), "e1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeleteTask(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.AllocateExecIdentity(ctx, taskScope(task.ID), lo, hi, "e1"); !errors.Is(err, ErrExecIdentityNoScope) {
+		t.Fatalf("allocate for a deleted task: %v", err)
 	}
 }

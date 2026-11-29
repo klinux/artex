@@ -626,6 +626,16 @@ allocation. Clarifications and deviations found while implementing:
   database. The server pings the lock session every 15 s and takes the lock
   again on a new session if the old one died (a database restart); if
   `revert-layout` took it in between, the server shuts down (exit 1).
+- Allocation needs a real scope. `exec_identities` has no foreign key, so the
+  allocation itself checks the scope: `AllocateExecIdentity` locks the task row
+  (any state: an archived task keeps its row and gets a uid back at its
+  restore) or the conversation row `FOR KEY SHARE` in its transaction and
+  fails with "no such task or conversation" otherwise; a concurrent delete
+  waits for the commit and then releases the uid. On top of that the task paths
+  (admission, `Engine.Run`, task chat) allocate only for a task the Manager
+  still holds (not deleted or archived), and `/api/browser/start` answers 404
+  for an unknown or deleted task or conversation before allocating, so an
+  invented id cannot use up the range.
 - Testing a *command*-kind custom tool from the UI has no scope, so under the
   per-task layout its Bash is refused (script tools run as the untasked uid).
 - The CDP token check by socket owner stays in P2 (a `TODO(P2)` marks it in

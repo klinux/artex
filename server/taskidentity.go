@@ -253,6 +253,9 @@ func (m *Manager) EnsureTaskIdentity(ctx context.Context, scope pgdb.TargetScope
 		if errors.Is(err, pgdb.ErrExecIdentityExhausted) {
 			return execid.Identity{}, false, fmt.Errorf("%s cannot start: %w", scopeLabel(scope), err)
 		}
+		if errors.Is(err, pgdb.ErrExecIdentityNoScope) {
+			return execid.Identity{}, false, fmt.Errorf("%s cannot start: %w", scopeLabel(scope), err)
+		}
 		return execid.Identity{}, false, fmt.Errorf("%s cannot start: allocate an executor uid: %w", scopeLabel(scope), err)
 	}
 	id := execid.IdentityFor(uid)
@@ -264,6 +267,9 @@ func (m *Manager) EnsureTaskIdentity(ctx context.Context, scope pgdb.TargetScope
 }
 
 // ensureTaskIdentity is EnsureTaskIdentity for a task id as the engine stores it.
+// The task must be a live one of this Manager (admission, the engine, task chat
+// run only those): a forgotten task (deleted, archived) gets no uid, even through
+// a stale handle. AllocateExecIdentity checks the task row on top of that.
 func (m *Manager) ensureTaskIdentity(ctx context.Context, taskID string) error {
 	if !m.TaskIdentitiesEnabled() {
 		return nil
@@ -271,6 +277,9 @@ func (m *Manager) ensureTaskIdentity(ctx context.Context, taskID string) error {
 	id, err := strconv.ParseInt(taskID, 10, 64)
 	if err != nil || id <= 0 {
 		return fmt.Errorf("task %q cannot start: no numeric id for its executor identity", taskID)
+	}
+	if _, ok := m.Task(taskID); !ok {
+		return fmt.Errorf("task %s cannot start: it is not a live task", taskID)
 	}
 	_, _, err = m.EnsureTaskIdentity(ctx, pgdb.TargetScopeRef{TaskID: id})
 	return err
