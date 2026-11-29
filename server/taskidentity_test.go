@@ -221,7 +221,9 @@ func TestTaskIdentityAuditAllocates(t *testing.T) {
 	}
 
 	// A new epoch with a sweeper that proves the released uid clean frees it.
-	if _, _, err := m.pg.ReleaseExecIdentity(ctx, db.TargetScopeRef{ConversationID: convs[1]}, "test-e1"); err != nil {
+	if uid, _, err := m.pg.BeginExecIdentityRelease(ctx, db.TargetScopeRef{ConversationID: convs[1]}, "test"); err != nil {
+		t.Fatal(err)
+	} else if err := m.pg.CompleteExecIdentityRelease(ctx, uid, "test-e1"); err != nil {
 		t.Fatal(err)
 	}
 	sw := &cleanSweeper{}

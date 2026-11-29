@@ -690,7 +690,7 @@ func TestPerTaskReapKillsOnlyOneUIDAsRoot(t *testing.T) {
 
 // TestPerTaskUnverifiedReapKeepsUIDAsRoot: when /proc cannot be read after the
 // reap (here: permission denied on a status), the reap is not verified, so the
-// release fails and the uid stays active.
+// release fails and the uid is quarantined, still bound to its task.
 func TestPerTaskUnverifiedReapKeepsUIDAsRoot(t *testing.T) {
 	f := newPerTaskFixture(t)
 	f.start()
@@ -700,8 +700,8 @@ func TestPerTaskUnverifiedReapKeepsUIDAsRoot(t *testing.T) {
 	if err := f.m.releaseScopeIdentity(context.Background(), scope); err == nil || !strings.Contains(err.Error(), "verify the reap") {
 		t.Fatalf("release with an unreadable /proc: %v", err)
 	}
-	if uid, ok, err := f.m.pg.ExecIdentityForScope(context.Background(), scope); err != nil || !ok || uid != uidA {
-		t.Fatalf("uid after an unverified reap: %d %v %v, want %d still active", uid, ok, err, uidA)
+	if r, ok, err := f.m.pg.ExecIdentityByUID(context.Background(), uidA); err != nil || !ok || r.State != db.ExecIdentityQuarantined || r.TaskID != f.taskA || !strings.Contains(r.Reason, "verify the reap") {
+		t.Fatalf("uid after an unverified reap: %+v %v %v, want %d quarantined", r, ok, err, uidA)
 	}
 }
 

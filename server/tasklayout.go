@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"strconv"
@@ -102,7 +103,7 @@ func (m *Manager) releaseScopeIdentity(ctx context.Context, scope pgdb.TargetSco
 		return nil
 	}
 	defer r.cache.Delete(scope)
-	uid, ok, err := r.pg.ExecIdentityForScope(ctx, scope)
+	uid, ok, err := r.pg.BeginExecIdentityRelease(ctx, scope, "released")
 	if err != nil {
 		return fmt.Errorf("release the executor uid of %s: %w", scopeLabel(scope), err)
 	}
@@ -113,10 +114,14 @@ func (m *Manager) releaseScopeIdentity(ctx context.Context, scope pgdb.TargetSco
 	// were only recorded), so there is nothing to reap.
 	if r.layout != nil {
 		if err := reapExecUID(uid); err != nil {
-			return fmt.Errorf("release the executor uid %d of %s: %w", uid, scopeLabel(scope), err)
+			err = fmt.Errorf("release the executor uid %d of %s: %w", uid, scopeLabel(scope), err)
+			if qerr := r.pg.QuarantineExecIdentity(ctx, uid, err.Error()); qerr != nil {
+				err = errors.Join(err, qerr)
+			}
+			return err
 		}
 	}
-	if _, _, err := r.pg.ReleaseExecIdentity(ctx, scope, string(r.iso.Epoch)); err != nil {
+	if err := r.pg.CompleteExecIdentityRelease(ctx, uid, string(r.iso.Epoch)); err != nil {
 		return fmt.Errorf("release the executor uid %d of %s: %w", uid, scopeLabel(scope), err)
 	}
 	log.Printf("[isolation] %s: executor uid %d released (epoch %s); it is not handed out again in this container's lifetime", scopeLabel(scope), uid, r.iso.Epoch)

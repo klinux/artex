@@ -678,11 +678,17 @@ func (l *taskLayout) apply(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read exec identities: %w", err)
 	}
+	// A scope whose uid is draining or quarantined gets no uid here (the
+	// allocation refuses it) and its directories become root-only, as the end
+	// of its release leaves them; the release is retried after the layout.
+	held := map[pgdb.TargetScopeRef]bool{}
 	for _, r := range rows {
-		if r.State != pgdb.ExecIdentityActive {
-			continue
+		switch r.State {
+		case pgdb.ExecIdentityActive:
+			owner[r.Scope()] = execid.IdentityFor(r.UID)
+		case pgdb.ExecIdentityDraining, pgdb.ExecIdentityQuarantined:
+			held[r.Scope()] = true
 		}
-		owner[pgdb.TargetScopeRef{TaskID: r.TaskID, ConversationID: r.ConversationID}] = execid.IdentityFor(r.UID)
 	}
 	tasks, err := pg.ListTasks()
 	if err != nil {
@@ -690,7 +696,7 @@ func (l *taskLayout) apply(ctx context.Context) error {
 	}
 	for _, t := range tasks {
 		scope := pgdb.TargetScopeRef{TaskID: t.ID}
-		if _, ok := owner[scope]; ok || !openTask(t) {
+		if _, ok := owner[scope]; ok || held[scope] || !openTask(t) {
 			continue
 		}
 		id, ok, err := l.m.EnsureTaskIdentity(ctx, scope)
@@ -1113,7 +1119,9 @@ func RevertTaskLayout(ctx context.Context, pg *pgdb.DB, mode execid.Mode, priv E
 		return err
 	}
 	for _, r := range rows {
-		if r.State == pgdb.ExecIdentityActive {
+		// Draining and quarantined uids may still have processes too; they stay
+		// quarantined (ReleaseAllExecIdentities) for a per-task start to retry.
+		if r.State == pgdb.ExecIdentityActive || r.State == pgdb.ExecIdentityDraining || r.State == pgdb.ExecIdentityQuarantined {
 			if err := reapExecUID(r.UID); err != nil {
 				return err
 			}

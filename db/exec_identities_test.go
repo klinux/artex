@@ -204,14 +204,7 @@ func TestExecIdentityEpochs(t *testing.T) {
 	if err != nil || len(cands) != 1 || cands[0] != b {
 		t.Fatalf("sweep candidates in e2: %v %v", cands, err)
 	}
-	var sw execid.Sweeper = execid.NotCleanSweeper{}
-	for _, uid := range cands {
-		if clean, _ := sw.Clean(ctx, uid); clean {
-			if _, err := d2.MarkExecIdentityFree(ctx, uid, "e2"); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
+	// Not clean: nothing is marked free.
 	c, _ := mustAlloc(t, d2, taskScope(3), lo, hi, "e2")
 	if c == b || c == a {
 		t.Fatalf("task 3 in e2 got %d (a=%d, released b=%d)", c, a, b)
