@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -330,6 +331,17 @@ func (s *transparentServer) handleConn(client net.Conn) {
 	if isSelfRedirect(origIP, origPort, s.ln.Addr()) {
 		return
 	}
+	// Task attribution (attribution.go). The client socket of a redirected
+	// connection is connected to the original destination, not to this
+	// listener, so that is the address its owner is looked up with.
+	// TODO(P2b): refuse an unknown or unattributed policed owner here.
+	var attr Attribution
+	var looked bool
+	if ip, ok := netip.AddrFromSlice(origIP.To4()); ok {
+		attr, looked = s.t.attributeConn(client, netip.AddrPortFrom(ip, uint16(origPort)))
+	} else {
+		attr, looked = s.t.attributeConn(client, netip.AddrPort{})
+	}
 
 	// 2. Enforce max concurrent streams before touching policy or dialing.
 	select {
@@ -342,7 +354,8 @@ func (s *transparentServer) handleConn(client net.Conn) {
 	// 3. Apply the same egress governor and target gate before dialing.
 	host := origIP.String()
 	targetAddr := net.JoinHostPort(host, strconv.Itoa(origPort))
-	upstream, err := s.dialTarget(targetAddr)
+	s.t.observe(ConnTransparent, targetAddr, attr, looked)
+	upstream, err := s.dialTarget(targetAddr, attr, looked)
 	if err != nil {
 		return
 	}
@@ -388,6 +401,7 @@ func (s *transparentServer) handleConn(client net.Conn) {
 			Truncated: c2sCap.truncated || s2cCap.truncated,
 			C2SData:   c2sCap.buf,
 			S2CData:   s2cCap.buf,
+			Scope:     attr.recordScope(),
 		}, s.cfg.PreviewBytes); err != nil {
 			slog.Error("[traffic/transparent] failed to record raw TCP stream", "target", targetAddr, "err", err)
 		}
@@ -429,12 +443,15 @@ func (s *transparentServer) recoverOriginalDst(client net.Conn) (net.IP, int, er
 	}
 }
 
-func (s *transparentServer) dialTarget(targetAddr string) (net.Conn, error) {
+func (s *transparentServer) dialTarget(targetAddr string, attr Attribution, looked bool) (net.Conn, error) {
 	baseCtx := context.Background()
 	if s.cfg.BaseContext != nil {
 		if ctx := s.cfg.BaseContext(); ctx != nil {
 			baseCtx = ctx
 		}
+	}
+	if looked {
+		baseCtx = WithAttribution(baseCtx, attr)
 	}
 	stopCtx, stopCancel := context.WithCancel(baseCtx)
 	defer stopCancel()

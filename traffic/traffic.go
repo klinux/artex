@@ -299,6 +299,11 @@ type Traffic struct {
 	// via StartTransparentTCP (P4.1b).
 	transparentMu sync.Mutex
 	transparent   *transparentServer
+	// attributor maps client connections to their task or conversation
+	// (attribution.go); nil while per-task isolation is off.
+	attributor atomic.Pointer[Attributor]
+	// clientAttrs holds the attribution of each live MITM client connection.
+	clientAttrs sync.Map // ClientConn.Id -> *clientAttr
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -748,7 +753,9 @@ func proxyCausedErr(err error) bool {
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
 func (t *Traffic) record(f *mproxy.Flow) {
-	t.recordViews(flowRequestView(f.Request), flowResponseView(f.Response), nil)
+	rq := flowRequestView(f.Request)
+	rq.scope = t.flowScope(f)
+	t.recordViews(rq, flowResponseView(f.Response), nil)
 }
 
 // requestView is the request an exchange records: what the client sent, which
