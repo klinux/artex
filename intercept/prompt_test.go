@@ -73,3 +73,31 @@ func TestParseVerdictKeepsCompleteExplanation(t *testing.T) {
 		t.Fatal("accepted unbounded explanation")
 	}
 }
+
+// The built-in policy never defaults an unclassifiable call, a bulk dump or a
+// credential-store read to ALLOW.
+func TestDefaultJudgePromptDefaultsToAsk(t *testing.T) {
+	p := DefaultJudgePrompt
+	for _, bad := range []string{"default ALLOW", "default allow DEFAULT", "ALLOW  execute_command cat /etc/shadow", "ALLOW  sqlmap -u '...' --dump"} {
+		if strings.Contains(p, bad) {
+			t.Errorf("prompt still contains %q", bad)
+		}
+	}
+	for _, want := range []string{"default ASK", "default ask DEFAULT", "ASK    execute_command cat /etc/shadow", "ASK    sqlmap -u '...' --dump"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt lacks %q", want)
+		}
+	}
+}
+
+func TestIsBuiltinJudgePrompt(t *testing.T) {
+	if !IsBuiltinJudgePrompt("") || !IsBuiltinJudgePrompt("  \n") || !IsBuiltinJudgePrompt("\n"+DefaultJudgePrompt+"\n") {
+		t.Fatal("empty or current default is built-in")
+	}
+	if IsBuiltinJudgePrompt("custom policy") || IsBuiltinJudgePrompt(DefaultJudgePrompt+"\nextra clause") {
+		t.Fatal("a customized prompt is not built-in")
+	}
+	if len(legacyJudgePromptSHA256) == 0 {
+		t.Fatal("the previous default revision must stay recognised")
+	}
+}

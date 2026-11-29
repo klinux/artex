@@ -18,6 +18,13 @@ var PersistenceTools = []string{
 	"create_skill", "update_skill_file",
 }
 
+// IsPersistenceCall reports whether a call runs a persistence tool, directly or
+// through the ExecuteExtraTool wrapper.
+func IsPersistenceCall(toolName string, input []byte) bool {
+	inner, _, _ := UnwrapExtraTool(toolName, input)
+	return IsPersistenceTool(toolName) || IsPersistenceTool(inner)
+}
+
 // IsPersistenceTool reports whether name is one of PersistenceTools.
 func IsPersistenceTool(name string) bool {
 	for _, t := range PersistenceTools {
@@ -33,7 +40,7 @@ func IsPersistenceTool(name string) bool {
 // answers, so the approval needs no other rule. User allow rules are not consulted:
 // an allow rule cannot skip the approval.
 func (i *Interceptor) MatchPersistence(toolName string, input []byte) (Decision, bool) {
-	if !IsPersistenceTool(toolName) {
+	if !IsPersistenceCall(toolName, input) {
 		return Decision{}, false
 	}
 	rules, err := i.rules()

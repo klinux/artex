@@ -248,5 +248,8 @@ func argvRuleMatches(tokens []string, toolName string, input []byte) bool {
 			return false
 		}
 	}
-	return true
+	// Flags after the prefix are free, except the per-program options that
+	// make the tool run code (nmap --script, sqlmap --os-shell, ...).
+	words, err := ParseSimpleCommand(in.Command)
+	return err == nil && !argvAllowArgsDenied(words)
 }

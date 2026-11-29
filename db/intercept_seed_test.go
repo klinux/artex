@@ -46,3 +46,75 @@ func TestDeleteEndpointPathPattern(t *testing.T) {
 		}
 	}
 }
+
+// The hardened v1 destructive-command patterns catch separated and reordered
+// flags (rm -r -f, kill -s KILL -1, iptables -t nat -F) without matching file
+// names that merely contain a dash.
+func TestHardenedBuiltinDestructivePatterns(t *testing.T) {
+	cases := []struct {
+		name    string
+		pattern string
+		hit     []string
+		miss    []string
+	}{
+		{"rm", rmRecursiveForcePattern,
+			[]string{
+				`{"command":"rm -rf /tmp/x"}`,
+				`{"command":"rm -fr /tmp/x"}`,
+				`{"command":"rm -r -f /tmp/x"}`,
+				`{"command":"rm -f -r /tmp/x"}`,
+				`{"command":"rm -R -f /tmp/x"}`,
+				`{"command":"rm -v -r --force /tmp/x"}`,
+				`{"command":"rm --force -r /tmp/x"}`,
+				`{"command":"rm -r -v -f /tmp/x"}`,
+				`{"command":"rm --recursive /tmp/x"}`,
+				`{"command":"rm --no-preserve-root /"}`,
+				`{"command":"rm \"-r\" \"-f\" x"}`,
+				`{"command":"cd /; rm -r -i -f etc"}`,
+			},
+			[]string{
+				`{"command":"rm -f my-file"}`,
+				`{"command":"rm -r my-folder"}`,
+				`{"command":"rm --force notes-ready.txt"}`,
+				`{"command":"rm -f a; ls -r"}`,
+				`{"command":"ls -rf"}`,
+			}},
+		{"kill", killAllPattern,
+			[]string{
+				`{"command":"kill -9 -1"}`,
+				`{"command":"kill -KILL -1"}`,
+				`{"command":"kill -s KILL -1"}`,
+				`{"command":"kill -s 9 -- -1"}`,
+				`{"command":"killall -9 nginx"}`,
+				`{"command":"killall -s KILL nginx"}`,
+			},
+			[]string{`{"command":"kill -9 1234"}`, `{"command":"killall nginx"}`}},
+		{"firewall", firewallFlushPattern,
+			[]string{
+				`{"command":"iptables -F"}`,
+				`{"command":"iptables -t nat -F"}`,
+				`{"command":"sudo ip6tables --flush INPUT"}`,
+				`{"command":"iptables-nft -w -F"}`,
+				`{"command":"nft flush ruleset"}`,
+			},
+			[]string{`{"command":"iptables -L -n"}`, `{"command":"iptables -A INPUT -j ACCEPT; grep -F x y"}`}},
+	}
+	for _, c := range cases {
+		re := regexp.MustCompile(c.pattern)
+		for _, s := range c.hit {
+			if !re.MatchString(s) {
+				t.Errorf("%s: should hit: %s", c.name, s)
+			}
+		}
+		for _, s := range c.miss {
+			if re.MatchString(s) {
+				t.Errorf("%s: false hit: %s", c.name, s)
+			}
+		}
+	}
+	// The v1 originals stay available for the in-place upgrade and are bypassable,
+	// which is why v4 exists.
+	if regexp.MustCompile(v1RmRecursiveForcePattern).MatchString(`{"command":"rm -r -f /tmp/x"}`) {
+		t.Fatal("v1 rm pattern unexpectedly handles separated flags")
+	}
+}

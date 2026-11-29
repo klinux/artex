@@ -516,7 +516,9 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 		AskTimeoutAction:  i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
 	}
 	// Prompt: stored value if non-empty, else the built-in template.
-	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
+	// A stored copy of an earlier built-in revision also resolves to the current
+	// template, so upgrades of the default reach deployments that never customized it.
+	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && !IsBuiltinJudgePrompt(v) {
 		c.Prompt = v
 	} else {
 		c.Prompt = DefaultJudgePrompt
@@ -576,7 +578,7 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 	// Store the prompt only when it differs from the built-in template, so version
 	// updates to DefaultJudgePrompt flow through for users who never customized it.
 	promptToStore := ""
-	if strings.TrimSpace(c.Prompt) != "" && strings.TrimSpace(c.Prompt) != strings.TrimSpace(DefaultJudgePrompt) {
+	if !IsBuiltinJudgePrompt(c.Prompt) {
 		promptToStore = c.Prompt
 	}
 	if err := i.db.SetSetting(settingJudgePrompt, promptToStore); err != nil {
@@ -717,15 +719,24 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 		return storeUnreadableDecision(), true
 	}
 	for _, r := range rules {
-		if ruleMatches(r, toolName, input) {
+		matched, unparsed := ruleMatchCall(r, toolName, input)
+		if matched || unparsed {
 			msg := r.Message
 			if msg == "" {
 				msg = defaultMessage(r.Action, r.Name)
 			}
+			action := r.Action
+			if unparsed {
+				// The argv rule could not be evaluated: the command does not parse,
+				// yet bash runs the lines before a syntax error. Fail closed to a
+				// human instead of falling through to allow.
+				action = "ask"
+				msg = "the Bash command could not be parsed, so intercept rule [" + r.Name + "] cannot be evaluated; manual approval required"
+			}
 			configJSON, _ := json.Marshal(r.InterceptRule)
 			return Decision{
 				RuleName: r.Name, ConfigDigest: digestInput(configJSON),
-				Action:         r.Action,
+				Action:         action,
 				Message:        msg,
 				RuleID:         r.ID,
 				TimeoutEnabled: r.TimeoutEnabled,
@@ -754,7 +765,7 @@ func (i *Interceptor) MatchBuiltin(toolName string, input []byte) (Decision, boo
 	if !loaded && i.db == nil {
 		return Decision{}, false
 	}
-	if !i.IsToolEnabled(toolName) {
+	if !i.IsCallEnabled(toolName, input) {
 		return Decision{}, false
 	}
 	rules, err := i.rules()
@@ -805,9 +816,50 @@ func (i *Interceptor) SetRulesForTest(rules []db.InterceptRule) {
 	i.mu.Unlock()
 }
 
+// ruleMatches is the conservative yes/no form of ruleMatch: a deny/ask argv rule
+// that could not be evaluated because the command did not parse counts as a match.
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {
-	if r.bad {
+	matched, unparsed := ruleMatchCall(r, toolName, input)
+	return matched || unparsed
+}
+
+// ruleMatchCall is ruleMatch over both views of a call: as sent, and for an
+// ExecuteExtraTool wrapper also as the inner tool it runs (tool_name + params),
+// so a rule written against the inner tool name or its input still applies when
+// the tool is dispatched through the wrapper. A rule written against the
+// wrapper keeps matching.
+func ruleMatchCall(r compiledRule, toolName string, input []byte) (matched, unparsed bool) {
+	matched, unparsed = ruleMatch(r, toolName, input)
+	if matched {
+		return true, false
+	}
+	if inner, params, ok := UnwrapExtraTool(toolName, input); ok {
+		m, u := ruleMatch(r, inner, params)
+		if m {
+			return true, false
+		}
+		unparsed = unparsed || u
+	}
+	return false, unparsed
+}
+
+// IsCallEnabled reports whether a call enters the rule system: its tool is
+// enabled, or it is an ExecuteExtraTool wrapper whose inner tool is enabled.
+func (i *Interceptor) IsCallEnabled(toolName string, input []byte) bool {
+	if i.IsToolEnabled(toolName) {
 		return true
+	}
+	inner, _, ok := UnwrapExtraTool(toolName, input)
+	return ok && i.IsToolEnabled(inner)
+}
+
+// ruleMatch reports whether r matches the call. unparsed is set (with matched
+// false) when r is a deny/ask argv rule and the Bash command, or a nested payload,
+// could not be parsed: the rule cannot be evaluated, and bash would still run the
+// lines before the syntax error.
+func ruleMatch(r compiledRule, toolName string, input []byte) (matched, unparsed bool) {
+	if r.bad {
+		return true, false
 	}
 	if r.MatchType == "argv" {
 		// Bash only, on the parsed command; match_target is always tool_input.
@@ -817,14 +869,14 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 		// and recursing into eval / shell -c payloads.
 		if r.Action == "allow" {
 			if CheckArgvAllow(r.argv) != nil {
-				return false
+				return false, false
 			}
-			return r.MatchTarget == "tool_input" && argvRuleMatches(r.argv, toolName, input)
+			return r.MatchTarget == "tool_input" && argvRuleMatches(r.argv, toolName, input), false
 		}
-		if r.Action == "deny" || r.Action == "ask" {
-			return r.MatchTarget == "tool_input" && argvCompoundMatches(r.argv, toolName, input)
+		if (r.Action == "deny" || r.Action == "ask") && r.MatchTarget == "tool_input" {
+			return argvCompoundMatches(r.argv, toolName, input)
 		}
-		return false
+		return false, false
 	}
 	var subject string
 	switch r.MatchTarget {
@@ -833,12 +885,12 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 	case "tool_input":
 		subject = string(input)
 	default:
-		return false
+		return false, false
 	}
 	if r.MatchType == "regex" {
-		return r.re != nil && r.re.MatchString(subject)
+		return r.re != nil && r.re.MatchString(subject), false
 	}
-	return strings.Contains(subject, r.Pattern)
+	return strings.Contains(subject, r.Pattern), false
 }
 
 func defaultMessage(action, name string) string {

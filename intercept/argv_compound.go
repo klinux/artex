@@ -34,26 +34,42 @@ type callWord struct {
 // recurses into eval, shell -c, env -S, flock -c, and parallel command-string
 // payloads up to argvMaxNestedPayloads deep.
 //
-// Parse errors never panic and always return false (no match).
-func argvCompoundMatches(tokens []string, toolName string, input []byte) bool {
+// Parse errors never panic. matched is true only for a call actually found in
+// the AST. unparsed is true when no call matched but the command, or a nested
+// payload that was reached (bash -c, eval, ...), could not be parsed: bash still
+// runs the lines before a syntax error, so the caller must not treat that as a
+// clean miss (fail open). Match turns it into ask.
+func argvCompoundMatches(tokens []string, toolName string, input []byte) (matched, unparsed bool) {
 	if toolName != "Bash" || len(tokens) == 0 {
-		return false
+		return false, false
 	}
 	var in struct {
 		Command string `json:"command"`
 	}
 	if json.Unmarshal(input, &in) != nil {
-		return false
+		return false, false
 	}
 	if strings.TrimSpace(in.Command) == "" {
-		return false
+		return false, false
 	}
-	return bashCommandMatchesArgv(tokens, in.Command, 0)
+	q := &argvQuery{tokens: tokens}
+	if bashCommandMatchesArgv(q, in.Command, 0) {
+		return true, false
+	}
+	return false, q.parseFailed
 }
 
-func bashCommandMatchesArgv(rule []string, command string, depth int) bool {
+// argvQuery is one deny/ask argv rule being matched; parseFailed records that
+// some command text on the walk could not be parsed.
+type argvQuery struct {
+	tokens      []string
+	parseFailed bool
+}
+
+func bashCommandMatchesArgv(rule *argvQuery, command string, depth int) bool {
 	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
 	if err != nil {
+		rule.parseFailed = true
 		return false
 	}
 	matched := false
@@ -81,11 +97,11 @@ func bashCommandMatchesArgv(rule []string, command string, depth int) bool {
 // callMatchesArgv checks a single call's argv against rule, stripping known
 // wrappers repeatedly and recursing into nested Bash payloads up to
 // argvMaxNestedPayloads deep.
-func callMatchesArgv(rule []string, argv []callWord, depth int) bool {
+func callMatchesArgv(rule *argvQuery, argv []callWord, depth int) bool {
 	if len(argv) == 0 {
 		return false
 	}
-	if argvMatchesRulePrefix(rule, argv) {
+	if argvMatchesRulePrefix(rule.tokens, argv) {
 		return true
 	}
 	if !argv[0].Literal || argv[0].Value == "" {
@@ -441,7 +457,7 @@ func evalPayload(args []callWord) (string, bool) {
 // value is re-parsed as a Bash line at depth+1), NAME=VALUE assignments, and
 // any trailing wrapped command. Unknown options are over-approximated (tried
 // as 0-arg and, when applicable, 1-arg) up to argvMaxWrapperCandidates.
-func envMatchesArgv(rule []string, args []callWord, depth int) bool {
+func envMatchesArgv(rule *argvQuery, args []callWord, depth int) bool {
 	spec := wrapperSpecs["env"]
 	checkSplitString := func(val string) bool {
 		if depth >= argvMaxNestedPayloads || strings.TrimSpace(val) == "" {
@@ -598,7 +614,7 @@ func envMatchesArgv(rule []string, args []callWord, depth int) bool {
 // findExecMatches walks every -exec, -execdir, -ok, and -okdir clause inside a
 // find invocation (terminated by literal ";" or "+") and runs callMatchesArgv
 // on each wrapped command.
-func findExecMatches(rule []string, args []callWord, depth int) bool {
+func findExecMatches(rule *argvQuery, args []callWord, depth int) bool {
 	for i := 0; i < len(args); i++ {
 		if !args[i].Literal {
 			continue
@@ -628,7 +644,7 @@ func findExecMatches(rule []string, args []callWord, depth int) bool {
 
 // flockMatchesArgv handles both "flock [opts] <file> <cmd...>" and
 // "flock [opts] <file> -c <cmd-string>" / "flock [opts] -c <cmd-string> <file>".
-func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
+func flockMatchesArgv(rule *argvQuery, args []callWord, depth int) bool {
 	spec := wrapperSpecs["flock"]
 	i := 0
 	for i < len(args) {
@@ -770,7 +786,7 @@ func flockMatchesArgv(rule []string, args []callWord, depth int) bool {
 //
 // Note: "parallel -a FILE" / "--arg-file FILE" and "parallel :::: FILE" read
 // command lines from a file that the matcher does not read.
-func parallelMatchesArgv(rule []string, args []callWord, depth int) bool {
+func parallelMatchesArgv(rule *argvQuery, args []callWord, depth int) bool {
 	isParallelSep := func(w callWord) bool {
 		return w.Literal && (w.Value == ":::" || w.Value == ":::+" || w.Value == "::::" || w.Value == "::::+")
 	}
