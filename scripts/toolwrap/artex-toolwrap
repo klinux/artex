@@ -1,0 +1,178 @@
+#!/bin/sh
+# artex-toolwrap: run a recon tool through the agent's proxy explicitly (D8).
+#
+# The agents' shells get the local ARTEX proxy in HTTP(S)_PROXY (agent.proxyEnv).
+# Several tools in the image ignore those variables and connect directly, which
+# under ARTEX_TASK_ISOLATION=on means a reject instead of a gated, recorded
+# request (verified against the pinned versions, docs/design/task-egress-
+# isolation.md "P4b status"):
+#
+#   nuclei, katana, subfinder, dalfox: ignore the variables -> proxy flag added
+#   bbot: modules ignore them -> -c web.http_proxy added
+#   httpx, ffuf: honour them -> flag added anyway, so the path is explicit
+#   ProjectDiscovery tools also get -duc: their update check would otherwise
+#   reach api.pdtm.sh through the proxy on every run (a refused request).
+#   bbot also gets its pinned start-up data copied into the caller's HOME
+#   (bbot_seed), with or without a proxy variable.
+#
+# The tool is chosen by the name this script is called by (a symlink in
+# /usr/local/bin). Nothing is added when no proxy variable is set, when the
+# command line already names the tool's proxy option, or for subcommands that
+# take no proxy. This is a convenience for correct routing, not a boundary:
+# under `on` the per-uid firewall rejects a direct connection whatever the
+# tool does.
+set -u
+
+tools_dir=${ARTEX_TOOLWRAP_DIR:-/usr/local/lib/artex-tools}
+name=${0##*/}
+
+proxy=${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}
+
+# has ARG...: true when one of the remaining arguments of the command line
+# ("$@" of the caller, passed after a "--") equals ARG or starts with "ARG=".
+has() {
+	want=
+	while [ $# -gt 0 ] && [ "$1" != -- ]; do
+		want="$want $1"
+		shift
+	done
+	[ $# -gt 0 ] && shift
+	for a in "$@"; do
+		for w in $want; do
+			case $a in
+			"$w" | "$w"=*) return 0 ;;
+			esac
+		done
+	done
+	return 1
+}
+
+case $name in
+nuclei | httpx | katana | subfinder | ffuf | dalfox) real=$tools_dir/$name ;;
+bbot) real=${ARTEX_TOOLWRAP_BBOT:-/opt/bbot/bin/bbot} ;;
+*)
+	echo "artex-toolwrap: unknown tool name '$name'" >&2
+	exit 127
+	;;
+esac
+
+# bbot_seed copies bbot's pinned start-up data (Dockerfile, /opt/bbot-seed)
+# into the caller's HOME, so a scan starts without fetching it: the
+# cloudcheck provider list (copied on every run: cloudcheck fetches it again
+# once the file is 24 h old), tldextract's suffix list cache (once) and the
+# depsinstaller flag for the Ansible collection (added when missing). A
+# HOME that cannot be written is left alone: bbot then behaves as before.
+bbot_seed() {
+	seed=${ARTEX_TOOLWRAP_BBOT_SEED:-/opt/bbot-seed}
+	[ -d "$seed" ] && [ -n "${HOME:-}" ] || return 0
+	# tldextract follows XDG_CACHE_HOME (set for the agents, see
+	# server/execenv_unix.go); cloudcheck always reads $HOME/.cache.
+	cache=${XDG_CACHE_HOME:-$HOME/.cache}
+	status_dir=$HOME/.bbot/cache/depsinstaller
+	mkdir -p "$cache" "$HOME/.cache/cloudcheck" "$status_dir" 2>/dev/null || return 0
+	cc=$HOME/.cache/cloudcheck/cloud_providers_v3.json
+	if cp "$seed/cache/cloudcheck/cloud_providers_v3.json" "$cc.tmp.$$" 2>/dev/null; then
+		mv -f "$cc.tmp.$$" "$cc"
+	fi
+	if [ ! -e "$cache/python-tldextract" ]; then
+		cp -R "$seed/cache/python-tldextract" "$cache/" 2>/dev/null
+	fi
+	status=$status_dir/setup_status.json
+	if [ ! -s "$status" ]; then
+		cp "$seed/home/.bbot/cache/depsinstaller/setup_status.json" "$status" 2>/dev/null
+	elif ! grep -q '"ansible:community.general": *true' "$status"; then
+		"${ARTEX_TOOLWRAP_BBOT_PYTHON:-/opt/bbot/bin/python}" - "$status" <<'PY' 2>/dev/null
+import json, sys
+p = sys.argv[1]
+with open(p) as f:
+    d = json.load(f)
+d["ansible:community.general"] = True
+with open(p, "w") as f:
+    json.dump(d, f)
+PY
+	fi
+	return 0
+}
+
+[ "$name" = bbot ] && bbot_seed
+
+if [ -z "$proxy" ]; then
+	exec "$real" "$@"
+fi
+
+# Flags are prepended with "set --", so the caller's arguments keep their
+# exact words. Each test runs on the original command line.
+case $name in
+nuclei)
+	has -duc -disable-update-check --disable-update-check -- "$@" || set -- -duc "$@"
+	has -p -proxy --proxy -- "$@" || set -- -proxy "$proxy" "$@"
+	;;
+httpx)
+	has -duc -disable-update-check --disable-update-check -- "$@" || set -- -duc "$@"
+	has -proxy --proxy -http-proxy --http-proxy -- "$@" || set -- -http-proxy "$proxy" "$@"
+	;;
+katana | subfinder)
+	has -duc -disable-update-check --disable-update-check -- "$@" || set -- -duc "$@"
+	has -proxy --proxy -- "$@" || set -- -proxy "$proxy" "$@"
+	;;
+ffuf)
+	has -x -- "$@" || set -- -x "$proxy" "$@"
+	;;
+bbot)
+	case " $* " in
+	*web.http_proxy=*) ;;
+	*) set -- -c "web.http_proxy=$proxy" "$@" ;;
+	esac
+	;;
+dalfox)
+	# dalfox 3.x (clap) takes --proxy only in scan mode: the subcommand
+	# "scan" and the legacy modes "url", "file", "pipe" and "sxss". Every
+	# other subcommand (server, payload, mcp, completion, version, help) and
+	# anything not recognised is left alone, a bare target too: that form
+	# takes no option at all (`dalfox URL --timeout 2` is refused), so the
+	# agent has to write `dalfox url URL` to get the proxy. The subcommand is the first argument that is
+	# neither a global option nor the value of one: the global options of
+	# the pinned dalfox are --config FILE, --debug, --no-color, -S/--silence,
+	# -h/--help and -V/--version, and only --config takes a value.
+	sub=
+	skip=
+	for a in "$@"; do
+		if [ -n "$skip" ]; then
+			skip=
+			continue
+		fi
+		case $a in
+		--config) skip=1 ;;
+		--) break ;;
+		-*) ;;
+		*)
+			sub=$a
+			break
+			;;
+		esac
+	done
+	case $sub in
+	scan | url | file | pipe | sxss) ;;
+	*) exec "$real" "$@" ;;
+	esac
+	has --proxy -- "$@" && exec "$real" "$@"
+	# Options go after the subcommand's other arguments, and before a "--"
+	# (after it --proxy would be a target): rotate the arguments once,
+	# inserting it in front of the first "--", or at the end.
+	n=$#
+	inserted=
+	while [ "$n" -gt 0 ]; do
+		a=$1
+		shift
+		if [ -z "$inserted" ] && [ "$a" = -- ]; then
+			set -- "$@" --proxy "$proxy"
+			inserted=1
+		fi
+		set -- "$@" "$a"
+		n=$((n - 1))
+	done
+	[ -n "$inserted" ] || set -- "$@" --proxy "$proxy"
+	;;
+esac
+
+exec "$real" "$@"

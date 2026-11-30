@@ -217,7 +217,18 @@ RUN set -eux; \
     node --version; npm --version
 # Pinned, checksum-verified recon binaries and the sqlmap checkout from the tools stage,
 # plus the baked nuclei template set (see the tools stage for why it is baked).
-COPY --from=tools /out/ /usr/local/bin/
+# The binaries live in /usr/local/lib/artex-tools; /usr/local/bin holds a symlink
+# per tool to artex-toolwrap, which adds the tool's own proxy flag from the
+# agent's HTTP(S)_PROXY (D8: nuclei, katana, subfinder and dalfox ignore the
+# variables) and -duc to the ProjectDiscovery tools. bbot gets the same below.
+COPY --from=tools /out/ /usr/local/lib/artex-tools/
+COPY scripts/toolwrap/artex-toolwrap /usr/local/bin/artex-toolwrap
+RUN set -eux; \
+    chmod 0755 /usr/local/bin/artex-toolwrap; \
+    for t in nuclei httpx katana subfinder ffuf dalfox; do \
+      test -x "/usr/local/lib/artex-tools/$t"; \
+      ln -s artex-toolwrap "/usr/local/bin/$t"; \
+    done
 COPY --from=tools /opt/sqlmap /opt/sqlmap
 COPY --from=tools /opt/nuclei-templates /opt/nuclei-templates
 # Read by nuclei in preference to $HOME/nuclei-templates, so root and the executor
@@ -254,7 +265,7 @@ RUN set -eux; \
     /opt/bbot/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-bbot.lock; \
     /opt/bbot/bin/python -c 'import bbot, sys; assert bbot.__version__ == sys.argv[1], bbot.__version__' "$BBOT_VERSION"; \
     rm -f /tmp/requirements-bbot.lock; \
-    ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
+    ln -s artex-toolwrap /usr/local/bin/bbot; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
       apt-get update; \
       apt-get install -y --no-install-recommends chromium; \
@@ -270,6 +281,36 @@ RUN set -eux; \
     bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs >/dev/null 2>&1 || true; \
     bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness,retirejs --no-color >/tmp/bbot-dry.log 2>&1 || true; \
     ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }
+
+# bbot's start-up data for a task's fresh, non-root HOME. A scan otherwise
+# fetches three things before it starts, and under task isolation each is a
+# refused request: the cloudcheck provider list
+# (raw.githubusercontent.com, refreshed when older than 24 h), the public
+# suffix list (publicsuffix.org, then raw.githubusercontent.com) and the
+# Ansible community.general collection (galaxy.ansible.com). They are
+# start-up dependencies, not task destinations, so they are baked here and
+# pinned:
+#   - cloudcheck: the provider list at a fixed commit, checked by digest;
+#   - public suffixes: tldextract's own snapshot (the version is pinned by
+#     requirements-bbot.lock), written to its cache under the key bbot's
+#     lookup uses, with every fetch forced to fail;
+#   - Ansible: bbot only installs the collection for its dependency
+#     installer, which scans skip (--no-deps); the seed marks it done.
+# artex-toolwrap copies the seed into the task's HOME on every bbot run.
+ARG CLOUDCHECK_DATA_COMMIT=30c5b3e6285d845d17dbf83ee2d3eb24a746798a
+ARG CLOUDCHECK_DATA_SHA256=729a35a000cb7cd433caefb888cf174c9f0cdd2db0d125d5696f7a7f2b9b521f
+RUN set -eux; \
+    seed=/opt/bbot-seed; \
+    mkdir -p "$seed/cache/cloudcheck" "$seed/home/.bbot/cache/depsinstaller"; \
+    curl -fsSL "https://raw.githubusercontent.com/blacklanternsecurity/cloudcheck/$CLOUDCHECK_DATA_COMMIT/cloud_providers_v3.json" \
+      -o "$seed/cache/cloudcheck/cloud_providers_v3.json"; \
+    echo "$CLOUDCHECK_DATA_SHA256  $seed/cache/cloudcheck/cloud_providers_v3.json" | sha256sum -c -; \
+    env -u TLDEXTRACT_CACHE HOME="$seed/home" XDG_CACHE_HOME="$seed/cache" \
+      HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 http_proxy=http://127.0.0.1:9 https_proxy=http://127.0.0.1:9 \
+      /opt/bbot/bin/python -c 'import tldextract; r = tldextract.extract("www.evilcorp.co.uk"); assert r.suffix == "co.uk", r'; \
+    test -n "$(find "$seed/cache/python-tldextract" -type f -path "*publicsuffix.org-tlds*")"; \
+    printf '{"ansible:community.general": true}\n' > "$seed/home/.bbot/cache/depsinstaller/setup_status.json"; \
+    chmod -R a+rX,go-w "$seed"
 
 
 # Preinstall Playwright MCP and CLI (globally) so no network download is needed at runtime.

@@ -65,6 +65,11 @@ Common tail for every run: `-om json,txt -o bbot-output -n <intent-name> -y --no
 Run bbot from your working directory (this intent's work directory, the
 default CWD) and keep `-o` relative: the output must land inside that
 directory, because `ingest_bbot` refuses any path outside it.
+Proxy: `bbot` in the image adds `-c web.http_proxy=<your proxy>` from
+`HTTPS_PROXY` (bbot's modules ignore the proxy variables). Do not pass your
+own `web.http_proxy`: requests that bypass the ARTEX proxy are refused under
+task isolation. bbot's DNS goes to the platform resolver, which rate-limits
+each task: prefer passive modules and small wordlists over `dnsbrute`.
 `--no-deps` is mandatory: module dependencies are baked into the image, and a
 scan-time dependency check would run pip, which fails (or hangs) under a
 program's egress allowlist. One scan per intent, named after it

@@ -38,7 +38,14 @@ services:
     # the host and to private/link-local ranges (firewall/apply.sh).
     security_opt:
       - "no-new-privileges:true"
+    # NET_ADMIN: the server installs the per-task egress firewall in this
+    # container's own network namespace when ARTEX_TASK_ISOLATION is audit or
+    # on (docs/task-isolation-audit-runbook.md). Agents never hold it.
+    cap_add: [NET_ADMIN]
     environment:
+      # off (default) | audit | on. The first audit/on start migrates the run
+      # directories to the per-task layout: read the runbook first.
+      ARTEX_TASK_ISOLATION: ${ARTEX_TASK_ISOLATION:-off}
       ARTEX_PG_HOST: postgres
       ARTEX_PG_PORT: "5432"
       ARTEX_PG_USER: artex
