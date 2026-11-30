@@ -341,6 +341,7 @@ table inet artex_egress {
 	}
 	chain output {
 		type filter hook output priority filter; policy accept;
+		meta skuid { 10001, 20000-29999 } ct state new ct mark set meta skuid
 		meta skuid { 10001, 20000-29999 } jump policed
 		meta skuid { 10001, 20000-29999 } counter reject with icmpx admin-prohibited
 	}
@@ -1264,8 +1265,8 @@ enforcing ruleset runs in tests only.
   on port 53, matched before NAT (Docker's 127.0.0.11 included). P3c:
   `firewallOptions.Teardown` gets the removed destinations after every
   narrowing update and release (conntrack by mark, `SOCK_DESTROY`); unset, a
-  revoked direct flow is rejected from its next outgoing packet. The
-  `ct mark` rule is not rendered yet.
+  revoked direct flow is rejected from its next outgoing packet. Done in P3c
+  (see "P3c status"): the `ct mark` rule and the teardown.
 - Tests: `egressfw/state_test.go` (generation, `CheckAllow`, listing parse,
   every kind of drift); `server/egressfirewall_test.go` (pin feed, install,
   refresh only on change, approval/revocation, teardown seam, each failure
@@ -1301,6 +1302,79 @@ enforcing ruleset runs in tests only.
   relay sets flushed from outside are rendered again by the watchdog; close
   empties the sets; with the table gone the binding is refused.
 
+P3c status (implemented; `egressfw/teardown*.go`, `egressfw/ruleset.go`,
+`egressfw/state.go`, `server/egressfirewall*.go`). Direct flows (the agent's
+own sockets) to a revoked destination are ended, not only rejected from the
+next packet.
+
+- Mark. The output chain opens with `meta skuid <policed> ct state new ct
+  mark set meta skuid`, in every mode (a statement, not a verdict): every new
+  flow of a policed uid carries its uid as conntrack mark, whatever its
+  verdict. The watchdog covers it: `State.CTMark` is read from the listing (a
+  `mangle` of `ct mark` with `meta skuid` in `output`), `Expect` requires it,
+  `Diff` reports it missing, and the output rule count includes it.
+- Selection (`egressfw.FlowFilter`). A flow is ended when a removed allow
+  entry covers its destination and none of the uid's current entries does
+  (`Keep`): removing a narrower entry under a wider one that stays cuts
+  nothing. Covering mirrors the set elements: port 0 is the whole address and
+  every protocol (ICMP included), a port is TCP and/or UDP to it.
+- Sockets first (`DestroySockets`): a sock_diag dump of the TCP sockets
+  (every state but LISTEN, TIME_WAIT and NEW_SYN_RECV) and the UDP sockets of
+  both families; those of the uid whose peer the filter selects are destroyed
+  with `SOCK_DESTROY`, named by the dumped `inet_diag_sockid`, cookie
+  included (a socket that reused the tuple is not hit). The agent sees
+  ECONNABORTED. An unconnected UDP socket names no peer and is left: each of
+  its datagrams to a removed destination is rejected. Without
+  `CONFIG_INET_DIAG_DESTROY` (EOPNOTSUPP) the server logs it once and goes
+  on: the flow is already dead from the agent's side (every packet rejected),
+  and the reap on task stop ends the socket.
+- Then conntrack (`FlushConntrack`, ctnetlink over `NETLINK_NETFILTER`, no
+  binary): a dump filtered by mark (`CTA_MARK`/`CTA_MARK_MASK`, both
+  families; the mark is checked again in user space), and each selected
+  entry deleted by its original tuple, id and zone as dumped (a reused tuple
+  with another id is refused by the kernel). Deviation from 5.7.1, which
+  names conntrack first: the sockets go first, so the entry the destroyed
+  socket's reset creates or refreshes is deleted too. Both are idempotent: an
+  entry or a socket gone meanwhile is not an error; an interrupted dump
+  (`NLM_F_DUMP_INTR`) is started again, three times, then is an error.
+- When. In `on`, after the ruleset change, on every narrowing: a narrowing
+  update (keep = the new list), the fallback that removes the chain when that
+  update fails, the release (`removeUID`, keep = nothing), and a full render
+  that narrows (an earlier failed update, a uid no longer active). The order
+  of 5.7.1 holds for the firewall part (DB change, gate caches, the set
+  update, then the teardown); the teardown runs inside the firewall update,
+  right after it, so it precedes the proxy registry close that the same hook
+  triggers next (the two concern different sockets: the agent's direct ones,
+  the server's upstream ones). Audit confines nothing, so it tears nothing
+  down and logs the lost destinations.
+- Failure (5.10). Retried twice (50 ms, 250 ms); then the uid fails closed
+  through the P3a path: its proxied flows revoked, its processes reaped, no
+  new process until a reconciliation succeeds ("pause" is that spawn
+  refusal; the task is not paused in the database). A failure found by a full
+  render is handled once `fw.mu` is released, and survives the render that
+  found it. On a release the network step fails, so the uid is reaped and
+  then quarantined. A conntrack entry left behind is harmless: no rule
+  accepts on `ct state`, so it cannot carry a packet past the sets.
+- Not covered: a server restart does not know what the previous process
+  had applied, so the start-up render tears nothing down; agent processes
+  that outlived a server crash keep their direct flows to destinations
+  revoked while the server was down, each packet judged by the restored sets
+  (rejected), until the release reaps them.
+- Tests: `egressfw/teardown_test.go` (filter, ctnetlink and sock_diag
+  encoding and decoding, selection, ACK/ENOENT, `NLM_F_DUMP_INTR`, malformed
+  replies); `egressfw/teardown_netns_linux_test.go` (`TestNetnsTeardown`,
+  kernel, namespace root: the revoked entry is deleted and a second flush
+  finds none, a kept destination is never flushed, `SOCK_DESTROY` ends a
+  live connection and leaves another); `egressfw` ruleset and state tests
+  (mark rule, watchdog); `server/egressfirewall_test.go` (keep after an
+  update and a full render, audit, retries, fail closed, release error);
+  netns (`ARTEX_NETNS_TEST=1 ... -test.run '^TestTeardownNetns$'`, task uids
+  through setpriv): revoking A's pin on a shared address ends A's
+  established flow there (ECONNABORTED) and deletes its conntrack entry;
+  A's flow to a kept address and B's flow to the same shared address stay up
+  with their entries; a new connection of A there is refused; A's release
+  ends its last flow; conntrack(8), when installed, checks the entries.
+
 Before `on` (checklist; `isolationEnforcementAvailable` stays false until
 every item is done):
 
@@ -1326,8 +1400,9 @@ every item is done):
   that race (TestRelayOwnerNetns, on and audit).
 - [ ] P3 firewall (nft ruleset and DNS stub), so a process cannot bypass the
   proxies. P3a done (ruleset wired, sets fed by pins, watchdog, fail closed,
-  NET_ADMIN, SOCKS5 UDP relay ports bound to their owner); left: the DNS
-  stub (P3b), direct-flow teardown (P3c).
+  NET_ADMIN, SOCKS5 UDP relay ports bound to their owner); P3c done
+  (direct-flow teardown: ct mark, `SOCK_DESTROY`, conntrack by mark); left:
+  the DNS stub (P3b).
 - [x] uid 10001 refused by the proxies in `on` (decided: no allowance).
 - [x] SOCKS5 UDP owner check enforced in `audit` too (decided: explicit
   exception, like the CDP owner check).
