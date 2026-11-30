@@ -2,7 +2,7 @@
 """Lab targets of the P4c real-tools matrix.
 
 One process serves every lab address (the container holds them all):
-  - HTTP on ports 80 and 8080: a small site whose body names the address it
+  - HTTP on ports 80, 8080 and 9100-9199 (one per matrix cell): a small site whose body names the address it
     was reached on ("ARTEX-LAB <ip>"), with links, a form and a query
     parameter for the crawlers and scanners;
   - a TCP banner on 22 (an SSH greeting) and plain accept-and-close
@@ -162,7 +162,9 @@ def main():
         k, v = kv.split("=", 1)
         ZONE[k.lower()] = v
     open(HITS, "a").close()
-    for port in (80, 8080):
+    # 80 and 8080, plus 9100-9199: one port per matrix HTTP cell, so each
+    # cell has its own destination.
+    for port in [80, 8080] + list(range(9100, 9200)):
         s = ThreadingHTTPServer(("0.0.0.0", port), Web)
         s.daemon_threads = True
         serve(s)

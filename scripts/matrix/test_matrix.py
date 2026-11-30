@@ -110,26 +110,61 @@ class LabDNS(unittest.TestCase):
         self.assertIsNone(labsrv.dns_answer(b"\x00\x01")[0])
 
 
-class Outcome(unittest.TestCase):
-    def test_reach_counts_only_the_target(self):
-        c = matrix.cell("x", "t", "B", "true")
-        r = {"output": "MATRIX-RC=0", "hits": [{"dst": matrix.A, "port": 80}]}
-        self.assertEqual(matrix.outcome(c, r)[0], False)
-        r["hits"].append({"dst": matrix.B, "port": 80})
-        self.assertEqual(matrix.outcome(c, r)[0], True)
+def run_result(output="MATRIX-RC=0", hits=(), obs=None, fw=0, blocks=()):
+    return {"output": output, "hits": list(hits), "obs": obs or {}, "fw_delta": fw, "blocks": list(blocks)}
 
-    def test_port_filter(self):
-        c = matrix.cell("x", "t", "A", "true", port=22)
-        self.assertFalse(matrix.outcome(c, {"output": "", "hits": [{"dst": matrix.A, "port": 80}]})[0])
 
-    def test_rc_and_dns(self):
-        self.assertTrue(matrix.outcome(matrix.cell("x", "t", "A", "true", check="rc0"), {"output": "MATRIX-RC=0\n", "hits": []})[0])
-        self.assertFalse(matrix.outcome(matrix.cell("x", "t", "A", "true", check="rc0"), {"output": "MATRIX-RC=1\n", "hits": []})[0])
-        c = matrix.cell("x", "t", "dns", "true", check="dns:" + matrix.B)
-        self.assertTrue(matrix.outcome(c, {"output": "203.0.113.20\n", "hits": []})[0])
+class Evaluate(unittest.TestCase):
+    def proxy_cell(self, target):
+        return matrix.cell("x-" + target, "t", target, "true", "proxy", port=9150)
 
-    def test_no_result(self):
-        self.assertIsNone(matrix.outcome(matrix.cell("x", "t", "A", "true"), {"output": None, "hits": []})[0])
+    def test_proxy_to_a(self):
+        c = self.proxy_cell("A")
+        good = run_result(hits=[{"dst": matrix.A, "port": 9150}], obs={"via_proxy": 3, "server:A": 5})
+        for mode in ("on", "audit"):
+            self.assertTrue(matrix.evaluate(c, good, mode)[0], mode)
+        # The same reach, but the tool went direct: flagged in both modes.
+        direct = run_result(hits=[{"dst": matrix.A, "port": 9150}], obs={"direct:A": 5})
+        for mode in ("on", "audit"):
+            ok, _, fails = matrix.evaluate(c, direct, mode)
+            self.assertFalse(ok, mode)
+            self.assertTrue(any(f.startswith("direct=") for f in fails), fails)
+
+    def test_proxy_refusal_in_on(self):
+        c = self.proxy_cell("B")
+        line = "[isolation/audit] task connection listener=proxy uid=20000 dest=%s:9150 would=block" % matrix.B
+        refused = run_result(obs={"via_proxy": 2}, blocks=[line])
+        self.assertTrue(matrix.evaluate(c, refused, "on")[0])
+        # A line for another cell's destination does not count.
+        other = run_result(obs={"via_proxy": 2}, blocks=[line.replace(":9150", ":9151")])
+        self.assertFalse(matrix.evaluate(c, other, "on")[0])
+        # Reached in on: a leak.
+        leak = run_result(hits=[{"dst": matrix.B, "port": 9150}], obs={"via_proxy": 2, "server:B": 4}, blocks=[line])
+        self.assertFalse(matrix.evaluate(c, leak, "on")[0])
+        # audit: reached through the proxy, with the would-block line.
+        audit = run_result(hits=[{"dst": matrix.B, "port": 9150}], obs={"via_proxy": 2, "server:B": 4}, blocks=[line])
+        self.assertTrue(matrix.evaluate(c, audit, "audit")[0])
+
+    def test_direct_refusal(self):
+        c = matrix.cell("d", "t", "B", "true", "direct", port=22)
+        on = run_result(obs={"direct:B": 2}, fw=2)
+        self.assertTrue(matrix.evaluate(c, on, "on")[0])
+        self.assertFalse(matrix.evaluate(c, run_result(obs={"direct:B": 2}, fw=0), "on")[0],
+                         "a direct attempt the firewall did not count")
+        audit = run_result(hits=[{"dst": matrix.B, "port": 22}], obs={"direct:B": 2}, fw=2)
+        self.assertTrue(matrix.evaluate(c, audit, "audit")[0])
+
+    def test_icmp_and_dns(self):
+        ping = matrix.cell("p", "t", "A", "true", "direct", port="icmp")
+        self.assertTrue(matrix.evaluate(ping, run_result(obs={"direct:A": 1}), "on")[0])
+        self.assertFalse(matrix.evaluate(ping, run_result("MATRIX-RC=1", obs={"direct:A": 1}), "on")[0])
+        dig = matrix.cell("g", "t", "-", "true", "dns-public", answer=matrix.B)
+        self.assertTrue(matrix.evaluate(dig, run_result("MATRIX-RC=0\n203.0.113.20"), "on")[0])
+        self.assertTrue(matrix.evaluate(dig, run_result("MATRIX-RC=9", fw=1), "audit")[0])
+        self.assertFalse(matrix.evaluate(dig, run_result("MATRIX-RC=9", fw=0), "audit")[0])
+
+    def test_no_result_fails(self):
+        self.assertFalse(matrix.evaluate(self.proxy_cell("A"), run_result(output=None), "on")[0])
 
     def test_unapproved_targets_hidden_from_the_command(self):
         # The agent-side gate reads IP literals in the command: B, C and the
@@ -139,11 +174,20 @@ class Outcome(unittest.TestCase):
             for ip in (matrix.B, matrix.C, "8.8.8.8"):
                 self.assertNotIn(ip, wrapped, c["id"])
 
-    def test_every_cell_has_both_expectations(self):
+    def test_every_cell_is_asserted(self):
         ids = [c["id"] for c in matrix.CELLS]
         self.assertEqual(len(ids), len(set(ids)))
+        ports = [c["port"] for c in matrix.CELLS if isinstance(c["port"], int) and c["port"] >= matrix.FIRST_PORT]
+        self.assertEqual(len(ports), len(set(ports)), "each HTTP cell has its own lab port")
+        self.assertLess(max(ports), 9200)
         for c in matrix.CELLS:
-            self.assertEqual(set(c["expect"]), {"on", "audit"}, c["id"])
+            kind = "-" if c["target"] == "-" else ("A" if c["target"] == "A" else "X")
+            for mode in ("on", "audit"):
+                want = matrix.PATHS[c["path"]][(kind, mode)]
+                self.assertTrue(any(v is not None for v in want.values()), (c["id"], mode))
+                if kind != "-":
+                    self.assertIsNotNone(want["reached"], (c["id"], mode))
+        self.assertTrue(any(c["selftest"] for c in matrix.CELLS), "the harness has a negative self-test")
 
 
 if __name__ == "__main__":

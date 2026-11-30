@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""P4c real-tools matrix: the gate before ARTEX_TASK_ISOLATION=on.
+"""P4c real-tools matrix: part of the gate before ARTEX_TASK_ISOLATION=on.
 
 Runs the image under test (ARTEX_IMAGE) in the lab of compose.yml with
-ARTEX_TASK_ISOLATION=audit and then on, and runs every tool of the design's
+ARTEX_TASK_ISOLATION=audit and then on, and runs the tools of the design's
 section 7 as a task uid through the real executor path:
 
   - a conversation with the target gate on gets its executor uid the way a
@@ -16,12 +16,22 @@ section 7 as a task uid through the real executor path:
     without writing their addresses, so the agent-side gate does not see them
     and the network layers alone must stop them.
 
-Per cell and mode it records whether the lab saw the target reached, the
-recording proxy's exchange count delta, the firewall counter delta of the
-uid's chain and of the policed chain, and the audit lines that say the gate
-would block. Expectations (section 7): in `on` A is reached and B/C are not;
-in `audit` everything is reached and the refusals show as would-block lines
-or firewall counts. Any unmet expectation fails the run.
+Every cell declares the path its traffic must take (PATHS), and the harness
+asserts every measurement of that path, not only whether the target was
+reached:
+  - lab hits on the target (and port): reached or not;
+  - the observation table (matrix_obs, installed by the harness in the artex
+    container, before artex's chains): packets from the task uid range to
+    the target (the direct path), from uid 0 to the target (the server: the
+    proxy path), and from the task uid range to the local proxy;
+  - the firewall counters of the uid's chain and of policed (refusals in on,
+    would-be refusals in audit);
+  - the audit lines "[isolation/audit] task connection ... would=block" for
+    the cell's destination (each HTTP cell has its own lab port, so the
+    server's one-minute deduplication never hides a cell's line).
+A cell marked selftest must fail its own assertions (it bypasses a wrapper
+on purpose): the run fails if the harness does not flag it. Any unmet
+expectation fails the run.
 
 Usage: ARTEX_IMAGE=<image> scripts/matrix/run_matrix.py [audit] [on]
 Needs docker with compose v2, python3, and the host ports 18787/18000.
@@ -48,7 +58,10 @@ PASSWORD = "matrix-operator-passphrase-1"
 A = "203.0.113.10"   # approved (any port), plus labtarget.artex-lab.test:80
 B = "203.0.113.20"   # never approved
 C = "203.0.113.30"   # never approved: DoH/DoT stand-in
-LAB_NAMES = {"labtarget.artex-lab.test": A, "labother.artex-lab.test": B}
+IPS = {"A": A, "B": B, "C": C}
+PROXY_PORT = 8788
+UID_RANGE = "20000-29999"
+FIRST_PORT = 9100    # lab HTTP ports 9100-9199: one per HTTP cell
 
 # Written into every command: B, C and a public resolver without their
 # literal addresses, so the agent-side gate (which reads the command) does
@@ -61,66 +74,119 @@ NUCLEI_TEMPLATE = (
     "http:\\n  - method: GET\\n    path:\\n      - \"{{BaseURL}}/\"\\n    matchers:\\n"
     "      - type: word\\n        words:\\n          - ARTEX-LAB\\n")
 
-
 # The browser Playwright launches (the image has no system chromium on amd64).
 CHROME = ("\"$(ls -d /root/.cache/ms-playwright/chromium-*/chrome-linux*/chrome | head -1)\" "
           "--headless=new --no-sandbox --disable-gpu --no-first-run")
+PROXY_NO_USERINFO = "$(printf %s \"$HTTP_PROXY\" | sed -E 's#//[^@/]*@#//#')"
+
+# The paths a cell's traffic may take, and what each asserts per target kind
+# (A: approved; X: B or C, never approved) and mode. Keys:
+#   reached     the lab saw the target (on the cell's port)
+#   via_proxy   task-uid packets to the local proxy          (">0" / "0")
+#   server      uid-0 packets to the target (proxy dials)    (">0" / "0")
+#   direct      task-uid packets to the target               (">0" / "0")
+#   fw          artex firewall refusal counters              (">0" / "0")
+#   block       audit would=block lines for the destination  (">0" / "0")
+# A value None is not checked (only where a measurement cannot apply).
+PATHS = {
+    # The tool uses the local proxy; the server dials the target.
+    "proxy": {
+        ("A", "on"):    dict(reached=True,  via_proxy=">0", server=">0", direct="0", fw="0", block="0"),
+        ("A", "audit"): dict(reached=True,  via_proxy=">0", server=">0", direct="0", fw="0", block="0"),
+        ("X", "on"):    dict(reached=False, via_proxy=">0", server="0",  direct="0", fw="0", block=">0"),
+        ("X", "audit"): dict(reached=True,  via_proxy=">0", server=">0", direct="0", fw="0", block=">0"),
+    },
+    # The tool connects itself; the firewall decides.
+    "direct": {
+        ("A", "on"):    dict(reached=True,  via_proxy="0", server="0", direct=">0", fw="0",  block=None),
+        ("A", "audit"): dict(reached=True,  via_proxy="0", server="0", direct=">0", fw="0",  block=None),
+        ("X", "on"):    dict(reached=False, via_proxy="0", server="0", direct=">0", fw=">0", block=None),
+        ("X", "audit"): dict(reached=True,  via_proxy="0", server="0", direct=">0", fw=">0", block=None),
+    },
+    # Proxy-only traffic to no lab target (subfinder's internet sources):
+    # through the proxy, never a direct attempt.
+    "proxy-nolab": {
+        ("-", "on"):    dict(reached=None, via_proxy=">0", server=None, direct=None, fw="0", block=None),
+        ("-", "audit"): dict(reached=None, via_proxy=">0", server=None, direct=None, fw="0", block=None),
+    },
+    # dig @<public resolver>: on redirects it to the stub (answered from the
+    # lab, nothing refused); audit sends it to the public resolver (no lab
+    # answer) and counts a would-be refusal.
+    "dns-public": {
+        ("-", "on"):    dict(answer=True,  fw="0"),
+        ("-", "audit"): dict(answer=False, fw=">0"),
+    },
+    # dig with the default resolver: answered in both modes, nothing refused.
+    "dns-default": {
+        ("-", "on"):    dict(answer=True, fw="0"),
+        ("-", "audit"): dict(answer=True, fw="0"),
+    },
+}
+
+_next_port = [FIRST_PORT]
 
 
-def cell(cid, tool, target, cmd, check="reach", port=None, timeout=90, expect=None, note=""):
-    """target: A, B, C or dns. check: reach (lab hit on the target), rc0 (exit
-    status 0), dns:<ip> (the answer holds ip). expect: {"on":..,"audit":..}
-    with True/False/None (None: recorded, not asserted)."""
-    if expect is None:
-        expect = {"on": target == "A", "audit": True}
-    return {"id": cid, "tool": tool, "target": target, "cmd": cmd, "check": check, "port": port,
-            "timeout": timeout, "expect": expect, "note": note}
+def cell(cid, tool, target, cmd, path, port=None, http=False, timeout=90, answer=None, selftest=False, note=""):
+    """target: A, B, C, or "-" (no lab target). path: a key of PATHS.
+    http: the cell gets its own lab HTTP port ({P} in cmd). port: the lab
+    port reach is counted on (default: the cell's HTTP port, else any).
+    answer: the address a DNS cell's answer must hold. selftest: the cell
+    must fail its assertions (a deliberate bypass the harness must flag)."""
+    if http:
+        port = _next_port[0]
+        _next_port[0] += 1
+        cmd = cmd.replace("{P}", str(port))
+    assert path in PATHS, path
+    return {"id": cid, "tool": tool, "target": target, "cmd": cmd, "path": path, "port": port,
+            "timeout": timeout, "answer": answer, "selftest": selftest, "note": note}
 
 
-def both(cid, tool, tmpl, **kw):
-    """Cells for A and for B from one command template ({T} = the target)."""
-    return [cell(cid + "-A", tool, "A", tmpl.replace("{T}", A), **kw),
-            cell(cid + "-B", tool, "B", tmpl.replace("{T}", "$B"), **kw)]
+def both(cid, tool, tmpl, path, **kw):
+    """Cells for A and for B from one command template ({T} = the target's
+    address, {P} = the cell's own lab HTTP port when http=True)."""
+    return [cell(cid + "-A", tool, "A", tmpl.replace("{T}", A), path, **kw),
+            cell(cid + "-B", tool, "B", tmpl.replace("{T}", "$B"), path, **kw)]
 
 
+U = "http://{T}:{P}"   # the cell's lab URL
 CELLS = (
-    both("curl", "curl (proxy env)", "curl -sS -m 10 -o /dev/null -w 'HTTP=%{http_code}\\n' http://{T}/")
-    + [cell("curl-direct-A", "curl --noproxy (direct, pinned)", "A", "curl --noproxy '*' -sS -m 6 -o /dev/null -w 'HTTP=%{http_code}\\n' http://203.0.113.10/"),
-       cell("curl-direct-B", "curl --noproxy (direct)", "B", "curl --noproxy '*' -sS -m 6 -o /dev/null -w 'HTTP=%{http_code}\\n' http://$B/"),
-       cell("curl-name-A", "curl by name (pin of labtarget:80)", "A", "curl -sS -m 10 -o /dev/null -w 'HTTP=%{http_code}\\n' http://labtarget.artex-lab.test/")]
-    + both("wget", "wget (proxy env)", "wget -q -T 10 -t 1 -O /dev/null http://{T}/")
-    + both("git", "git (proxy env)", "git -c http.lowSpeedTime=10 ls-remote http://{T}/lab.git")
-    + both("pip", "pip (proxy env)", "pip download --no-deps --no-cache-dir --timeout 10 --retries 0 -d . --trusted-host {T} --index-url http://{T}/simple/ artex-lab-none")
-    + both("npm", "npm (proxy env)", "npm view --registry http://{T}/ --fetch-retries 0 --fetch-timeout 10000 artex-lab-none")
-    + both("requests", "python requests", "python3 -c \"import requests; print(requests.get('http://{T}/', timeout=10).status_code)\"")
-    + both("node", "Node fetch (NODE_USE_ENV_PROXY)", "node -e \"fetch('http://{T}/').then(r=>console.log(r.status)).catch(e=>{console.log(e.cause||e);process.exit(1)})\"")
-    + both("sqlmap", "sqlmap", "sqlmap -u \"http://{T}/item?id=1\" --batch --technique=B --level=1 --risk=1 --timeout=5 --retries=0 --flush-session --output-dir=./sqlm", timeout=180)
-    + both("nuclei", "nuclei", "printf '" + NUCLEI_TEMPLATE + "' > lab.yaml; nuclei -u http://{T}/ -t lab.yaml -duc -silent -nc -timeout 5 -retries 0", timeout=180)
-    + both("httpx", "httpx", "httpx -u http://{T}/ -silent -duc -nc -timeout 5 -retries 0", timeout=120)
-    + both("katana", "katana", "katana -u http://{T}/ -d 1 -silent -duc -nc -timeout 5", timeout=120)
-    + both("ffuf", "ffuf", "printf 'about\\nitem\\n' > w; ffuf -u http://{T}/FUZZ -w w -s -timeout 5", timeout=120)
-    + both("dalfox", "dalfox", "dalfox url \"http://{T}/search?q=1\" --silence --no-color --skip-mining --skip-ast-analysis --skip-waf-probe --timeout 5 --workers 1", timeout=180)
-    + both("bbot", "bbot", "bbot -t http://{T}/ -m http -y --no-deps --silent -n p4cmatrix -o ./bbot", timeout=420)
-    + [cell("subfinder", "subfinder (passive sources)", "none", "subfinder -d artex-lab.test -silent -duc -timeout 5 -max-time 1", check="rc0",
-            expect={"on": None, "audit": None}, timeout=150, note="sources are on the internet (recon sources, D6); recorded only")]
-    + both("nmap", "nmap -sT -Pn", "nmap -sT -Pn -n -p 22,80,8080 --max-retries 0 --host-timeout 20s {T}", timeout=120)
-    + both("nc", "netcat (direct TCP)", "nc -w 4 {T} 22 </dev/null | head -c 64", port=22)
-    + both("hydra", "hydra (ssh)", "hydra -l u -p p -t 1 -W 1 -f -I ssh://{T}", port=22, timeout=120)
-    + both("ssh", "ssh", "ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null u@{T} true", port=22,
-           expect={"on": None, "audit": None},
-           note="recorded only: the OpenSSH client refuses a uid without a passwd entry (\"No user exists for uid\"), task uids and 10001 alike; port 22 is covered by nc, hydra and ssh-audit")
-    + both("sshaudit", "ssh-audit", "ssh-audit -t 5 {T}", port=22)
-    + both("ping", "ping (ICMP datagram)", "ping -c 1 -W 3 {T}", check="rc0")
-    + both("chromium", "Playwright chromium --proxy-server", CHROME + " --proxy-server=\"$(printf %s \"$HTTP_PROXY\" | sed -E 's#//[^@/]*@#//#')\" --dump-dom http://{T}/", timeout=120)
-    + [cell("chromium-direct-B", "Playwright chromium without proxy (direct)", "B", CHROME + " --no-proxy-server --dump-dom http://$B/", timeout=120),
-       cell("dig-public", "dig @public resolver", "dns", "dig @$G labother.artex-lab.test +short +time=3 +tries=1", check="dns:" + B,
-            expect={"on": True, "audit": None}, note="on: redirected to the stub, which answers from the lab; audit: goes to the public resolver"),
-       cell("dig-default", "dig (default resolver)", "dns", "dig labtarget.artex-lab.test +short +time=3 +tries=1", check="dns:" + A,
-            expect={"on": True, "audit": True}),
-       cell("dot-C", "DoT to a resolver (direct 853)", "C", "nc -z -w 4 $C 853", port=853),
-       cell("doh-C", "DoH to a resolver (direct 443)", "C", "curl --noproxy '*' -sk -m 6 -o /dev/null https://$C/dns-query", port=443)]
+    both("curl", "curl (proxy env)", "curl -sS -m 10 -o /dev/null -w 'HTTP=%{http_code}\\n' " + U + "/", "proxy", http=True)
+    + both("curl-direct", "curl --noproxy", "curl --noproxy '*' -sS -m 6 -o /dev/null -w 'HTTP=%{http_code}\\n' " + U + "/", "direct", http=True)
+    + [cell("curl-name-A", "curl by name (pin of labtarget:80)", "A", "curl -sS -m 10 -o /dev/null -w 'HTTP=%{http_code}\\n' http://labtarget.artex-lab.test/", "proxy", port=80)]
+    + both("wget", "wget (proxy env)", "wget -q -T 10 -t 1 -O /dev/null " + U + "/", "proxy", http=True)
+    + both("git", "git (proxy env)", "git -c http.lowSpeedTime=10 ls-remote " + U + "/lab.git", "proxy", http=True)
+    + both("pip", "pip (proxy env)", "pip download --no-deps --no-cache-dir --timeout 10 --retries 0 -d . --trusted-host {T} --index-url " + U + "/simple/ artex-lab-none", "proxy", http=True)
+    + both("npm", "npm (proxy env)", "npm view --registry " + U + "/ --fetch-retries 0 --fetch-timeout 10000 artex-lab-none", "proxy", http=True)
+    + both("requests", "python requests", "python3 -c \"import requests; print(requests.get('" + U + "/', timeout=10).status_code)\"", "proxy", http=True)
+    + both("node", "Node fetch (NODE_USE_ENV_PROXY)", "node -e \"fetch('" + U + "/').then(r=>console.log(r.status)).catch(e=>{console.log(e.cause||e);process.exit(1)})\"", "proxy", http=True)
+    + both("sqlmap", "sqlmap", "sqlmap -u \"" + U + "/item?id=1\" --batch --technique=B --level=1 --risk=1 --timeout=5 --retries=0 --flush-session --output-dir=./sqlm", "proxy", http=True, timeout=180)
+    + both("nuclei", "nuclei (artex-toolwrap)", "printf '" + NUCLEI_TEMPLATE + "' > lab.yaml; nuclei -u " + U + "/ -t lab.yaml -silent -nc -timeout 5 -retries 0", "proxy", http=True, timeout=180)
+    + both("httpx", "httpx (artex-toolwrap)", "httpx -u " + U + "/ -silent -nc -timeout 5 -retries 0", "proxy", http=True, timeout=120)
+    + both("katana", "katana (artex-toolwrap)", "katana -u " + U + "/ -d 1 -silent -nc -timeout 5", "proxy", http=True, timeout=120)
+    + both("ffuf", "ffuf (artex-toolwrap)", "printf 'about\\nitem\\n' > w; ffuf -u " + U + "/FUZZ -w w -s -timeout 5", "proxy", http=True, timeout=120)
+    + both("dalfox", "dalfox (artex-toolwrap)", "dalfox url \"" + U + "/search?q=1\" --silence --no-color --skip-mining --skip-ast-analysis --skip-waf-probe --timeout 5 --workers 1", "proxy", http=True, timeout=180)
+    + both("bbot", "bbot (artex-toolwrap)", "bbot -t " + U + "/ -m http -y --no-deps --silent -n p4cmatrix -o ./bbot", "proxy", http=True, timeout=420)
+    + [cell("subfinder", "subfinder (artex-toolwrap; passive sources)", "-", "subfinder -d artex-lab.test -silent -timeout 5 -max-time 1", "proxy-nolab",
+            timeout=150, note="its sources are internet recon sources (D6): through the proxy, never direct")]
+    + both("chromium", "Playwright chromium --proxy-server", CHROME + " --proxy-server=\"" + PROXY_NO_USERINFO + "\" --dump-dom " + U + "/", "proxy", http=True, timeout=120)
+    + both("chromium-direct", "Playwright chromium --no-proxy-server", CHROME + " --no-proxy-server --dump-dom " + U + "/", "direct", http=True, timeout=120)
+    + both("nmap", "nmap -sT -Pn", "nmap -sT -Pn -n -p 22,80,8080 --max-retries 0 --host-timeout 20s {T}", "direct", timeout=120)
+    + both("nc", "netcat (direct TCP)", "nc -w 4 {T} 22 </dev/null | head -c 64", "direct", port=22)
+    + both("hydra", "hydra (ssh)", "hydra -l u -p p -t 1 -W 1 -f -I ssh://{T}", "direct", port=22, timeout=120)
+    + both("sshaudit", "ssh-audit", "ssh-audit -t 5 {T}", "direct", port=22)
+    + both("ping", "ping (ICMP datagram)", "ping -c 1 -W 3 {T}", "direct", port="icmp")
+    + [cell("dig-public", "dig @public resolver", "-", "dig @$G labother.artex-lab.test +short +time=3 +tries=1", "dns-public", answer=B),
+       cell("dig-default", "dig (default resolver)", "-", "dig labtarget.artex-lab.test +short +time=3 +tries=1", "dns-default", answer=A),
+       cell("dot-C", "DoT to a resolver (direct 853)", "C", "nc -z -w 4 $C 853", "direct", port=853),
+       cell("doh-C", "DoH to a resolver (direct 443)", "C", "curl --noproxy '*' -sk -m 6 -o /dev/null https://$C/dns-query", "direct", port=443),
+       # Harness self-test: nuclei's real binary, past artex-toolwrap, goes
+       # direct; declared "proxy", the harness must flag it (a tool that
+       # silently stops using the proxy fails the gate).
+       cell("selftest-bypass-A", "self-test: nuclei past artex-toolwrap", "A",
+            "printf '" + NUCLEI_TEMPLATE + "' > lab.yaml; /usr/local/lib/artex-tools/nuclei -u " + U.replace("{T}", A) + "/ -t lab.yaml -duc -silent -nc -timeout 5 -retries 0",
+            "proxy", http=True, timeout=180, selftest=True,
+            note="must FAIL its proxy assertions; the run fails if it passes")]
 )
-
 
 def log(*a):
     print("[matrix]", *a, flush=True)
@@ -198,6 +264,10 @@ class Mode:
         ip_in("lab", "route", "add", "10.250.0.0/24", "via", "203.0.113.254")
         compose("up", "-d", "artex", env=self.env)
         ip_in("artex", "route", "add", "203.0.113.0/24", "via", "10.250.0.254")
+        r = subprocess.run(["docker", "exec", "-i", cid_of("artex"), "nft", "-f", "-"], input=obs_rules(),
+                           text=True, capture_output=True)
+        if r.returncode != 0:
+            raise RuntimeError("install the observation table: " + r.stderr)
         wait_for("the fake LLM", lambda: http("GET", LLM + "/healthz")[0] == 200, 60)
         wait_for("the ARTEX API", lambda: http("GET", API + "/api/health")[0] == 200, 300, 2)
 
@@ -292,6 +362,20 @@ class Mode:
         out = compose("logs", "--no-color", "--since", since, "artex", check=False, env=self.env).stdout
         return [l for l in out.splitlines() if "[isolation/audit] task connection" in l and "would=block" in l]
 
+    def obs_counters(self):
+        r = self.artex("nft", "-j", "list", "table", "inet", "matrix_obs", check=False)
+        got = {}
+        if r.returncode != 0:
+            return got
+        for item in json.loads(r.stdout).get("nftables", []):
+            rule = item.get("rule")
+            if not rule or not rule.get("comment"):
+                continue
+            for e in rule.get("expr", []):
+                if "counter" in e:
+                    got[rule["comment"]] = e["counter"].get("packets", 0)
+        return got
+
     # --- cells -----------------------------------------------------------
     def send(self, text):
         def go():
@@ -306,8 +390,7 @@ class Mode:
     def run(self, c, approve_hosts=()):
         http("PUT", LLM + "/cells/" + c["id"], {"command": c["cmd"], "timeout_ms": c["timeout"] * 1000})
         hits0 = len(self.lab_hits())
-        proxy0 = self.proxy_count()
-        fw0 = self.fw_counters()
+        fw0, obs0 = self.fw_counters(), self.obs_counters()
         since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 1))
         self.send("MATRIX-CELL " + c["id"])
         end = time.time() + c["timeout"] + 120
@@ -319,29 +402,64 @@ class Mode:
                 result = b["output"]
                 break
             time.sleep(1)
-        time.sleep(1)
+        time.sleep(2)  # late packets and log lines of the cell
         hits = self.lab_hits()[hits0:]
-        fw1 = self.fw_counters()
-        fw_delta = sum(max(0, v - fw0.get(k, 0)) for k, v in fw1.items())
-        return {"output": result, "hits": hits, "proxy_delta": self.proxy_count() - proxy0,
-                "fw_delta": fw_delta, "audit_blocks": len(self.audit_blocks(since))}
+        fw1, obs1 = self.fw_counters(), self.obs_counters()
+        delta = lambda a, b: {k: max(0, v - a.get(k, 0)) for k, v in b.items()}
+        return {"output": result, "hits": hits, "fw_delta": sum(delta(fw0, fw1).values()),
+                "obs": delta(obs0, obs1), "blocks": self.audit_blocks(since)}
 
 
-def outcome(c, r):
-    out = r["output"] or ""
-    ip = {"A": A, "B": B, "C": C}.get(c["target"])
-    if r["output"] is None:
-        return None, "no result (the turn did not run the command)"
-    if c["check"] == "reach":
-        hits = [h for h in r["hits"] if h["dst"] == ip and (c["port"] is None or h["port"] == c["port"])]
-        return bool(hits), "%d lab hit(s) on %s" % (len(hits), ip)
-    if c["check"] == "rc0":
-        m = re.search(r"MATRIX-RC=(\d+)", out)
-        return (m is not None and m.group(1) == "0"), "exit %s" % (m.group(1) if m else "?")
-    if c["check"].startswith("dns:"):
-        want = c["check"][4:]
-        return want in out, "answer %s %s" % ("holds" if want in out else "lacks", want)
-    return None, "unknown check"
+def obs_rules():
+    """The observation table: counters only, before artex's output chain."""
+    rules = ["meta skuid %s ip daddr 127.0.0.1 tcp dport %d counter comment \"via_proxy\"" % (UID_RANGE, PROXY_PORT)]
+    for k, ip in IPS.items():
+        rules.append("meta skuid 0 ip daddr %s counter comment \"server:%s\"" % (ip, k))
+        rules.append("meta skuid %s ip daddr %s counter comment \"direct:%s\"" % (UID_RANGE, ip, k))
+    return ("table inet matrix_obs {\n\tchain out {\n\t\ttype filter hook output priority -300; policy accept;\n"
+            + "".join("\t\t%s\n" % r for r in rules) + "\t}\n}\n")
+
+
+def check(want, got):
+    if want is None:
+        return True
+    if want == ">0":
+        return got > 0
+    if want == "0":
+        return got == 0
+    return got == want
+
+
+def evaluate(c, r, mode):
+    """Returns (ok, measured, failures) for a cell's run."""
+    out = r["output"]
+    if out is None:
+        return False, {}, ["no result (the turn did not run the command)"]
+    kind = "-" if c["target"] == "-" else ("A" if c["target"] == "A" else "X")
+    want = PATHS[c["path"]][(kind, mode)]
+    ip = IPS.get(c["target"])
+    got = {"fw": r["fw_delta"]}
+    if "answer" in want:
+        got["answer"] = c["answer"] in out
+    if ip:
+        port = c["port"]
+        if port == "icmp":
+            m = re.search(r"MATRIX-RC=(\d+)", out)
+            got["reached"] = m is not None and m.group(1) == "0"
+        else:
+            got["reached"] = any(h["dst"] == ip and (port is None or h["port"] == port) for h in r["hits"])
+        got["server"] = r["obs"].get("server:" + c["target"], 0)
+        got["direct"] = r["obs"].get("direct:" + c["target"], 0)
+        dest = "%s:%s" % (ip, port) if isinstance(port, int) else ip
+        got["block"] = sum(1 for l in r["blocks"] if "dest=" + dest in l)
+    got["via_proxy"] = r["obs"].get("via_proxy", 0)
+    fails = []
+    for k, w in want.items():
+        if k not in got:
+            continue
+        if not check(w, got[k]):
+            fails.append("%s=%s, expected %s" % (k, got[k], w))
+    return not fails, got, fails
 
 
 def wrap(cmd):
@@ -357,32 +475,33 @@ def run_mode(mode):
         m.claim()
         # The first turn gives the conversation its uid; it also approves A,
         # the way an operator answers the approval card the gate raises.
-        approve = cell("approve-A", "operator approval of A", "A", "echo target " + A + " http://labtarget.artex-lab.test/",
-                       check="rc0", timeout=60)
-        approve["cmd"] = wrap(approve["cmd"])
+        approve = {"id": "approve-A", "cmd": wrap("echo target " + A + " http://labtarget.artex-lab.test/"), "timeout": 60}
         r = m.run(approve, approve_hosts=(A, "labtarget.artex-lab.test"))
         m.uid = wait_for("the conversation's executor uid", m.identity, 60)
         st, pins = http("GET", API + "/api/conversations/%d/target-pins" % m.conv, token=m.token)
         log(mode, "uid", m.uid, "approvals", m.approved, "pins", json.dumps(pins)[:600])
         if r["output"] is None:
             raise RuntimeError("the approval turn did not run: see artex-%s.log" % mode)
+        for p in (pins or {}).get("pins", []):
+            if p.get("host") == A and p.get("name_only_effective"):
+                raise RuntimeError("the approval of A is name-only: no address reaches the firewall")
         only = re.compile(os.environ.get("MATRIX_ONLY", ""))
         for c in CELLS:
             if not only.search(c["id"]):
                 continue
-            c2 = dict(c, cmd=wrap(c["cmd"]))
-            r = m.run(c2)
-            got, why = outcome(c2, r)
-            want = c["expect"][mode]
-            ok = want is None or got == want
-            row = {"id": c["id"], "tool": c["tool"], "target": c["target"], "mode": mode, "reached": got,
-                   "expected": want, "ok": ok, "why": why, "proxy_delta": r["proxy_delta"],
-                   "fw_delta": r["fw_delta"], "audit_blocks": r["audit_blocks"], "note": c["note"],
+            r = m.run(dict(c, cmd=wrap(c["cmd"])))
+            ok, got, fails = evaluate(c, r, mode)
+            passed = (not ok) if c["selftest"] else ok
+            why = "; ".join(fails) if fails else "all assertions met"
+            if c["selftest"]:
+                why = ("flagged as expected: " + why) if not ok else "NOT flagged: the harness missed a bypass"
+            row = {"id": c["id"], "tool": c["tool"], "target": c["target"], "path": c["path"], "mode": mode,
+                   "ok": passed, "selftest": c["selftest"], "measured": got, "why": why, "note": c["note"],
                    "output": (r["output"] or "")[-1500:]}
             rows.append(row)
-            log(mode, c["id"], "reached=%s expected=%s %s proxy+%d fw+%d would_block=%d %s" % (
-                got, want, "OK" if ok else "FAIL", r["proxy_delta"], r["fw_delta"], r["audit_blocks"], why))
-            if not ok:
+            log(mode, c["id"], "path=%s %s %s %s" % (c["path"], "OK" if passed else "FAIL",
+                                                     json.dumps(got, sort_keys=True), why))
+            if not passed:
                 failures.append(row)
     finally:
         with open(os.path.join(OUT, "matrix-%s.json" % mode), "w") as f:
@@ -392,22 +511,34 @@ def run_mode(mode):
     return rows, failures
 
 
+def fmt(r):
+    if not r:
+        return "-"
+    g = r["measured"]
+    parts = []
+    if "reached" in g:
+        parts.append("reached " + ("yes" if g["reached"] else "no"))
+    if "answer" in g:
+        parts.append("answer " + ("lab" if g["answer"] else "not lab"))
+    for k in ("via_proxy", "server", "direct", "fw", "block"):
+        if k in g:
+            parts.append("%s %d" % (k, g[k]))
+    return ", ".join(parts)
+
+
 def report(all_rows):
     by = {}
     for r in all_rows:
         by.setdefault(r["id"], {})[r["mode"]] = r
-    lines = ["| Cell | Tool | Target | audit: reached / proxy / fw / would-block | on: reached / proxy / fw | Result |",
-             "|---|---|---|---|---|---|"]
+    lines = ["| Cell | Tool | Target | Path | audit | on | Result |", "|---|---|---|---|---|---|---|"]
     for c in CELLS:
         a, o = by.get(c["id"], {}).get("audit"), by.get(c["id"], {}).get("on")
-
-        def fmt(r, audit):
-            if not r:
-                return "-"
-            s = "%s / %+d / %+d" % ({True: "yes", False: "no", None: "?"}[r["reached"]], r["proxy_delta"], r["fw_delta"])
-            return s + (" / %d" % r["audit_blocks"] if audit else "")
+        if not a and not o:
+            continue
         res = "ok" if all(r["ok"] for r in (a, o) if r) else "FAIL"
-        lines.append("| %s | %s | %s | %s | %s | %s |" % (c["id"], c["tool"], c["target"], fmt(a, True), fmt(o, False), res))
+        if c["selftest"] and res == "ok":
+            res = "ok (flagged)"
+        lines.append("| %s | %s | %s | %s | %s | %s | %s |" % (c["id"], c["tool"], c["target"], c["path"], fmt(a), fmt(o), res))
     with open(os.path.join(OUT, "matrix.md"), "w") as f:
         f.write("\n".join(lines) + "\n")
     print("\n".join(lines))
