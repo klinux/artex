@@ -2,7 +2,8 @@
 
 package egressfw
 
-// Kernel test of FlushConntrack and DestroySockets, in a user + network
+// Kernel test of ProbeTeardown, FlushConntrack, DestroySockets and the
+// sweep (SweepSockets, SweepConntrack), in a user + network
 // namespace (root of it):
 //
 //	ARTEX_NETNS_TEST=1 go test ./egressfw/ -run TestNetnsTeardown -v -count=1
@@ -124,6 +125,10 @@ func teardownInner(t *testing.T) {
 		}
 		return err
 	}
+	t.Log("== probe: ctnetlink and SOCK_DESTROY work here")
+	if err := ProbeTeardown(); err != nil {
+		t.Fatalf("ProbeTeardown: %v", err)
+	}
 	cr, rr := dial(revoked + ":9100")
 	ck, rk := dial(kept + ":9100")
 	for _, p := range []struct {
@@ -166,5 +171,36 @@ func teardownInner(t *testing.T) {
 	}
 	if err := roundTrip(ck, rk); err != nil {
 		t.Fatalf("the kept connection broke: %v", err)
+	}
+
+	t.Log("== sweep: every flow of a policed uid not kept goes, the kept ones stay")
+	cr2, rr2 := dial(revoked + ":9100")
+	if err := roundTrip(cr2, rr2); err != nil {
+		t.Fatal(err)
+	}
+	sw := Sweep{
+		Policed: func(uid uint32) bool { return uid == 0 || uid == 77 || uid == 78 },
+		Keep: func(uint32) []Allow {
+			return []Allow{{Prefix: netip.MustParsePrefix(kept + "/32")}}
+		},
+	}
+	n, err = SweepSockets(sw)
+	// Both ends of each connection are root's here (on lo the client's
+	// source address is the destination's): the revoked connection's two
+	// sockets are selected, the kept connection's two are covered by Keep.
+	if err != nil || n < 1 {
+		t.Fatalf("SweepSockets: %d destroyed, %v", n, err)
+	}
+	if err := roundTrip(cr2, rr2); err == nil {
+		t.Fatal("a flow the sweep does not keep survived")
+	}
+	if err := roundTrip(ck, rk); err != nil {
+		t.Fatalf("a kept flow did not survive the sweep: %v", err)
+	}
+	if n, err := SweepConntrack(sw); err != nil || n < 1 {
+		t.Fatalf("SweepConntrack: %d deleted, %v (the revoked flow's entry, mark 77)", n, err)
+	}
+	if n, err := FlushConntrack(FlowFilter{UID: 78, Removed: []Allow{{Prefix: netip.MustParsePrefix(kept + "/32")}}}); err != nil || n != 1 {
+		t.Fatalf("the kept flow's entry must have survived the sweep: %d, %v", n, err)
 	}
 }

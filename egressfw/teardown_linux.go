@@ -5,6 +5,7 @@ package egressfw
 import (
 	"errors"
 	"fmt"
+	"net"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -18,10 +19,7 @@ const (
 	teardownDumpTries = 3
 )
 
-func flushConntrack(f FlowFilter) (int, error) {
-	if len(f.Removed) == 0 {
-		return 0, nil
-	}
+func flushConntrack(sel flowSelector) (int, error) {
 	fd, err := openNetlink(unix.NETLINK_NETFILTER)
 	if err != nil {
 		return 0, fmt.Errorf("ctnetlink: %w", err)
@@ -30,7 +28,8 @@ func flushConntrack(f FlowFilter) (int, error) {
 	var entries []ctEntry
 	for try := 1; ; try++ {
 		seq := diagSeq.Add(1)
-		got, intr, err := ctExchange(fd, encodeCTDumpRequest(f.UID, seq), seq)
+		mark, filtered := sel.mark()
+		got, intr, err := ctExchange(fd, encodeCTDumpRequest(mark, filtered, seq), seq)
 		if err != nil {
 			return 0, err
 		}
@@ -44,7 +43,7 @@ func flushConntrack(f FlowFilter) (int, error) {
 	}
 	n := 0
 	var errs []error
-	for _, e := range selectCTEntries(entries, f) {
+	for _, e := range selectCTEntries(entries, sel) {
 		seq := diagSeq.Add(1)
 		_, _, err := ctExchange(fd, encodeCTDeleteRequest(e, seq), seq)
 		switch {
@@ -115,10 +114,7 @@ func openNetlink(proto int) (int, error) {
 	return fd, nil
 }
 
-func destroySockets(f FlowFilter) (int, error) {
-	if len(f.Removed) == 0 {
-		return 0, nil
-	}
+func destroySockets(sel flowSelector) (int, error) {
 	fd, err := openDiagSocket()
 	if err != nil {
 		return 0, err
@@ -137,7 +133,7 @@ func destroySockets(f FlowFilter) (int, error) {
 				errs = append(errs, err)
 				continue
 			}
-			for _, a := range selectSockets(answers, proto, f) {
+			for _, a := range selectSockets(answers, proto, sel) {
 				seq := diagSeq.Add(1)
 				err := netlinkAck(fd, encodeSockDestroyRequest(a, proto, seq), seq)
 				switch {
@@ -176,4 +172,64 @@ func sockDump(fd int, family, proto uint8, states uint32) ([]diagAnswer, error) 
 func netlinkAck(fd int, req []byte, seq uint32) error {
 	_, _, err := ctExchange(fd, req, seq)
 	return err
+}
+
+func probeTeardown() error {
+	fd, err := openNetlink(unix.NETLINK_NETFILTER)
+	if err != nil {
+		return fmt.Errorf("teardown probe: conntrack netlink: %w", err)
+	}
+	seq := diagSeq.Add(1)
+	_, _, err = ctExchange(fd, encodeCTDumpRequest(^uint32(0), true, seq), seq)
+	unix.Close(fd)
+	if err != nil {
+		return fmt.Errorf("teardown probe: conntrack dump (is nf_conntrack_netlink available?): %w", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("teardown probe: listen on loopback: %w", err)
+	}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			c = nil
+		}
+		accepted <- c
+	}()
+	cl, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		return fmt.Errorf("teardown probe: dial loopback: %w", err)
+	}
+	defer cl.Close()
+	if srv := <-accepted; srv != nil {
+		defer srv.Close()
+	}
+	local := cl.LocalAddr().(*net.TCPAddr).AddrPort()
+	remote := cl.RemoteAddr().(*net.TCPAddr).AddrPort()
+	answers, err := diagLookup(local, remote, ipprotoTCP)
+	if err != nil {
+		return fmt.Errorf("teardown probe: look up its own socket: %w", err)
+	}
+	if len(answers) != 1 {
+		return fmt.Errorf("teardown probe: %d answers for its own socket", len(answers))
+	}
+	dfd, err := openDiagSocket()
+	if err != nil {
+		return fmt.Errorf("teardown probe: %w", err)
+	}
+	defer unix.Close(dfd)
+	seq = diagSeq.Add(1)
+	switch err := netlinkAck(dfd, encodeSockDestroyRequest(answers[0], ipprotoTCP, seq), seq); {
+	case errors.Is(err, unix.EOPNOTSUPP):
+		return ErrDestroyUnsupported
+	case err != nil:
+		return fmt.Errorf("teardown probe: SOCK_DESTROY: %w", err)
+	}
+	_ = cl.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := cl.Read(make([]byte, 1)); !errors.Is(err, unix.ECONNABORTED) {
+		return fmt.Errorf("teardown probe: SOCK_DESTROY acknowledged, but the socket reads %v, not ECONNABORTED", err)
+	}
+	return nil
 }

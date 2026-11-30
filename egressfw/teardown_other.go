@@ -2,6 +2,8 @@
 
 package egressfw
 
-func flushConntrack(FlowFilter) (int, error) { return 0, ErrUnsupported }
+func flushConntrack(flowSelector) (int, error) { return 0, ErrUnsupported }
 
-func destroySockets(FlowFilter) (int, error) { return 0, ErrUnsupported }
+func destroySockets(flowSelector) (int, error) { return 0, ErrUnsupported }
+
+func probeTeardown() error { return ErrUnsupported }

@@ -31,6 +31,17 @@ import (
 // destroy sockets (no CONFIG_INET_DIAG_DESTROY: EOPNOTSUPP).
 var ErrDestroyUnsupported = errors.New("the kernel cannot destroy sockets (SOCK_DESTROY unsupported: CONFIG_INET_DIAG_DESTROY)")
 
+// ProbeTeardown checks, in the calling process's network namespace, that
+// the direct-flow teardown works here, by doing it: a ctnetlink dump (the
+// conntrack netlink interface, filtered by a mark no flow carries), and the
+// SOCK_DESTROY of the client end of a loopback TCP connection of its own,
+// which must then fail with ECONNABORTED. A kernel without SOCK_DESTROY is
+// ErrDestroyUnsupported. Reading the kernel configuration instead would miss
+// a missing module (inet_diag, tcp_diag, nf_conntrack_netlink), a missing
+// CAP_NET_ADMIN and a seccomp or LSM refusal; the operation itself covers
+// them all.
+func ProbeTeardown() error { return probeTeardown() }
+
 // FlowFilter selects the direct flows of one uid that a revocation ends.
 type FlowFilter struct {
 	// UID owns the flows (the socket's uid, the flow's ct mark).
@@ -47,6 +58,71 @@ type FlowFilter struct {
 // removed entry covers it and no kept entry does.
 func (f FlowFilter) Match(dst netip.Addr, proto uint8, dport uint16) bool {
 	return coversFlow(f.Removed, dst, proto, dport) && !coversFlow(f.Keep, dst, proto, dport)
+}
+
+// Sweep selects, across every uid, the direct flows of policed uids that
+// their current configuration does not keep: the start-up cleanup, where
+// nothing tells what an earlier server process had allowed, so every
+// destination counts as removed ("universe minus the kept list").
+type Sweep struct {
+	// Policed reports whether uid is under the policy.
+	Policed func(uid uint32) bool
+	// Keep returns what uid may still reach directly: its allow list and
+	// what every policed uid reaches (Config.Reachable).
+	Keep func(uid uint32) []Allow
+}
+
+// flowSelector is what the teardown dumps filter with: FlowFilter (one uid,
+// by ct mark in the kernel) or Sweep (every policed uid).
+type flowSelector interface {
+	// mark is the ct mark the kernel filters the conntrack dump by.
+	mark() (uint32, bool)
+	selects(uid uint32, dst netip.Addr, proto uint8, dport uint16) bool
+}
+
+func (f FlowFilter) mark() (uint32, bool) { return f.UID, true }
+
+func (f FlowFilter) selects(uid uint32, dst netip.Addr, proto uint8, dport uint16) bool {
+	return uid == f.UID && f.Match(dst, proto, dport)
+}
+
+func (s Sweep) mark() (uint32, bool) { return 0, false }
+
+func (s Sweep) selects(uid uint32, dst netip.Addr, proto uint8, dport uint16) bool {
+	return s.Policed != nil && s.Policed(uid) && (s.Keep == nil || !coversFlow(s.Keep(uid), dst, proto, dport))
+}
+
+// Reachable is what every policed uid reaches besides its own allow list,
+// as the ruleset accepts it: the local listeners (the DNS stub among them in
+// redirect mode), DNS (the resolvers, or in redirect mode port 53 of every
+// address, translated to the stub) and the SOCKS5 UDP relay sockets. The
+// start-up sweep keeps flows to these.
+func (c Config) Reachable() []Allow {
+	var out []Allow
+	host := func(a netip.Addr) netip.Prefix {
+		a = a.Unmap()
+		return netip.PrefixFrom(a, a.BitLen())
+	}
+	for _, ap := range c.localTCP() {
+		out = append(out, Allow{Prefix: host(ap.Addr()), Proto: ProtoTCP, Port: ap.Port()})
+	}
+	for _, ap := range c.localUDP() {
+		out = append(out, Allow{Prefix: host(ap.Addr()), Proto: ProtoUDP, Port: ap.Port()})
+	}
+	for _, r := range c.RelayUDP {
+		out = append(out, Allow{Prefix: host(r.Addr.Addr()), Proto: ProtoUDP, Port: r.Addr.Port()})
+	}
+	switch c.DNS.Mode {
+	case DNSResolvers:
+		for _, ap := range c.DNS.Resolvers {
+			out = append(out, Allow{Prefix: host(ap.Addr()), Port: ap.Port()})
+		}
+	case DNSRedirect:
+		out = append(out,
+			Allow{Prefix: netip.MustParsePrefix("0.0.0.0/0"), Port: 53},
+			Allow{Prefix: netip.MustParsePrefix("::/0"), Port: 53})
+	}
+	return out
 }
 
 func coversFlow(list []Allow, dst netip.Addr, proto uint8, dport uint16) bool {
@@ -84,7 +160,18 @@ func (a Allow) covers(dst netip.Addr, proto uint8, dport uint16) bool {
 // original destination f matches, and returns how many it deleted. An entry
 // gone meanwhile is not an error; an interrupted dump is tried again, then
 // is an error.
-func FlushConntrack(f FlowFilter) (int, error) { return flushConntrack(f) }
+func FlushConntrack(f FlowFilter) (int, error) {
+	if len(f.Removed) == 0 {
+		return 0, nil
+	}
+	return flushConntrack(f)
+}
+
+// SweepConntrack deletes the conntrack entries marked with a policed uid
+// whose original destination s does not keep (the start-up cleanup). An
+// entry without a mark was not created through the ruleset and is left: no
+// rule accepts on conntrack state, so it carries nothing past the sets.
+func SweepConntrack(s Sweep) (int, error) { return flushConntrack(s) }
 
 // ctnetlink constants (linux/netfilter/nfnetlink.h, nfnetlink_conntrack.h).
 const (
@@ -152,16 +239,19 @@ func appendAttr(b []byte, typ uint16, val []byte) []byte {
 	return b
 }
 
-// encodeCTDumpRequest builds the dump of the conntrack entries whose mark is
-// uid, of both families (AF_UNSPEC: the kernel filters by mark only).
-func encodeCTDumpRequest(uid uint32, seq uint32) []byte {
+// encodeCTDumpRequest builds the dump of the conntrack entries of both
+// families (AF_UNSPEC), filtered by the kernel to those whose mark is mark
+// when filtered is set.
+func encodeCTDumpRequest(mark uint32, filtered bool, seq uint32) []byte {
 	b := make([]byte, nlmsgHdrLen+nfgenMsgLen)
 	b[nlmsgHdrLen] = afUnspec // nfgen_family; version 0, res_id 0
-	var v [4]byte
-	binary.BigEndian.PutUint32(v[:], uid)
-	b = appendAttr(b, ctaMark, v[:])
-	binary.BigEndian.PutUint32(v[:], ^uint32(0))
-	b = appendAttr(b, ctaMarkMask, v[:])
+	if filtered {
+		var v [4]byte
+		binary.BigEndian.PutUint32(v[:], mark)
+		b = appendAttr(b, ctaMark, v[:])
+		binary.BigEndian.PutUint32(v[:], ^uint32(0))
+		b = appendAttr(b, ctaMarkMask, v[:])
+	}
 	putNlmsgHdr(b, uint32(len(b)), ctGetMsgType, nlmFRequest|nlmFDump, seq)
 	return b
 }
@@ -328,15 +418,16 @@ func decodeCTMessages(buf []byte, seq uint32) (entries []ctEntry, done bool, err
 	return entries, false, 0, intr, nil
 }
 
-// selectCTEntries keeps the entries of the uid (checked again here: a kernel
-// that ignores the mark filter dumps every entry) that the filter ends.
-func selectCTEntries(entries []ctEntry, f FlowFilter) []ctEntry {
+// selectCTEntries keeps the marked entries the selector ends, the mark
+// read as the uid (checked again here: a kernel that ignores the mark filter
+// dumps every entry).
+func selectCTEntries(entries []ctEntry, sel flowSelector) []ctEntry {
 	var out []ctEntry
 	for _, e := range entries {
-		if !e.marked || e.mark != f.UID {
+		if !e.marked {
 			continue
 		}
-		if f.Match(e.dst, e.proto, e.dport) {
+		if sel.selects(e.mark, e.dst, e.proto, e.dport) {
 			out = append(out, e)
 		}
 	}
@@ -349,7 +440,16 @@ func selectCTEntries(entries []ctEntry, f FlowFilter) []ctEntry {
 // and is not touched: each datagram it sends to a removed destination is
 // rejected by the ruleset. A socket gone meanwhile is not an error; a kernel
 // without SOCK_DESTROY is ErrDestroyUnsupported.
-func DestroySockets(f FlowFilter) (int, error) { return destroySockets(f) }
+func DestroySockets(f FlowFilter) (int, error) {
+	if len(f.Removed) == 0 {
+		return 0, nil
+	}
+	return destroySockets(f)
+}
+
+// SweepSockets destroys the TCP and connected UDP sockets of policed uids
+// whose peer s does not keep (the start-up cleanup).
+func SweepSockets(s Sweep) (int, error) { return destroySockets(s) }
 
 const (
 	sockDestroy = 21 // SOCK_DESTROY
@@ -391,11 +491,11 @@ func encodeSockDestroyRequest(a diagAnswer, proto uint8, seq uint32) []byte {
 	return b
 }
 
-// selectSockets keeps the sockets of the uid with a peer the filter ends.
-func selectSockets(answers []diagAnswer, proto uint8, f FlowFilter) []diagAnswer {
+// selectSockets keeps the sockets with a peer the selector ends.
+func selectSockets(answers []diagAnswer, proto uint8, sel flowSelector) []diagAnswer {
 	var out []diagAnswer
 	for _, a := range answers {
-		if a.uid != f.UID || a.dst.Port() == 0 && proto != ipprotoTCP {
+		if a.dst.Port() == 0 && proto != ipprotoTCP {
 			continue
 		}
 		if proto == ipprotoTCP && (a.state == tcpListen || a.state == tcpTimeWait || a.state == tcpNewSyn) {
@@ -404,7 +504,7 @@ func selectSockets(answers []diagAnswer, proto uint8, f FlowFilter) []diagAnswer
 		if a.dst.Addr().IsUnspecified() {
 			continue
 		}
-		if f.Match(a.dst.Addr(), proto, a.dst.Port()) {
+		if sel.selects(a.uid, a.dst.Addr(), proto, a.dst.Port()) {
 			out = append(out, a)
 		}
 	}

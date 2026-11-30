@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -109,7 +110,7 @@ func nlErr(seq uint32, errno int32) []byte {
 }
 
 func TestCTDumpRequest(t *testing.T) {
-	b := encodeCTDumpRequest(20001, 7)
+	b := encodeCTDumpRequest(20001, true, 7)
 	ne := binary.NativeEndian
 	if int(ne.Uint32(b)) != len(b) || ne.Uint16(b[4:]) != 0x101 || ne.Uint16(b[6:]) != nlmFRequest|nlmFDump || ne.Uint32(b[8:]) != 7 {
 		t.Fatalf("header % x", b[:16])
@@ -243,5 +244,74 @@ func TestSelectSockets(t *testing.T) {
 	}
 	if got := selectSockets(udp, ipprotoUDP, f); len(got) != 1 || got[0].dst.Port() != 53 {
 		t.Fatalf("udp: %+v", got)
+	}
+}
+
+func TestSweepSelects(t *testing.T) {
+	s := Sweep{
+		Policed: func(uid uint32) bool { return uid >= 20000 && uid <= 29999 },
+		Keep: func(uid uint32) []Allow {
+			keep := []Allow{{Prefix: pfx("127.0.0.1/32"), Proto: ProtoTCP, Port: 8788}}
+			if uid == 20001 {
+				keep = append(keep, Allow{Prefix: pfx("203.0.113.10/32")})
+			}
+			return keep
+		},
+	}
+	cases := []struct {
+		uid   uint32
+		dst   string
+		proto uint8
+		port  uint16
+		want  bool
+	}{
+		{20001, "203.0.113.10", ipprotoTCP, 443, false}, // its allow list
+		{20001, "203.0.113.11", ipprotoTCP, 443, true},  // anything else
+		{20001, "2001:db8::1", ipprotoUDP, 53, true},
+		{20001, "127.0.0.1", ipprotoTCP, 8788, false},  // the proxy
+		{20001, "127.0.0.1", ipprotoTCP, 8789, true},   // another loopback port
+		{20002, "203.0.113.10", ipprotoTCP, 443, true}, // another uid's pin
+		{20002, "127.0.0.1", ipprotoTCP, 8788, false},
+		{0, "203.0.113.11", ipprotoTCP, 443, false},     // the server: not policed
+		{30000, "203.0.113.11", ipprotoTCP, 443, false}, // outside the range
+	}
+	for _, c := range cases {
+		if got := s.selects(c.uid, netip.MustParseAddr(c.dst), c.proto, c.port); got != c.want {
+			t.Errorf("uid %d -> %s/%d:%d: got %v, want %v", c.uid, c.dst, c.proto, c.port, got, c.want)
+		}
+	}
+	if (Sweep{}).selects(20001, netip.MustParseAddr("203.0.113.11"), ipprotoTCP, 1) {
+		t.Fatal("a sweep without a policed range selects nothing")
+	}
+	// The dump of a sweep is not filtered by mark.
+	if b := encodeCTDumpRequest(0, false, 1); len(b) != nlmsgHdrLen+nfgenMsgLen {
+		t.Fatalf("unfiltered dump carries attributes: % x", b)
+	}
+}
+
+func TestReachable(t *testing.T) {
+	keys := func(l []Allow) string {
+		var out []string
+		for _, a := range l {
+			out = append(out, a.Prefix.String()+"/"+a.Proto.String()+"/"+strconv.Itoa(int(a.Port)))
+		}
+		return strings.Join(out, " ")
+	}
+	c := Config{
+		LocalTCP: []netip.AddrPort{ap("127.0.0.1:8788"), ap("[::1]:1080")},
+		LocalUDP: []netip.AddrPort{ap("127.0.0.1:1080")},
+		RelayUDP: []Relay{{Addr: ap("127.0.0.1:40000"), UID: 20001}},
+		DNS:      DNS{Mode: DNSResolvers, Resolvers: []netip.AddrPort{ap("127.0.0.11:53")}},
+	}
+	want := "127.0.0.1/32/tcp/8788 ::1/128/tcp/1080 127.0.0.1/32/udp/1080 127.0.0.1/32/udp/40000 127.0.0.11/32/any/53"
+	if got := keys(c.Reachable()); got != want {
+		t.Fatalf("resolvers:\n got %s\nwant %s", got, want)
+	}
+	c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:15353")}
+	got := keys(c.Reachable())
+	for _, w := range []string{"127.0.0.1/32/tcp/15353", "127.0.0.1/32/udp/15353", "0.0.0.0/0/any/53", "::/0/any/53"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("redirect: %q lacks %s", got, w)
+		}
 	}
 }
