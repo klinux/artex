@@ -1570,12 +1570,13 @@ every item is done):
   send-time binding of each relay port to its owner (`meta skuid`), installed
   before the `UDP ASSOCIATE` reply, with the real send-then-close test, closes
   that race (TestRelayOwnerNetns, on and audit).
-- [ ] P3 firewall (nft ruleset and DNS stub), so a process cannot bypass the
-  proxies. P3a done (ruleset wired, sets fed by pins, watchdog, fail closed,
-  NET_ADMIN, SOCKS5 UDP relay ports bound to their owner); P3b done (DNS
-  stub, every port-53 packet redirected to it); P3c done (direct-flow
-  teardown: ct mark, `SOCK_DESTROY`, conntrack by mark); nothing else left:
-  the item is ticked once #33 (P3b) is merged.
+- [x] P3 firewall (nft ruleset and DNS stub), so a process cannot bypass the
+  proxies. P3a (#30: ruleset wired, sets fed by pins, watchdog, fail closed,
+  NET_ADMIN, SOCKS5 UDP relay ports bound to their owner), P3b (#33: DNS
+  stub, every port-53 packet redirected to it, kernel per-uid rate limit,
+  guardian sockets) and P3c (#32: direct-flow teardown with ct mark,
+  `SOCK_DESTROY` and conntrack by mark, start-up probe and sweep), all on
+  main.
 - [x] uid 10001 refused by the proxies in `on` (decided: no allowance).
 - [x] SOCKS5 UDP owner check enforced in `audit` too (decided: explicit
   exception, like the CDP owner check).
