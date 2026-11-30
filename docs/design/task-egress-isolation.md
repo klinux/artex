@@ -972,18 +972,52 @@ start-up still refuses.
   identity and policy, or is done by the server; there is no narrow
   allowance. uid 0 is not gated.
 - SOCKS5 UDP owner check: every datagram's source socket is looked up with
-  `egressfw.UDPSocketOwner` (`udp_diag`, exact lookup of the socket a
-  datagram relay -> client reaches; fail closed on any doubt) and must be
+  `egressfw.UDPSocketOwner` (`udp_diag`; since P3d a dump of every socket
+  on the source port; fail closed on any doubt) and must be
   owned by the uid of the association's control connection, before the
   source is pinned and for every later datagram, so a uid that binds the
   pinned port after the owner closed it is refused too. Refusals are
   reported as anomalies. Start-up probes `udp_diag`; without it every
   datagram is dropped. Enforced in `audit` as well: approved by the owner
   (PR #26) as an explicit exception, because it protects the ownership of
-  the association, like the CDP owner check. `SO_REUSEADDR` is not an
-  accepted residual but a blocker before `on` (checklist below): with a port
-  shared by sockets that all opted in, the exact lookup returns one socket
-  and does not prove which socket sent the datagram.
+  the association, like the CDP owner check. `SO_REUSEADDR` was not an
+  accepted residual but a blocker before `on`: with a port shared by sockets
+  that all opted in, an exact lookup returns one socket and does not prove
+  which socket sent the datagram. Closed by P3d (below).
+- P3d status (implemented; `egressfw/sockowner.go`,
+  `egressfw/sockowner_linux.go`): `UDPSocketOwner` enumerates every
+  candidate socket instead of an exact lookup: a `udp_diag` dump
+  (`NLM_F_DUMP`) of the IPv4 and the IPv6 table with `id.idiag_sport` set,
+  which `udp_dump` filters in the kernel, so only the sockets of the source
+  port come back; the address is filtered locally (the inet_diag bytecode
+  would express "the address, the wildcard or the v4-mapped address" no
+  more simply). A candidate is bound to the source address or the wildcard
+  (`0.0.0.0`, `::` dual-stack, `::ffff:a.b.c.d`), connected or not; an
+  IPv6-only socket (`INET_DIAG_SKV6ONLY`) is none for an IPv4 source.
+  Decision, fail closed: no candidate, an orphan (no inode), an unknown
+  state, a candidate connected to a peer other than the relay, a dump
+  answer for another port, a truncated or malformed reply or a netlink
+  error refuse; candidates of more than one uid refuse
+  (`ErrAmbiguousSocket`); otherwise their one uid is returned and the relay
+  compares it with the association's owner. In effect a datagram passes
+  only when every socket that could have sent it belongs to the
+  association's uid (several sockets of the owner sharing a port pass).
+  No cache: a remembered allow would let a socket of another uid join the
+  port unseen, the very gap closed here; a lookup costs about 13 us (two
+  netlink round trips, `BenchmarkUDPSocketOwner`). Tests: unit tests of
+  the dump request, the dump decoding and the decision table; real root
+  tests in a user namespace with sockets of uids 20001 and 20002 bound to
+  one port at the same time (`SO_REUSEADDR`, `SO_REUSEPORT`, both; same
+  address, wildcard, dual-stack `[::]`): every datagram from that port is
+  refused and the owner alone passes again
+  (`TestUDPSocketOwnerSharedPortCrossUIDRoot`); `SO_REUSEPORT` alone is
+  refused by the kernel across uids (port-hijack protection), which the
+  test records; end to end through the SOCKS5 relay
+  (`TestSOCKS5UDPOwnerSharedPortRoot`). Residual: the lookup runs when the
+  datagram is read, so a socket of another uid that shares the port, sends
+  and is closed before the lookup is not seen; sharing needs the owner's
+  own socket to opt in (`SO_REUSEADDR`), and any overlap that is seen
+  refuses.
 - Route immutability (`traffic/gate.go`): the global egress proxy is a route
   generation (`egressRoute`, bumped by `SetUpstreamProxy` only when the value
   changes); each admission carries the route it was decided for (direct, or
@@ -1124,11 +1158,13 @@ every item is done):
   triggers); P2c-2 done (fine-grained triggers, re-check, isolation off,
   keep-alive reuse). Direct-flow teardown (conntrack, `SOCK_DESTROY`) is
   part of the P3 item below.
-- [ ] SOCKS5 UDP owner check without the `SO_REUSEADDR` ambiguity: enumerate
+- [x] SOCKS5 UDP owner check without the `SO_REUSEADDR` ambiguity: enumerate
   every candidate socket bound to the datagram's source address and port
   and fail closed when there is more than one (or when their owners
   differ), with a real test of simultaneous sockets of two uids sharing a
-  port (`SO_REUSEADDR`/`SO_REUSEPORT`, as root in a user namespace).
+  port (`SO_REUSEADDR`/`SO_REUSEPORT`, as root in a user namespace). P3d
+  done: refused whenever the candidates are of more than one uid (see "P3d
+  status").
 - [ ] P3 firewall (nft ruleset and DNS stub), so a process cannot bypass the
   proxies.
 - [x] uid 10001 refused by the proxies in `on` (decided: no allowance).
