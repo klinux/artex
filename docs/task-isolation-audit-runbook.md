@@ -19,8 +19,9 @@ stays on the container's resolvers (no stub, no redirect).
    first (`scripts/backup.sh`, see its header for the compose form).
 2. **Image.** Deploy a build that contains P3 and P4 (run the deploy-demo
    workflow). This build accepts an explicit `on` (P4a); the default stays
-   `off`, and `on` is used only once the P4c matrix passes on the deployed
-   image.
+   `off`, and `on` is used only once the gate passes on the deployed image
+   (see "Criteria to move to `on`": the matrix, its P4d part, and the
+   live-flow revocation test).
 3. **Compose.** `deploy.sh` only swaps the image. Copy the current
    `deploy/demo/compose.yml` to `/opt/artex/compose.yml` by hand: it adds
    `cap_add: [NET_ADMIN]` (the server installs the firewall in the
@@ -151,10 +152,27 @@ whichever is longer:
   image's tools stage, called through `artex-toolwrap`, sends its requests
   to a proxy. It builds `--target tools`, not the deployed image, leaves
   bbot out, and never goes through the server or its gate;
-- **mandatory:** the full real-tools matrix (P4c) passes for the image that
-  will run `on`: every tool family run as a task uid through the server, in
-  `audit` and in `on`, against an approved and an unapproved lab target.
-  `on` is not enabled without it.
+- **mandatory: the gate.** All of it, for the image that will run `on`:
+  - the real-tools matrix (`scripts/matrix/run_matrix.py`, job `matrix` of
+    the deploy-demo workflow, which runs it on every pushed image and keeps
+    the results as an artifact) passes in `audit` and in `on`. Every tool
+    family runs as a task uid through the server against an approved and an
+    unapproved lab target, and each cell asserts its declared path: through
+    the proxy or direct, the proxy and firewall counters, the audit
+    `would=block` lines, and no hit on a refused target. Its self-test (a
+    tool past its wrapper) must be flagged. See `scripts/matrix/README.md`;
+  - the P4d part of the matrix has landed and passes: SSH/sshpass as task
+    uids against a lab sshd, the shared browser and Playwright MCP driven
+    through the server, SOCKS5 with a real tool (TCP, and UDP ASSOCIATE),
+    and IPv6 targets (approved and not, proxied and direct). This coverage
+    is not in #40's matrix at all; until P4d lands the gate is not complete;
+  - the live-flow revocation test passes: `TestTeardownNetns`
+    (`ARTEX_NETNS_TEST=1`, server package; design "P3c status"), run
+    locally as root in a network namespace, since CI cannot run it. An
+    established direct flow ends on revocation, its conntrack entry is
+    deleted, and other uids' flows stay.
+  `on` is authorized only after #40 + P4d, a green `TestTeardownNetns`, and
+  a successful deploy of the combined main. The default stays `off`.
 
 Known differences between `audit` and `on` that the window does not
 exercise:

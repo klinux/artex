@@ -90,8 +90,49 @@ jobs:
           docker push "$IMAGE:$TAG"
           if [ -n "$RELEASE" ]; then docker push "$IMAGE:$RELEASE"; fi
 
-  deploy:
+  # The P4c real-tools matrix (scripts/matrix, docs/design/task-egress-isolation.md
+  # "P4c status"): the pushed image runs in a lab with ARTEX_TASK_ISOLATION=audit,
+  # then on, and every tool of the design's section 7 runs as a task uid through
+  # the real executor path against an approved and an unapproved target. Any
+  # unmet expectation fails the job, and the deploy does not run. It gates every
+  # deploy, whatever mode the demo runs: the image that reaches the demo is the
+  # one that passed.
+  matrix:
     needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run the matrix in audit and on
+        env:
+          ARTEX_IMAGE: ghcr.io/${{ github.repository }}:${{ needs.image.outputs.tag }}
+          MATRIX_OUT: ${{ runner.temp }}/matrix
+        run: |
+          set -euo pipefail
+          docker pull --quiet "$ARTEX_IMAGE"
+          python3 scripts/matrix/run_matrix.py audit on
+
+      - name: Keep the matrix results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: matrix-${{ needs.image.outputs.tag }}
+          path: ${{ runner.temp }}/matrix
+          if-no-files-found: warn
+          retention-days: 30
+
+  deploy:
+    needs: [image, matrix]
     runs-on: ubuntu-latest
     environment: demo
     permissions:

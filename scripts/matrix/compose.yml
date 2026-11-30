@@ -1,0 +1,109 @@
+# P4c real-tools matrix lab (docs/design/task-egress-isolation.md, "P4c status").
+# Driven by scripts/matrix/run-matrix.sh; not a deployment file.
+#
+#   core  10.250.0.0/24   postgres, the fake LLM, the router, artex (the image under test)
+#   lab   203.0.113.0/24  the lab targets (one container, several addresses), the router
+#
+# artex reaches the lab through the router (a route the harness adds), never on a
+# directly connected network: the server denies its own networks to task uids, so
+# a target there could not be pinned. Its resolv.conf names the lab DNS only, so
+# every name the server or the DNS stub resolves comes from the lab.
+name: artex-matrix
+
+x-python: &python
+  image: python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
+
+networks:
+  core:
+    ipam:
+      config:
+        - subnet: 10.250.0.0/24
+  lab:
+    ipam:
+      config:
+        - subnet: 203.0.113.0/24
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    environment:
+      POSTGRES_USER: artex
+      POSTGRES_PASSWORD: matrix-db-password
+      POSTGRES_DB: artex
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+    networks:
+      core:
+        ipv4_address: 10.250.0.2
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U artex -d artex"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  llm:
+    <<: *python
+    command: ["python3", "-u", "/srv/fakellm.py", "8000"]
+    volumes:
+      - ./llm/fakellm.py:/srv/fakellm.py:ro
+    networks:
+      core:
+        ipv4_address: 10.250.0.5
+    ports:
+      - "127.0.0.1:${ARTEX_MATRIX_LLM_PORT:-18000}:8000"
+
+  router:
+    <<: *python
+    command: ["python3", "-c", "import time; time.sleep(10**9)"]
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    networks:
+      core:
+        ipv4_address: 10.250.0.254
+      lab:
+        ipv4_address: 203.0.113.254
+
+  lab:
+    <<: *python
+    command: ["python3", "-u", "/srv/labsrv.py", "203.0.113.53",
+              "labtarget.artex-lab.test=203.0.113.10",
+              "labother.artex-lab.test=203.0.113.20",
+              "labdot.artex-lab.test=203.0.113.30"]
+    volumes:
+      - ./lab/labsrv.py:/srv/labsrv.py:ro
+    networks:
+      lab:
+        ipv4_address: 203.0.113.10
+
+  artex:
+    image: ${ARTEX_IMAGE:?set ARTEX_IMAGE to the image under test}
+    security_opt:
+      - "no-new-privileges:true"
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ARTEX_PG_HOST: 10.250.0.2
+      ARTEX_PG_PORT: "5432"
+      ARTEX_PG_USER: artex
+      ARTEX_PG_PASSWORD: matrix-db-password
+      ARTEX_PG_DBNAME: artex
+      ARTEX_PG_SSLMODE: disable
+      ARTEX_JWT_KEY_DIR: /app/keys
+      ARTEX_TASK_ISOLATION: ${ARTEX_TASK_ISOLATION:?set ARTEX_TASK_ISOLATION to audit or on}
+      ARTEX_UPDATE_CHECK: "0"
+      # The fake LLM (llm/fakellm.py): it answers each matrix cell with one Bash call.
+      ARTEX_LLM_PROVIDER: openai
+      OPENAI_API_KEY: matrix-fake-key
+      ARTEX_LLM_BASE_URL: http://10.250.0.5:8000/v1
+      ARTEX_LLM_MODEL: matrix-fake
+      ARTEX_LLM_STREAM: "false"
+      ARTEX_LLM_PRIVATE_ENDPOINTS: 10.250.0.5:8000
+    volumes:
+      - ./artex-resolv.conf:/etc/resolv.conf:ro
+    networks:
+      core:
+        ipv4_address: 10.250.0.10
+    ports:
+      - "127.0.0.1:${ARTEX_MATRIX_PORT:-18787}:8787"

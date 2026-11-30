@@ -168,7 +168,31 @@ func cloneState(s State) State {
 	for k, v := range s.Dispatch {
 		out.Dispatch[k] = v
 	}
+	if s.CTMarked != nil {
+		out.CTMarked = map[string]bool{}
+		for k, v := range s.CTMarked {
+			out.CTMarked[k] = v
+		}
+	}
 	return out
+}
+
+// A mutation of a clone leaves the base state untouched (the drift cases
+// share one parsed base).
+func TestCloneStateIsDeep(t *testing.T) {
+	base, err := ParseState([]byte(listing), "artex_egress")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !base.CTMarked["t20001"] {
+		t.Fatalf("the listing marks t20001: %+v", base.CTMarked)
+	}
+	c := cloneState(base)
+	delete(c.CTMarked, "t20001")
+	c.Chains["policed"], c.Sets["t20001_any4"], c.Dispatch[20009] = 99, 99, "t20009"
+	if !base.CTMarked["t20001"] || base.Chains["policed"] == 99 || base.Sets["t20001_any4"] == 99 || base.Dispatch[20009] != "" {
+		t.Fatalf("the clone shares maps with the base: %+v", base)
+	}
 }
 
 func TestParseStateAbsentTable(t *testing.T) {
