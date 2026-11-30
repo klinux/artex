@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	pgdb "github.com/Autumn-27/artex/db"
@@ -35,7 +37,7 @@ import (
 func StartTaskFirewall(ctx context.Context, m *Manager, priv ExecPrivilege) {
 	iso := m.TaskIsolation()
 	if !firewallWanted(m.PerTaskLayout(), iso.Mode) {
-		removeStaleFirewall(ctx, staleFirewallWhy(m.PerTaskLayout(), iso.Mode), nftStaleOps())
+		removeStaleFirewall(ctx, staleFirewallWhy(m.PerTaskLayout(), iso.Mode), iso.Mode, nftStaleOps())
 		return
 	}
 	opts := m.firewallOptions(iso, priv)
@@ -192,23 +194,77 @@ type staleOps struct {
 	inspect func(ctx context.Context, table string) (egressfw.State, error)
 	apply   func(ctx context.Context, script string) error
 	haveNft func() bool
+	// netAdmin reports whether the process holds CAP_NET_ADMIN in its
+	// effective set; an error means unknown.
+	netAdmin func() (bool, error)
 }
 
 func nftStaleOps() staleOps {
 	return staleOps{
-		inspect: egressfw.Inspect,
-		apply:   func(ctx context.Context, script string) error { return egressfw.Apply(ctx, script, false) },
-		haveNft: func() bool { _, err := exec.LookPath(egressfw.NFT); return err == nil },
+		inspect:  egressfw.Inspect,
+		apply:    func(ctx context.Context, script string) error { return egressfw.Apply(ctx, script, false) },
+		haveNft:  func() bool { _, err := exec.LookPath(egressfw.NFT); return err == nil },
+		netAdmin: func() (bool, error) { return procNetAdmin("/proc/self/status") },
 	}
+}
+
+const capNetAdmin = 12
+
+// procNetAdmin reads CapEff from a /proc status file.
+func procNetAdmin(path string) (bool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "CapEff:"); ok {
+			bits, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+			if err != nil {
+				return false, fmt.Errorf("parse CapEff %q: %w", strings.TrimSpace(v), err)
+			}
+			return bits&(1<<capNetAdmin) != 0, nil
+		}
+	}
+	return false, fmt.Errorf("no CapEff in %s", path)
+}
+
+// lacksNetAdmin reports whether a failure comes from the missing capability:
+// CapEff without CAP_NET_ADMIN, or, when CapEff cannot be read, an nft error
+// that is a permission refusal (EPERM). Any other error is not.
+func (ops staleOps) lacksNetAdmin(errs ...error) bool {
+	if ops.netAdmin != nil {
+		if has, err := ops.netAdmin(); err == nil {
+			return !has
+		}
+	}
+	for _, e := range errs {
+		if e != nil && (errors.Is(e, syscall.EPERM) || strings.Contains(e.Error(), "Operation not permitted")) {
+			return true
+		}
+	}
+	return false
+}
+
+// staleFailure logs a removal that did not happen. The expected case, the
+// flag off in a container without NET_ADMIN (an older compose: no table can
+// have been installed by this container's server), is a plain notice; in
+// audit or on, or when the capability is there, it is an ALERT.
+func staleFailure(mode execid.Mode, ops staleOps, msg string, errs ...error) {
+	if mode == execid.ModeOff && ops.lacksNetAdmin(errs...) {
+		log.Printf("[isolation/firewall] notice: %s (no NET_ADMIN: expected with task isolation off)", msg)
+		return
+	}
+	log.Printf("[isolation/firewall] ALERT: %s", msg)
 }
 
 // removeStaleFirewall deletes the firewall table a previous per-task start
 // left behind, idempotently, and logs what it removed. No table: nothing is
 // logged. The listing failing for another reason (no NET_ADMIN, an unreadable
 // listing) still tries the delete, which is a no-op when the table is absent;
-// if that fails too the table may remain and an ALERT is logged. Without nft
-// in the image there is nothing to remove (it could not have been installed).
-func removeStaleFirewall(ctx context.Context, why string, ops staleOps) {
+// if that fails too the table may remain and an ALERT is logged (a notice
+// with the flag off and no NET_ADMIN, staleFailure). Without nft in the image
+// there is nothing to remove (it could not have been installed).
+func removeStaleFirewall(ctx context.Context, why string, mode execid.Mode, ops staleOps) {
 	if ops.haveNft != nil && !ops.haveNft() {
 		return
 	}
@@ -222,14 +278,14 @@ func removeStaleFirewall(ctx context.Context, why string, ops staleOps) {
 		// Create-then-delete: removes the table if it is there, succeeds if not.
 		script := fmt.Sprintf("table inet %s {}\ndelete table inet %s\n", firewallTable, firewallTable)
 		if aerr := ops.apply(cctx, script); aerr != nil {
-			log.Printf("[isolation/firewall] ALERT: %s, but a table %s left by a previous per-task start cannot be checked (%v) or removed (%v)", why, firewallTable, err, aerr)
+			staleFailure(mode, ops, fmt.Sprintf("%s, but a table %s left by a previous per-task start cannot be checked (%v) or removed (%v)", why, firewallTable, err, aerr), err, aerr)
 			return
 		}
 		log.Printf("[isolation/firewall] %s: table %s removed if present (listing failed: %v)", why, firewallTable, err)
 		return
 	}
 	if aerr := ops.apply(cctx, "delete table inet "+firewallTable+"\n"); aerr != nil {
-		log.Printf("[isolation/firewall] ALERT: %s, but the table %s left by a previous per-task start could not be removed: %v", why, firewallTable, aerr)
+		staleFailure(mode, ops, fmt.Sprintf("%s, but the table %s left by a previous per-task start could not be removed: %v", why, firewallTable, aerr), aerr)
 		return
 	}
 	log.Printf("[isolation/firewall] %s: table %s left by a previous per-task start removed (%s)", why, firewallTable, describeState(st))

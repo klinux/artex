@@ -1176,7 +1176,10 @@ that point (the enforcing ruleset ran in tests only); accepted from P4a.
   DNS redirect and its rate set, the relay bindings, the ct mark rule), so the
   delete leaves nothing behind; conntrack entries keep a stale mark, which no
   rule reads. A listing that fails for another reason still tries an
-  idempotent delete; if that fails too, an ALERT says the table may remain.
+  idempotent delete; if that fails too, an ALERT says the table may remain,
+  except in the expected case of the flag `off` without NET_ADMIN (an older
+  compose: CapEff lacks CAP_NET_ADMIN, or, CapEff unreadable, nft answers
+  EPERM), which is a plain notice.
   (Fixed in P4a: the shared layout used to return before the delete, review
   of #30. Tests: `TestRemoveStaleFirewall`, `TestFirewallRevertNetns`.)
 - Lifecycle. `EnsureTaskIdentity` (every admission path) installs the uid's
