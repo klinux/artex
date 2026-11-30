@@ -1,0 +1,107 @@
+#!/bin/sh
+# artex-toolwrap: run a recon tool through the agent's proxy explicitly (D8).
+#
+# The agents' shells get the local ARTEX proxy in HTTP(S)_PROXY (agent.proxyEnv).
+# Several tools in the image ignore those variables and connect directly, which
+# under ARTEX_TASK_ISOLATION=on means a reject instead of a gated, recorded
+# request (verified against the pinned versions, docs/design/task-egress-
+# isolation.md "P4b status"):
+#
+#   nuclei, katana, subfinder, dalfox: ignore the variables -> proxy flag added
+#   bbot: modules ignore them -> -c web.http_proxy added
+#   httpx, ffuf: honour them -> flag added anyway, so the path is explicit
+#   ProjectDiscovery tools also get -duc: their update check would otherwise
+#   reach api.pdtm.sh through the proxy on every run (a refused request).
+#
+# The tool is chosen by the name this script is called by (a symlink in
+# /usr/local/bin). Nothing is added when no proxy variable is set, when the
+# command line already names the tool's proxy option, or for subcommands that
+# take no proxy. This is a convenience for correct routing, not a boundary:
+# under `on` the per-uid firewall rejects a direct connection whatever the
+# tool does.
+set -u
+
+tools_dir=${ARTEX_TOOLWRAP_DIR:-/usr/local/lib/artex-tools}
+name=${0##*/}
+
+proxy=${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}
+
+# has ARG...: true when one of the remaining arguments of the command line
+# ("$@" of the caller, passed after a "--") equals ARG or starts with "ARG=".
+has() {
+	want=
+	while [ $# -gt 0 ] && [ "$1" != -- ]; do
+		want="$want $1"
+		shift
+	done
+	[ $# -gt 0 ] && shift
+	for a in "$@"; do
+		for w in $want; do
+			case $a in
+			"$w" | "$w"=*) return 0 ;;
+			esac
+		done
+	done
+	return 1
+}
+
+case $name in
+nuclei | httpx | katana | subfinder | ffuf | dalfox) real=$tools_dir/$name ;;
+bbot) real=${ARTEX_TOOLWRAP_BBOT:-/opt/bbot/bin/bbot} ;;
+*)
+	echo "artex-toolwrap: unknown tool name '$name'" >&2
+	exit 127
+	;;
+esac
+
+if [ -z "$proxy" ]; then
+	exec "$real" "$@"
+fi
+
+# Flags are prepended with "set --", so the caller's arguments keep their
+# exact words. Each test runs on the original command line.
+case $name in
+nuclei)
+	has -duc -disable-update-check --disable-update-check -- "$@" || set -- -duc "$@"
+	has -p -proxy --proxy -- "$@" || set -- -proxy "$proxy" "$@"
+	;;
+httpx)
+	has -duc -disable-update-check --disable-update-check -- "$@" || set -- -duc "$@"
+	has -proxy --proxy -http-proxy --http-proxy -- "$@" || set -- -http-proxy "$proxy" "$@"
+	;;
+katana | subfinder)
+	has -duc -disable-update-check --disable-update-check -- "$@" || set -- -duc "$@"
+	has -proxy --proxy -- "$@" || set -- -proxy "$proxy" "$@"
+	;;
+ffuf)
+	has -x -- "$@" || set -- -x "$proxy" "$@"
+	;;
+bbot)
+	case " $* " in
+	*web.http_proxy=*) ;;
+	*) set -- -c "web.http_proxy=$proxy" "$@" ;;
+	esac
+	;;
+dalfox)
+	# dalfox (clap) takes --proxy only in scan mode (no subcommand, or
+	# "scan"/"url"/"file"/"pipe"), and after its other arguments, so it is
+	# appended, unless a "--" would turn it into a target.
+	first=
+	dashdash=
+	for a in "$@"; do
+		case $a in
+		--) dashdash=1 ;;
+		-*) ;;
+		*) [ -z "$first" ] && first=$a ;;
+		esac
+	done
+	case $first in
+	server | payload | mcp | completion | help | "") exec "$real" "$@" ;;
+	esac
+	if [ -z "$dashdash" ] && ! has --proxy -- "$@"; then
+		set -- "$@" --proxy "$proxy"
+	fi
+	;;
+esac
+
+exec "$real" "$@"
