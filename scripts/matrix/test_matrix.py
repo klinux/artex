@@ -38,6 +38,7 @@ class FakeLLM(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        cls.srv.server_close()
 
     def call(self, method, path, body=None):
         data = None if body is None else json.dumps(body).encode()
