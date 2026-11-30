@@ -3,12 +3,14 @@ package server
 import (
 	"bufio"
 	"context"
+	"errors"
 	"log"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	pgdb "github.com/Autumn-27/artex/db"
@@ -70,10 +72,9 @@ func (m *Manager) firewallOptions(iso TaskIsolation, priv ExecPrivilege) firewal
 		Deny:      containerDeny(),
 		Source:    m.firewallSource(),
 		Backend:   nftBackend(),
-		// P3c: conntrack flush by mark and SOCK_DESTROY of the uid's sockets
-		// to the removed destinations. Until then a revoked direct flow is
-		// rejected from its next outgoing packet.
-		Teardown:   nil,
+		// P3c: SOCK_DESTROY of the uid's sockets to the removed destinations,
+		// then its conntrack entries by mark.
+		Teardown:   directFlowTeardown,
 		FailClosed: m.firewallFailClosed,
 	}
 }
@@ -132,6 +133,31 @@ func (m *Manager) firewallFailClosed(uid uint32, scope *pgdb.TargetScopeRef, why
 			log.Printf("[isolation/firewall] reap executor uid %d: %v", uid, err)
 		}
 	}
+}
+
+var destroyUnsupportedOnce sync.Once
+
+// directFlowTeardown ends the direct flows of uid to the removed
+// destinations keep no longer covers (design 5.7.1, P3c): its sockets to
+// them are destroyed first (SOCK_DESTROY: the agent sees ECONNABORTED), then
+// their conntrack entries, marked with the uid, are deleted (with the entry
+// a destroyed socket's reset left). Without SOCK_DESTROY in the kernel the
+// sockets stay open but every packet they send is rejected; that is logged
+// once and is not a failure.
+func directFlowTeardown(_ context.Context, uid uint32, removed, keep []egressfw.Allow) error {
+	f := egressfw.FlowFilter{UID: uid, Removed: removed, Keep: keep}
+	socks, serr := egressfw.DestroySockets(f)
+	if errors.Is(serr, egressfw.ErrDestroyUnsupported) {
+		destroyUnsupportedOnce.Do(func() {
+			log.Printf("[isolation/firewall] %v: a revoked direct flow keeps its socket, every packet it sends is rejected; the reap on task stop ends it", serr)
+		})
+		serr = nil
+	}
+	entries, cerr := egressfw.FlushConntrack(f)
+	if socks > 0 || entries > 0 {
+		log.Printf("[isolation/firewall] uid %d: %d direct socket(s) destroyed, %d conntrack entr(ies) deleted", uid, socks, entries)
+	}
+	return errors.Join(serr, cerr)
 }
 
 // removeStaleFirewall deletes the table a previous audit or on start left in

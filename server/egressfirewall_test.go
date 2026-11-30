@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egressfw"
@@ -333,7 +334,7 @@ func TestFirewallTeardownSeam(t *testing.T) {
 	ctx := context.Background()
 	fw, _, src, _ := testFirewall(t, true)
 	var torn []string
-	fw.o.Teardown = func(_ context.Context, uid uint32, removed []egressfw.Allow) error {
+	fw.o.Teardown = func(_ context.Context, uid uint32, removed, _ []egressfw.Allow) error {
 		for _, a := range removed {
 			torn = append(torn, allowKey(a))
 		}
@@ -355,6 +356,119 @@ func TestFirewallTeardownSeam(t *testing.T) {
 	}
 	if strings.Join(torn, " ") != "203.0.113.11/32|0|0" {
 		t.Fatalf("teardown on release got %q", torn)
+	}
+}
+
+// TestFirewallTeardownKeepAndAudit: the teardown gets the uid's current
+// allow list as keep, also after a full render that narrows; audit tears
+// nothing down.
+func TestFirewallTeardownKeepAndAudit(t *testing.T) {
+	ctx := context.Background()
+	fw, _, src, _ := testFirewall(t, true)
+	type call struct{ removed, keep string }
+	var calls []call
+	fw.o.Teardown = func(_ context.Context, uid uint32, removed, keep []egressfw.Allow) error {
+		var r, k []string
+		for _, a := range removed {
+			r = append(r, allowKey(a))
+		}
+		for _, a := range keep {
+			k = append(k, allowKey(a))
+		}
+		calls = append(calls, call{strings.Join(r, " "), strings.Join(k, " ")})
+		return nil
+	}
+	src.active = []firewallScope{{UID: 20001, Scope: fwTaskA}}
+	src.set(fwTaskA, pin("a.example", 0, "203.0.113.10", "203.0.113.11"))
+	if err := fw.reconcile(ctx, "start-up"); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("a first render tears nothing down: %v", calls)
+	}
+	src.set(fwTaskA, pin("a.example", 0, "203.0.113.11"))
+	fw.refreshScope(ctx, fwTaskA, "pin revoked")
+	if len(calls) != 1 || calls[0] != (call{"203.0.113.10/32|0|0", "203.0.113.11/32|0|0"}) {
+		t.Fatalf("refresh: %v", calls)
+	}
+	// A full render that narrows (the pin revoked while no update ran).
+	src.set(fwTaskA)
+	if err := fw.reconcile(ctx, "periodic reconciliation"); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || calls[1] != (call{"203.0.113.11/32|0|0", ""}) {
+		t.Fatalf("reconcile: %v", calls)
+	}
+
+	audit, _, asrc, _ := testFirewall(t, false)
+	audit.o.Teardown = fw.o.Teardown
+	asrc.active = []firewallScope{{UID: 20001, Scope: fwTaskA}}
+	asrc.set(fwTaskA, pin("a.example", 0, "203.0.113.10"))
+	if err := audit.reconcile(ctx, "start-up"); err != nil {
+		t.Fatal(err)
+	}
+	asrc.set(fwTaskA)
+	audit.refreshScope(ctx, fwTaskA, "pin revoked")
+	if err := audit.removeUID(ctx, 20001); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("audit must tear nothing down: %v", calls[2:])
+	}
+}
+
+// TestFirewallTeardownFailure: a teardown that keeps failing is retried,
+// then the uid fails closed (narrowing update, narrowing full render) or
+// the release's network step fails.
+func TestFirewallTeardownFailure(t *testing.T) {
+	saved := firewallTeardownBackoff
+	firewallTeardownBackoff = []time.Duration{0, 0}
+	t.Cleanup(func() { firewallTeardownBackoff = saved })
+	ctx := context.Background()
+	fw, _, src, fc := testFirewall(t, true)
+	tries := 0
+	fw.o.Teardown = func(context.Context, uint32, []egressfw.Allow, []egressfw.Allow) error {
+		tries++
+		return errors.New("ctnetlink: simulated failure")
+	}
+	src.active = []firewallScope{{UID: 20001, Scope: fwTaskA}}
+	src.set(fwTaskA, pin("a.example", 0, "203.0.113.10", "203.0.113.11"))
+	if err := fw.reconcile(ctx, "start-up"); err != nil {
+		t.Fatal(err)
+	}
+	src.set(fwTaskA, pin("a.example", 0, "203.0.113.11"))
+	fw.refreshScope(ctx, fwTaskA, "pin revoked")
+	if tries != 3 {
+		t.Fatalf("tries: %d, want 3 (one and two retries)", tries)
+	}
+	if got := fc.got(); len(got) != 1 || got[0] != 20001 {
+		t.Fatalf("failed closed: %v", got)
+	}
+	if err := fw.spawnAllowed(20001); err == nil || !strings.Contains(err.Error(), "could not be ended") {
+		t.Fatalf("no process may start after a failed teardown: %v", err)
+	}
+	// The set itself was narrowed: the failure is in the teardown only.
+	if a := fw.tasks[20001].Allow; len(a) != 1 || allowKey(a[0]) != "203.0.113.11/32|0|0" {
+		t.Fatalf("allow after the failed teardown: %v", a)
+	}
+	// A full render that narrows fails the uid closed after it succeeded.
+	src.set(fwTaskA)
+	if err := fw.reconcile(ctx, "periodic reconciliation"); err != nil {
+		t.Fatal(err)
+	}
+	if got := fc.got(); len(got) != 2 || got[1] != 20001 {
+		t.Fatalf("reconcile teardown failure must fail the uid closed: %v", got)
+	}
+	if fw.spawnAllowed(20001) == nil {
+		t.Fatal("the failure survives the render that found it")
+	}
+	// Release: the network step fails (the uid is then reaped, quarantined).
+	src.set(fwTaskA, pin("a.example", 0, "203.0.113.12"))
+	if err := fw.reconcile(ctx, "periodic reconciliation"); err != nil {
+		t.Fatal(err)
+	}
+	if err := fw.removeUID(ctx, 20001); err == nil || !strings.Contains(err.Error(), "direct flows") {
+		t.Fatalf("release with a failing teardown: %v", err)
 	}
 }
 
