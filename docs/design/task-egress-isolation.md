@@ -1571,6 +1571,53 @@ P4a status (implemented; `server/egressfirewall_start.go`,
   after the real-tools matrix, the `audit` calibration and the rollback
   drill.
 
+P4b status (implemented; `scripts/toolwrap/`, `Dockerfile`,
+`skills/bbot-recon/SKILL.md`, CI job `toolproxy`,
+[the audit runbook](../task-isolation-audit-runbook.md)). Explicit proxy
+for the recon tools (D8) and the audit procedure; the full gated matrix
+(tools as task uids through the server in `audit` and `on`) is P4c.
+
+- What the tools do with the proxy variables, verified against the pinned
+  versions in a network namespace with loopback only (a direct connection
+  fails at once; a lab proxy logs what reaches it): curl, ffuf, httpx and
+  sqlmap honour `HTTP(S)_PROXY`; nuclei, katana, subfinder and dalfox ignore
+  them and connect directly; bbot's modules ignore them (they follow
+  `-c web.http_proxy`). Every tool accepts the proxy URL with the pace
+  userinfo in its flag; sqlmap and bbot send no `Proxy-Authorization` (no
+  pacing, nothing else lost). The ProjectDiscovery tools also run an update
+  check against api.pdtm.sh on every start, through the proxy.
+- `artex-toolwrap` (POSIX sh). The image keeps the binaries in
+  `/usr/local/lib/artex-tools`; `/usr/local/bin/<tool>` is a symlink to the
+  wrapper for nuclei, httpx, katana, subfinder, ffuf, dalfox and bbot. With a
+  proxy variable set it adds the tool's own flag (`-proxy`, `-http-proxy`,
+  `-x`, `--proxy`, `-c web.http_proxy=`) and `-duc` to the ProjectDiscovery
+  tools, unless the command line already names that option; dalfox only in
+  scan mode, appended (clap). Without a proxy variable it changes nothing.
+  sqlmap is not wrapped (it honours the variables). The wrapper is routing,
+  not a boundary: under `on` the firewall rejects a direct connection
+  whatever the tool does, so the wrapper turns a reject into a gated,
+  recorded request.
+- DNS: nothing to wrap. Under `on` every port-53 packet of a task goes to
+  the stub (P3b), whatever resolver list the tool uses.
+- Tests: `scripts/toolwrap/test-toolwrap.sh` (argument handling with fake
+  tools: each flag spelling, explicit options kept, dalfox subcommands and
+  `--`, arguments with blanks, no proxy variable, unknown name refused; CI
+  `shell` job). `scripts/toolwrap/lab/check-tool-proxy.sh`: each real tool,
+  called through the wrapper with only the proxy variables, reaches the lab
+  target through the proxy and makes no update check (CI job `toolproxy`:
+  builds the image's tools stage, runs as root in `unshare -n`; on Dockerfile
+  or wrapper changes). Run in the built image too, including bbot (its module
+  requests reach the proxy only through the wrapper).
+- Calibration: the runbook covers the demo's `audit` window: start-up
+  checks, the log lines and counters to read, four classes for every
+  would-be refusal (expected, configuration gap, attribution gap, routing
+  gap) and the criteria for `on`. The demo compose gains `NET_ADMIN` and
+  passes `ARTEX_TASK_ISOLATION` (default `off`).
+- Observed, not fixed here: bbot fetches from raw.githubusercontent.com,
+  galaxy.ansible.com and publicsuffix.org at the start of a scan, even with
+  `--no-deps`, when its HOME is not the build-time root HOME (as for a task
+  uid). Under `on` those requests are refused (unpinned) unless allowed.
+
 Before `on` (checklist; `isolationEnforcementAvailable` stayed false until
 every item was done, flipped in P4a):
 
@@ -1686,17 +1733,18 @@ To add during implementation:
 
 Real-tools matrix, run in the image with `ARTEX_TASK_ISOLATION=audit` then `on`,
 target pinned vs not pinned. "Proxy env" means the tool honours `HTTP(S)_PROXY`
-without flags; entries marked *verify* are expectations to confirm, not facts.
+without flags. The proxy behaviour of the recon tools was verified in P4b
+(see "P4b status").
 
 | Tool | Egress path | Pinned target | Unpinned target | Notes |
 |---|---|---|---|---|
 | curl, wget, git, pip, npm, apt | proxy env | via proxy, gated, recorded | 403 + approval request | registries via stored exemptions |
-| python requests / urllib, sqlmap | proxy env (sqlmap: *verify*, else `--proxy`) | proxy | 403 | |
+| python requests / urllib, sqlmap | proxy env (sqlmap verified, P4b) | proxy | 403 | |
 | Node 24 fetch | proxy env (`NODE_USE_ENV_PROXY=1`) | proxy | 403 | |
-| nuclei | *verify* env; skills pass `-proxy` | proxy (HTTP), direct (network/DNS templates) | 403 / reject | OAST callbacks rejected unless allowed |
-| httpx, katana, subfinder | *verify* env; `-http-proxy` / `-proxy` | proxy or direct | 403 / reject | own resolvers → DNS stub; subfinder sources need D6 |
-| ffuf, dalfox | *verify* env; `-x` / `--proxy` | proxy | 403 / reject | |
-| bbot | proxy for HTTP (*verify* config `web.http_proxy`), heavy own DNS | proxy + stub | 403 / reject | DNS volume: stub must forward fast |
+| nuclei | ignores env (verified); `artex-toolwrap` adds `-proxy` | proxy (HTTP), direct (network/DNS templates) | 403 / reject | OAST callbacks rejected unless allowed |
+| httpx, katana, subfinder | httpx honours env, katana and subfinder ignore it (verified); wrapper adds `-http-proxy` / `-proxy` | proxy or direct | 403 / reject | own resolvers → DNS stub; subfinder sources need D6 |
+| ffuf, dalfox | ffuf honours env, dalfox ignores it (verified); wrapper adds `-x` / `--proxy` | proxy | 403 / reject | |
+| bbot | modules ignore env (verified); wrapper adds `-c web.http_proxy`; heavy own DNS | proxy + stub | 403 / reject | DNS: stub limit 500/s per task |
 | nmap `-sT`/`-sU`/`-Pn`, ncat | direct | allowed (any-port pins; port pins only those ports) | `filtered`/error fast | SYN/raw scans unavailable (no CAP_NET_RAW) |
 | hydra, ncrack, ssh, sshpass, ssh-audit | direct | allowed on pinned port | rejected | |
 | ping | ICMP datagram socket | allowed (any-port pin) | rejected | |
@@ -1716,7 +1764,7 @@ flag; with layout `shared` and flag `off` nothing changes.
 | P1 | (P1c done: release lifecycle draining → stop-and-join → reap → IPC and file cleanup → released, quarantine with reason and retry, writable-mount sweeper, Norma output ownership. P1b done: per-scope identity for Bash, custom tools, stdio MCP, the shared browser and the file tools; per-task layout, idempotent migration, `revert-layout`, reap on release, self-test extension. P1a done: flag, `exec_layout` and transition rules, `exec_identities` allocator with epochs, sweep interface defaulting to "not clean", allocation at task admission/chat/conversation start, `Manager.TaskIdentity` for the spawn sites.) Identity and filesystem foundation: `exec_identities` with epochs and monotonic allocation, identity in ctx for bash/custom tools/MCP/browser/file tools, per-task layout and migration, home/tmp/spill/scripts, umask, archive restore; release: reap + verification, best-effort IPC/shm/tmp cleanup, start-up writable-mount sweep; `exec_layout` state, flag transitions and `revert-layout`; self-test extension; root tests. Slice: `SocketOwner` logging (audit only) to validate attribution early. | 12-15 days |
 | P2 | (P2b done: go-mitmproxy dial hook (D5), per-task gate on CONNECT/plain HTTP/SOCKS5 TCP+UDP/transparent with exact-address dials, tunnel retarget refusal, per-connection upstream pools, D7, D8, recon sources (D6) with audit log, SOCKS5 UDP datagram owner check; enforced only in `on`, still refused. P2a done: sock_diag `SocketOwner`, uid→scope from active identities, attribution of the recording proxy, SOCKS5 and transparent listeners, scope columns in the traffic store, audit log with gate dry run, CDP proxy owner check.) Proxy attribution and per-task gating: sock_diag `SocketOwner`, uid→scope registry, MITM addon + go-mitmproxy dial hook (D5), SOCKS5/transparent scope in ctx, CDP proxy owner check, platform 403 codes, D7/D8, recon-sources list (D6) with audit log; per-scope connection registry and teardown on every trigger, tests per path. | 9-11 days |
 | P3 | (P3b done: DNS stub in `on` with every port-53 packet of the task uids redirected to it under a per-uid kernel rate limit, guardian sockets and restart, audit unchanged, fail closed. P3a done: `egressfw` wired behind the flag, start-up install before any agent, pin feeder with per-uid atomic updates and reconciliation, own-address/subnet/DB deny, `RenderLocal` for the CDP port, generation watchdog, fail closed, compose `NET_ADMIN`.) Firewall and DNS: `egressfw` wired behind the flag, start-up ordering and fail-closed checks, pin/scope feeder and reconciliation, own-address/DB deny, ct mark + conntrack flush + `SOCK_DESTROY` on revocation, DNS stub, `RenderLocal` for the CDP port, watchdog, compose `NET_ADMIN`, docs. | 7-9 days |
-| P4 | Rollout: real-tools matrix in the image (CI with a lab target), skill/tool wrapper updates (explicit proxy flags), audit-mode release and calibration, rollback drill (shared→on→off→on, `revert-layout`), flip the default. | 5-6 days |
+| P4 | (P4b done: `artex-toolwrap` adds the explicit proxy flag to the recon tools that ignore the proxy variables, verified per tool in CI (`toolproxy`); audit runbook for the demo.) Rollout: real-tools matrix in the image (CI with a lab target), skill/tool wrapper updates (explicit proxy flags), audit-mode release and calibration, rollback drill (shared→on→off→on, `revert-layout`), flip the default. | 5-6 days |
 | P5 (optional) | Redirect unlisted TCP to the transparent listener (D4), allow-by-DNS-answer (D3), google/nftables netlink backend, IPv6 for the transparent listener. | 5-8 days |
 
 Total for P1-P4: roughly 33-41 engineer-days (was 23-32; the difference is tunnel
