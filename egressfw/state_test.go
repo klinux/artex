@@ -238,3 +238,48 @@ func TestParseStateDNSRate(t *testing.T) {
 		t.Fatalf("a missing rate set must be drift: %q", d)
 	}
 }
+
+// TestExpectRuleCountsMatchRender: the watchdog's rule count per chain is
+// the rendered one, with the P3c ct mark rule in output and the P3b rate
+// limit and IPv6 refusal in policed, in every DNS mode and with audit.
+func TestExpectRuleCountsMatchRender(t *testing.T) {
+	tasks := []Task{{UID: 20001, Allow: []Allow{{Prefix: pfx("203.0.113.0/24")}}}}
+	for name, mut := range map[string]func(*Config){
+		"resolvers":   func(*Config) {},
+		"redirect v4": func(c *Config) { c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:15353")} },
+		"redirect v4+v6": func(c *Config) {
+			c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:15353"), Stub6: ap("[::1]:15353")}
+		},
+		"redirect audit": func(c *Config) {
+			c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:15353")}
+			c.Audit, c.LogPrefix = true, "artex-egress "
+		},
+		"resolvers relay": func(c *Config) { c.RelayUDP = []Relay{{Addr: ap("127.0.0.1:40000"), UID: 20001}} },
+	} {
+		c := baseConfig()
+		mut(&c)
+		rs, err := Render(c, tasks)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		want := Expect(c, tasks, 1)
+		for chain, n := range want.Chains {
+			got := 0
+			for _, l := range chainBody(t, rs, chain) {
+				if !strings.HasPrefix(l, "type ") {
+					got++
+				}
+			}
+			if got != n {
+				t.Errorf("%s: chain %s renders %d rules, the watchdog expects %d", name, chain, got, n)
+			}
+		}
+		out := strings.Join(chainBody(t, rs, "output"), "\n")
+		if !strings.Contains(out, "ct mark set meta skuid") {
+			t.Errorf("%s: no ct mark rule in output", name)
+		}
+		if c.DNS.Mode == DNSRedirect && !strings.Contains(strings.Join(chainBody(t, rs, "policed"), "\n"), "@dns_rate") {
+			t.Errorf("%s: no rate limit in policed", name)
+		}
+	}
+}

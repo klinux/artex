@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
@@ -229,5 +230,56 @@ func TestTaskDNSBusyPort(t *testing.T) {
 	waitReady(t, o.DNSReady)
 	if err := fw.spawnAllowed(20001); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestTaskDNSReachable: the stub addresses the server sets (the configured
+// port; Stub6 only with an IPv6 stub) are what P3c's start-up sweep keeps
+// through Config.Reachable: the stub on TCP and UDP, and port 53 of every
+// address only for a family that is redirected.
+func TestTaskDNSReachable(t *testing.T) {
+	for _, v6 := range []bool{true, false} {
+		ap := withTaskDNSPort(t)
+		old6 := taskDNSLoopback6
+		if !v6 {
+			taskDNSLoopback6 = netip.MustParseAddr("2001:db8::1") // not loopback: no IPv6 stub
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		o := onOptions()
+		startTaskDNS(ctx, &o)
+		taskDNSLoopback6 = old6
+		if o.DNSStub != ap {
+			t.Fatalf("stub %s, want the configured port %s", o.DNSStub, ap)
+		}
+		if !v6 && o.DNSStub6.IsValid() {
+			t.Fatalf("no IPv6 stub, yet Stub6 %s", o.DNSStub6)
+		}
+		cfg := newTaskFirewall(o).cfg
+		if cfg.DNS.Stub4 != ap || cfg.DNS.Stub6 != o.DNSStub6 {
+			t.Fatalf("ruleset stubs %s %s", cfg.DNS.Stub4, cfg.DNS.Stub6)
+		}
+		var got []string
+		for _, a := range cfg.Reachable() {
+			got = append(got, fmt.Sprintf("%s|%d|%d", a.Prefix, a.Proto, a.Port))
+		}
+		all := strings.Join(got, " ")
+		host := netip.PrefixFrom(ap.Addr(), 32).String()
+		for _, want := range []string{
+			fmt.Sprintf("%s|%d|%d", host, egressfw.ProtoTCP, ap.Port()),
+			fmt.Sprintf("%s|%d|%d", host, egressfw.ProtoUDP, ap.Port()),
+			"0.0.0.0/0|0|53",
+		} {
+			if !strings.Contains(all, want) {
+				t.Errorf("v6=%v: Reachable lacks %s: %s", v6, want, all)
+			}
+		}
+		if has := strings.Contains(all, "::/0|0|53"); has != o.DNSStub6.IsValid() {
+			t.Errorf("v6=%v: IPv6 port 53 kept=%v with Stub6 %s", v6, has, o.DNSStub6)
+		}
+		if o.DNSStub6.IsValid() && !strings.Contains(all, o.DNSStub6.Addr().String()) {
+			t.Errorf("IPv6 stub %s not kept: %s", o.DNSStub6, all)
+		}
+		cancel()
+		time.Sleep(50 * time.Millisecond) // the supervisor releases the port
 	}
 }
