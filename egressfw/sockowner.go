@@ -12,6 +12,9 @@ import (
 // with a socket that is not the client end (a listener, a TIME_WAIT entry).
 var ErrNoSocket = errors.New("no socket matches the connection")
 
+// errDumpInterrupted is a sock_diag dump answered with NLM_F_DUMP_INTR.
+var errDumpInterrupted = errors.New("sock_diag: dump interrupted by a concurrent change (NLM_F_DUMP_INTR)")
+
 // ErrUnsupported is returned by SocketOwner where the platform has no
 // socket-owner lookup (every platform but Linux).
 var ErrUnsupported = errors.New("socket owner lookup is not supported on this platform")
@@ -98,6 +101,7 @@ const (
 	ipprotoTCP        = 6
 	ipprotoUDP        = 17
 	diagRequestLength = nlmsgHdrLen + inetDiagReqV2Len
+	inetDiagSockIDLen = 48
 )
 
 // TCP states (include/net/tcp_states.h) in which a socket is a full client
@@ -235,6 +239,9 @@ type diagAnswer struct {
 	// v6only is INET_DIAG_SKV6ONLY, which the kernel attaches to every
 	// AF_INET6 answer: an IPv6-only socket cannot send IPv4.
 	v6only bool
+	// id is the answer's struct inet_diag_sockid as received (ports,
+	// addresses, interface, cookie): SOCK_DESTROY names the socket with it.
+	id [inetDiagSockIDLen]byte
 }
 
 // decodeDiagReply reads the netlink messages of one reply to the request
@@ -279,7 +286,7 @@ func decodeDiagMessages(buf []byte, seq uint32) (answers []diagAnswer, done bool
 		// it was being walked: the answer set may be incomplete, so a missing
 		// candidate could read as "one owner". Refuse rather than decide on it.
 		if mflags&nlmFDumpIntr != 0 {
-			return nil, true, errors.New("sock_diag: dump interrupted by a concurrent change (NLM_F_DUMP_INTR)")
+			return nil, true, errDumpInterrupted
 		}
 		switch mtype {
 		case nlmsgDone:
@@ -301,7 +308,8 @@ func decodeDiagMessages(buf []byte, seq uint32) (answers []diagAnswer, done bool
 				return nil, false, fmt.Errorf("sock_diag: truncated inet_diag_msg (%d bytes)", len(payload))
 			}
 			a := diagAnswer{family: payload[0], state: payload[1]}
-			id := payload[4:52]
+			id := payload[4 : 4+inetDiagSockIDLen]
+			copy(a.id[:], id)
 			sa, err := readAddr(a.family, id[4:20])
 			if err != nil {
 				return nil, false, fmt.Errorf("sock_diag: %w", err)

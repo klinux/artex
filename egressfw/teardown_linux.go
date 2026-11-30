@@ -114,3 +114,66 @@ func openNetlink(proto int) (int, error) {
 	}
 	return fd, nil
 }
+
+func destroySockets(f FlowFilter) (int, error) {
+	if len(f.Removed) == 0 {
+		return 0, nil
+	}
+	fd, err := openDiagSocket()
+	if err != nil {
+		return 0, err
+	}
+	defer unix.Close(fd)
+	n := 0
+	var errs []error
+	for _, proto := range []uint8{ipprotoTCP, ipprotoUDP} {
+		states := destroyStates
+		if proto == ipprotoUDP {
+			states = ^uint32(0)
+		}
+		for _, family := range []uint8{afInet, afInet6} {
+			answers, err := sockDump(fd, family, proto, states)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			for _, a := range selectSockets(answers, proto, f) {
+				seq := diagSeq.Add(1)
+				err := netlinkAck(fd, encodeSockDestroyRequest(a, proto, seq), seq)
+				switch {
+				case err == nil:
+					n++
+				case errors.Is(err, unix.ENOENT):
+					// Closed meanwhile, or its cookie changed: gone.
+				case errors.Is(err, unix.EOPNOTSUPP):
+					return n, ErrDestroyUnsupported
+				default:
+					errs = append(errs, fmt.Errorf("destroy the socket %s -> %s: %w", a.src, a.dst, err))
+				}
+			}
+		}
+	}
+	return n, errors.Join(errs...)
+}
+
+// sockDump dumps the sockets of family and proto, starting again when the
+// dump was interrupted.
+func sockDump(fd int, family, proto uint8, states uint32) ([]diagAnswer, error) {
+	for try := 1; ; try++ {
+		seq := diagSeq.Add(1)
+		answers, err := diagExchange(fd, encodeSockDumpRequest(family, proto, states, seq), seq, true)
+		if err == nil {
+			return answers, nil
+		}
+		if !errors.Is(err, errDumpInterrupted) || try == teardownDumpTries {
+			return nil, err
+		}
+	}
+}
+
+// netlinkAck sends a request asking for an ACK and returns the kernel's
+// error code as an errno (nil for the ACK).
+func netlinkAck(fd int, req []byte, seq uint32) error {
+	_, _, err := ctExchange(fd, req, seq)
+	return err
+}

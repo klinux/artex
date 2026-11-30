@@ -193,3 +193,55 @@ func TestCTDecodeErrors(t *testing.T) {
 		t.Fatal("an entry without a tuple must be an error")
 	}
 }
+
+func TestSockDumpAndDestroyRequests(t *testing.T) {
+	ne := binary.NativeEndian
+	d := encodeSockDumpRequest(afInet6, ipprotoTCP, destroyStates, 5)
+	if int(ne.Uint32(d)) != len(d) || ne.Uint16(d[4:]) != sockDiagByFamily || ne.Uint16(d[6:]) != nlmFRequest|nlmFDump {
+		t.Fatalf("dump header % x", d[:16])
+	}
+	r := d[nlmsgHdrLen:]
+	if r[0] != afInet6 || r[1] != ipprotoTCP || ne.Uint32(r[4:]) != destroyStates || !bytes.Equal(r[8:48], make([]byte, 40)) {
+		t.Fatalf("dump request % x", r)
+	}
+	if destroyStates&(1<<tcpListen) != 0 || destroyStates&(1<<1) == 0 {
+		t.Fatalf("states %#x: listeners out, ESTABLISHED in", destroyStates)
+	}
+	a := diagAnswer{family: afInet}
+	for i := range a.id {
+		a.id[i] = byte(i + 1)
+	}
+	x := encodeSockDestroyRequest(a, ipprotoUDP, 6)
+	if ne.Uint16(x[4:]) != sockDestroy || ne.Uint16(x[6:]) != nlmFRequest|nlmFAck || x[16] != afInet || x[17] != ipprotoUDP {
+		t.Fatalf("destroy header % x", x[:20])
+	}
+	if !bytes.Equal(x[nlmsgHdrLen+8:nlmsgHdrLen+56], a.id[:]) {
+		t.Fatal("the destroy must name the socket by its dumped id, cookie included")
+	}
+}
+
+func TestSelectSockets(t *testing.T) {
+	f := FlowFilter{UID: 20001, Removed: []Allow{{Prefix: pfx("203.0.113.0/24")}}, Keep: []Allow{{Prefix: pfx("203.0.113.7/32")}}}
+	sock := func(uid uint32, state uint8, dst string) diagAnswer {
+		return diagAnswer{family: afInet, state: state, uid: uid, src: ap("10.0.0.2:40000"), dst: ap(dst)}
+	}
+	tcp := []diagAnswer{
+		sock(20001, 1, "203.0.113.5:443"),  // established to a removed host: destroyed
+		sock(20001, 2, "203.0.113.6:80"),   // SYN_SENT: destroyed
+		sock(20002, 1, "203.0.113.5:443"),  // another uid
+		sock(20001, 1, "203.0.113.7:443"),  // still allowed
+		sock(20001, 1, "198.51.100.1:443"), // not removed
+		sock(20001, tcpListen, "0.0.0.0:0"),
+	}
+	got := selectSockets(tcp, ipprotoTCP, f)
+	if len(got) != 2 || got[0].dst != ap("203.0.113.5:443") || got[1].dst != ap("203.0.113.6:80") {
+		t.Fatalf("tcp: %+v", got)
+	}
+	udp := []diagAnswer{
+		sock(20001, 1, "203.0.113.5:53"), // connected: destroyed
+		sock(20001, 7, "0.0.0.0:0"),      // unconnected: no peer
+	}
+	if got := selectSockets(udp, ipprotoUDP, f); len(got) != 1 || got[0].dst.Port() != 53 {
+		t.Fatalf("udp: %+v", got)
+	}
+}

@@ -342,3 +342,71 @@ func selectCTEntries(entries []ctEntry, f FlowFilter) []ctEntry {
 	}
 	return out
 }
+
+// DestroySockets destroys the TCP sockets and the connected UDP sockets of
+// f.UID whose peer f matches (SOCK_DESTROY; the agent sees ECONNABORTED),
+// and returns how many it destroyed. An unconnected UDP socket names no peer
+// and is not touched: each datagram it sends to a removed destination is
+// rejected by the ruleset. A socket gone meanwhile is not an error; a kernel
+// without SOCK_DESTROY is ErrDestroyUnsupported.
+func DestroySockets(f FlowFilter) (int, error) { return destroySockets(f) }
+
+const (
+	sockDestroy = 21 // SOCK_DESTROY
+	tcpListen   = 10
+	tcpTimeWait = 6
+	tcpNewSyn   = 12
+)
+
+// destroyStates are the TCP states dumped for a teardown: every state but a
+// listener (no peer) and the TIME_WAIT and request mini-sockets (uid 0, no
+// process behind them).
+const destroyStates = ^uint32(0) &^ (1<<tcpListen | 1<<tcpTimeWait | 1<<tcpNewSyn)
+
+// encodeSockDumpRequest builds the dump of every socket of family and proto
+// in states (an inet_diag_req_v2 with a zero id: no port filter).
+func encodeSockDumpRequest(family, proto uint8, states uint32, seq uint32) []byte {
+	ne := binary.NativeEndian
+	b := make([]byte, diagRequestLength)
+	putNlmsgHdr(b, diagRequestLength, sockDiagByFamily, nlmFRequest|nlmFDump, seq)
+	r := b[nlmsgHdrLen:]
+	r[0], r[1] = family, proto
+	ne.PutUint32(r[4:], states)
+	ne.PutUint32(r[48:], inetDiagNoCookie)
+	ne.PutUint32(r[52:], inetDiagNoCookie)
+	return b
+}
+
+// encodeSockDestroyRequest builds the SOCK_DESTROY of the socket a dump
+// answered: its family, proto and id verbatim (the cookie included, so a
+// socket that reused the tuple since is not destroyed).
+func encodeSockDestroyRequest(a diagAnswer, proto uint8, seq uint32) []byte {
+	ne := binary.NativeEndian
+	b := make([]byte, diagRequestLength)
+	putNlmsgHdr(b, diagRequestLength, sockDestroy, nlmFRequest|nlmFAck, seq)
+	r := b[nlmsgHdrLen:]
+	r[0], r[1] = a.family, proto
+	ne.PutUint32(r[4:], ^uint32(0))
+	copy(r[8:8+inetDiagSockIDLen], a.id[:])
+	return b
+}
+
+// selectSockets keeps the sockets of the uid with a peer the filter ends.
+func selectSockets(answers []diagAnswer, proto uint8, f FlowFilter) []diagAnswer {
+	var out []diagAnswer
+	for _, a := range answers {
+		if a.uid != f.UID || a.dst.Port() == 0 && proto != ipprotoTCP {
+			continue
+		}
+		if proto == ipprotoTCP && (a.state == tcpListen || a.state == tcpTimeWait || a.state == tcpNewSyn) {
+			continue
+		}
+		if a.dst.Addr().IsUnspecified() {
+			continue
+		}
+		if f.Match(a.dst.Addr(), proto, a.dst.Port()) {
+			out = append(out, a)
+		}
+	}
+	return out
+}

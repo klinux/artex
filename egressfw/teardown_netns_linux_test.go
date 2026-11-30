@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -149,4 +150,21 @@ func teardownInner(t *testing.T) {
 		t.Fatalf("a kept destination is never flushed: %d, %v", n, err)
 	}
 
+	t.Log("== SOCK_DESTROY: the socket to the revoked destination dies, the other lives")
+	d := FlowFilter{UID: 0, Removed: []Allow{{Prefix: netip.MustParsePrefix(revoked + "/32"), Proto: ProtoTCP, Port: 9100}}}
+	n, err = DestroySockets(d)
+	if errors.Is(err, ErrDestroyUnsupported) {
+		t.Skipf("kernel without SOCK_DESTROY: %v", err)
+	}
+	if err != nil || n != 1 {
+		t.Fatalf("DestroySockets: %d destroyed, %v (want the client socket only; the server's accepted one has the peer port)", n, err)
+	}
+	if err := roundTrip(cr, rr); err == nil {
+		t.Fatal("the destroyed socket still works")
+	} else if !errors.Is(err, syscall.ECONNABORTED) {
+		t.Logf("destroyed socket error: %v", err)
+	}
+	if err := roundTrip(ck, rk); err != nil {
+		t.Fatalf("the kept connection broke: %v", err)
+	}
 }
