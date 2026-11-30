@@ -40,6 +40,7 @@ func pinBy(id int64, version int, addrs ...string) AdmittedBy {
 func TestFlowInfoAdmittedBy(t *testing.T) {
 	tr := &Traffic{}
 	by := pinBy(5, 2, "203.0.113.7")
+	tr.SetGate(byGate{by})
 	a, err := tr.admitConn(context.Background(), byGate{by}, ConnSOCKSTCP, taskAttr(7), true, "app.test:443", false, nil)
 	if err != nil {
 		t.Fatal(err)

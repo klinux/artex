@@ -155,6 +155,9 @@ type flowRegistry struct {
 	// those across every scope (revokeAll).
 	epoch  map[db.TargetScopeRef]uint64
 	global uint64
+	// betweenPhases, when set (tests), runs in invalidateAndClose after
+	// every admission is invalidated and before any connection is closed.
+	betweenPhases func()
 }
 
 // flowToken is the scope's epoch (and the global one) when a decision began.
@@ -276,6 +279,38 @@ func (r *flowRegistry) revokeLocked(scope *db.TargetScopeRef, match func(FlowInf
 		h.mu.Lock()
 		h.revoked, h.done = reason, true
 		h.mu.Unlock()
+		h.closeAll()
+	}
+	return len(hs)
+}
+
+// invalidateAndClose ends every admission of every scope, in the order the
+// owner set for isolation turned off (design 5.7.1): first every admission
+// is invalidated (the global epoch is bumped and every handle is marked
+// revoked, so no pending admission dials from then on and a decision in
+// flight is refused), then the registered connections are closed. It
+// returns the number of flows ended.
+func (r *flowRegistry) invalidateAndClose(reason string) int {
+	r.mu.Lock()
+	r.global++
+	var hs []*flowHandle
+	for s, m := range r.byScope {
+		for h := range m {
+			hs = append(hs, h)
+		}
+		delete(r.byScope, s)
+	}
+	between := r.betweenPhases
+	r.mu.Unlock()
+	for _, h := range hs {
+		h.mu.Lock()
+		h.revoked, h.done = reason, true
+		h.mu.Unlock()
+	}
+	if between != nil {
+		between()
+	}
+	for _, h := range hs {
 		h.closeAll()
 	}
 	return len(hs)

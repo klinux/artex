@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -157,10 +158,19 @@ func (t *Traffic) retireRoute(next *egressRoute) {
 	})
 }
 
-// SetGate installs the gate; nil turns enforcement off.
+// SetGate installs the gate; nil turns enforcement off (isolation turned
+// off). Turning it off ends every admission the gate gave (design 5.7.1),
+// in this order: the gate is removed (new connections are not gated), every
+// admission is invalidated (no pending admission dials from then on; a
+// decision in flight is refused at its registration or, registered after
+// the invalidation, by admitConn's check that a gate is installed), and
+// only then are the registered connections closed.
 func (t *Traffic) SetGate(g Gate) {
 	if g == nil {
-		t.gate.Store(nil)
+		had := t.gate.Swap(nil) != nil
+		if n := t.flows.invalidateAndClose("isolation turned off"); n > 0 || had {
+			slog.Info("[traffic] gate removed: every admission invalidated, then its connections closed", "flows", n)
+		}
 		return
 	}
 	t.gate.Store(&g)
@@ -203,6 +213,12 @@ func (t *Traffic) admitConn(ctx context.Context, g Gate, kind string, attr Attri
 	h := t.flows.register(tok, kind, dest, a.By, client)
 	if err := h.errFlow(); err != nil {
 		return Admission{}, err
+	}
+	if t.gate.Load() == nil {
+		// The gate was removed while deciding (SetGate(nil)): a handle
+		// registered after the invalidation must not live on.
+		h.release()
+		return Admission{}, intercept.NewTargetRefusal(intercept.TargetGateUnavailable, dest, "the gate was removed while the connection was being decided")
 	}
 	return track(a, h), nil
 }
