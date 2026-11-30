@@ -3,6 +3,7 @@ package traffic
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -45,6 +46,10 @@ import (
 // one decision per request: the client opens a new connection, decided for
 // the new route.
 //
+// Every admission is registered in the connection registry (flows.go, P2c)
+// at the decision: a revocation of its scope closes the flow, and an
+// admission revoked before its dial is refused at the dial.
+//
 // The policy (which owner gets what) is the Gate's: the server's refuses
 // every owner that is not an attributed task (fail closed) and applies the
 // scope's target gate to the others. The server installs a Gate only when
@@ -72,6 +77,9 @@ type Admission struct {
 
 	// route is the egress route the recording proxy asked the gate for.
 	route *egressRoute
+	// handle is the admission's entry in the connection registry (flows.go),
+	// from the decision on; Dial and UDP4 refuse once it is revoked.
+	handle *flowHandle
 }
 
 // egressRoute is one generation of the recording proxy's egress route.
@@ -172,10 +180,15 @@ func gates(g Gate, attr Attribution, looked bool) bool {
 }
 
 // admitConn asks the gate; an attribution that was not looked up is unknown.
-func admitConn(ctx context.Context, g Gate, kind string, attr Attribution, looked bool, dest string, viaUpstream bool) (Admission, error) {
+// An admission is registered in the connection registry (flows.go) at the
+// decision, with client (the client connection, or what closes the flow;
+// nil: nothing) closed by a revocation; the caller releases a.handle when the
+// flow ends.
+func (t *Traffic) admitConn(ctx context.Context, g Gate, kind string, attr Attribution, looked bool, dest string, viaUpstream bool, client io.Closer) (Admission, error) {
 	if !looked {
 		attr = Attribution{Class: OwnerUnknown, Reason: "the connection was not attributed"}
 	}
+	tok := t.flows.begin(attr.Scope)
 	a, err := g.Admit(ctx, kind, attr, dest, viaUpstream)
 	if err != nil {
 		return Admission{}, err
@@ -183,7 +196,39 @@ func admitConn(ctx context.Context, g Gate, kind string, attr Attribution, looke
 	if a.Dial == nil && a.UDP4 == nil {
 		return Admission{}, errors.New("the gate admitted the connection without a way to open it")
 	}
-	return a, nil
+	h := t.flows.register(tok, kind, dest, client)
+	if err := h.errFlow(); err != nil {
+		return Admission{}, err
+	}
+	return track(a, h), nil
+}
+
+// addFlow records the registry handle of an admission of the client
+// connection for dest. The handle of an earlier admission for dest hands its
+// upstream connections over (a keep-alive connection reuses them) and leaves
+// the registry. On a connection already forgotten (closed) the handle is
+// released and false returned.
+func (ca *clientAttr) addFlow(dest string, h *flowHandle) bool {
+	ca.mu.Lock()
+	if ca.closed {
+		ca.mu.Unlock()
+		h.release()
+		return false
+	}
+	if ca.flows == nil {
+		ca.flows = map[string]*flowHandle{}
+	}
+	old := ca.flows[dest]
+	ca.flows[dest] = h
+	ca.mu.Unlock()
+	if old != nil && old != h {
+		h.adopt(old)
+	}
+	return true
+}
+
+func errClientGone(dest string) error {
+	return intercept.NewTargetRefusal(intercept.TargetGateUnavailable, dest, "the client connection closed")
 }
 
 // errNoDial is returned by an admission that has no TCP dial.
@@ -261,7 +306,10 @@ func (s *sink) gateFlow(f *mproxy.Flow) bool {
 			refuse(f, errRouteChanged(dest))
 			return false
 		}
-		a, err := admitConn(ctx, g, ConnConnect, ca.attr, ca.looked, dest, via)
+		a, err := s.t.admitConn(ctx, g, ConnConnect, ca.attr, ca.looked, dest, via, ca.conn)
+		if err == nil && !ca.addFlow(dest, a.handle) {
+			err = errClientGone(dest)
+		}
 		if err == nil && !s.t.pinRoute(ca, rt) {
 			err = errRouteChanged(dest)
 		}
@@ -296,7 +344,10 @@ func (s *sink) gateFlow(f *mproxy.Flow) bool {
 		refuse(f, errRouteChanged(dest))
 		return false
 	}
-	a, err := admitConn(ctx, g, ConnHTTP, ca.attr, ca.looked, dest, via)
+	a, err := s.t.admitConn(ctx, g, ConnHTTP, ca.attr, ca.looked, dest, via, ca.conn)
+	if err == nil && !ca.addFlow(dest, a.handle) {
+		err = errClientGone(dest)
+	}
 	if err == nil && !s.t.pinRoute(ca, rt) {
 		err = errRouteChanged(dest)
 	}
@@ -422,7 +473,10 @@ func (t *Traffic) upstreamDial(ctx context.Context, connCtx *mproxy.ConnContext,
 	if rt.proxy != nil || !t.onRoute(ca, rt) {
 		return nil, errRouteChanged(key)
 	}
-	a, err := admitConn(ctx, g, kind, ca.attr, ca.looked, key, false)
+	a, err := t.admitConn(ctx, g, kind, ca.attr, ca.looked, key, false, ca.conn)
+	if err == nil && !ca.addFlow(key, a.handle) {
+		err = errClientGone(key)
+	}
 	if err == nil && !t.onRoute(ca, rt) {
 		err = errRouteChanged(key)
 	}
@@ -487,6 +541,11 @@ func (t *Traffic) upstreamProxy(req *http.Request) (*url.URL, error) {
 		if adm.route == nil || adm.route.gen != rt.gen {
 			return nil, errRouteChanged(key)
 		}
+		// Through the egress proxy the library dials (not the admission):
+		// a revoked admission is refused here.
+		if err := adm.handle.errFlow(); err != nil {
+			return nil, err
+		}
 		return adm.route.proxy, nil
 	}
 	if rt.proxy == nil {
@@ -495,8 +554,12 @@ func (t *Traffic) upstreamProxy(req *http.Request) (*url.URL, error) {
 	if !t.onRoute(ca, rt) {
 		return nil, errRouteChanged(key)
 	}
-	if _, err := admitConn(req.Context(), g, kind, ca.attr, ca.looked, key, true); err != nil {
+	a, err := t.admitConn(req.Context(), g, kind, ca.attr, ca.looked, key, true, ca.conn)
+	if err != nil {
 		return nil, err
+	}
+	if !ca.addFlow(key, a.handle) {
+		return nil, errClientGone(key)
 	}
 	if !t.onRoute(ca, rt) {
 		return nil, errRouteChanged(key)

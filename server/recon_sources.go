@@ -17,7 +17,8 @@ import (
 // every change stored with its approver (the session's JWT subject) and the
 // entry before and after (db.ReconSourceChange), and logged.
 //
-// TODO(P2c): removing an entry must close the flows it admitted (5.7.1).
+// TODO(P2c-2): removing an entry must close the flows it admitted (5.7.1),
+// with traffic.RevokeWhere on every scope.
 
 func (s *Server) targetGateListReconSources(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)

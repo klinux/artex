@@ -1,0 +1,331 @@
+package traffic
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
+)
+
+// Connection registry (design 5.7.1, phase P2c-1).
+//
+// Every admission the gate gives (gate.go: recording proxy CONNECT,
+// intercepted or passthrough, and plain HTTP, a destination decided at the
+// dial hook or the upstream proxy lookup, SOCKS5 CONNECT, each destination of
+// a SOCKS5 UDP association, a transparent connection) gets a flowHandle at
+// the decision, before anything is dialled. The handle holds the client
+// connection (or the UDP association's closer) and, once dialled, the
+// upstream connection; a revocation closes them all. An admission that has
+// not dialled yet (the client trickles its body, waits out the pacing) is
+// covered too: its Dial and UDP4 check the handle and refuse once it is
+// revoked, and a connection dialled while the revocation runs is closed when
+// it is attached.
+//
+// A decision in flight while its scope is revoked (between the gate's answer
+// and the registration) is caught by the scope's epoch: begin reads it before
+// the gate is asked, register compares, and a changed epoch gives a handle
+// that is revoked from birth (the admission is refused).
+//
+// Lifecycle: register (at the decision) -> attach (each upstream connection
+// the admission dials) -> release (the flow ended: the client connection
+// closed, the SOCKS/transparent relay or the UDP association finished) or
+// revoke (closes everything, refuses every later dial). Both remove the entry;
+// both are idempotent.
+//
+// Triggers wired in P2c-1 (server): task paused or terminal, task deleted or
+// archived, conversation deleted, and the uid release (at the draining step,
+// before the reap): RevokeScope. The fine-grained triggers (pin revoked or
+// superseded with other IPs, exemption or recon source removed, block or
+// scope rule changed: entries the gate now refuses) are P2c-2 and use
+// RevokeWhere with a predicate on FlowInfo.
+// TODO(P2c-2): FlowInfo needs the pin id / exemption that admitted the flow
+// and the upstream IPs it reached (the Gate's Admission must report them).
+
+// FlowInfo describes a registered flow.
+type FlowInfo struct {
+	Scope db.TargetScopeRef
+	// Kind is the listener kind (Conn* constants).
+	Kind string
+	// Dest is the destination as decided (host:port).
+	Dest     string
+	OpenedAt time.Time
+}
+
+type flowRegistry struct {
+	mu      sync.Mutex
+	byScope map[db.TargetScopeRef]map[*flowHandle]struct{}
+	// epoch counts the revocations of each scope (begin/register).
+	epoch map[db.TargetScopeRef]uint64
+}
+
+// flowToken is the scope's epoch when a decision began.
+type flowToken struct {
+	scope db.TargetScopeRef
+	epoch uint64
+}
+
+type flowHandle struct {
+	reg  *flowRegistry
+	info FlowInfo
+
+	mu      sync.Mutex
+	revoked string // the revocation's reason; "" while live
+	done    bool   // released or revoked: no longer in the registry
+	// client is the client connection (for UDP, the association's close).
+	// Every admission of one client connection registers that same client,
+	// so it is never transferred by adopt: only upstream moves, keeping a
+	// keep-alive connection's handle at one client plus its upstreams.
+	client   io.Closer
+	upstream []io.Closer // the upstream connections dialled for the flow
+}
+
+func (r *flowRegistry) begin(scope db.TargetScopeRef) flowToken {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return flowToken{scope: scope, epoch: r.epoch[scope]}
+}
+
+// register adds a handle for an admission decided since tok. client is
+// closed with the flow (nil: none).
+func (r *flowRegistry) register(tok flowToken, kind, dest string, client io.Closer) *flowHandle {
+	h := &flowHandle{reg: r, info: FlowInfo{Scope: tok.scope, Kind: kind, Dest: dest, OpenedAt: time.Now()}, client: client}
+	r.mu.Lock()
+	if r.epoch[tok.scope] != tok.epoch {
+		r.mu.Unlock()
+		// Refused like any refusal: the listener answers the client.
+		h.revoked, h.done, h.client = "the scope's flows were revoked while the connection was being decided", true, nil
+		return h
+	}
+	if r.byScope == nil {
+		r.byScope = map[db.TargetScopeRef]map[*flowHandle]struct{}{}
+	}
+	m := r.byScope[tok.scope]
+	if m == nil {
+		m = map[*flowHandle]struct{}{}
+		r.byScope[tok.scope] = m
+	}
+	m[h] = struct{}{}
+	r.mu.Unlock()
+	return h
+}
+
+func (r *flowRegistry) remove(h *flowHandle) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if m := r.byScope[h.info.Scope]; m != nil {
+		delete(m, h)
+		if len(m) == 0 {
+			delete(r.byScope, h.info.Scope)
+		}
+	}
+}
+
+// revokeWhere revokes the handles of scope that match (nil: all) and bumps
+// the scope's epoch, so decisions in flight are revoked too (also those a
+// predicate would not match: fail closed, the client opens a new
+// connection). It returns the number of handles revoked.
+func (r *flowRegistry) revokeWhere(scope db.TargetScopeRef, match func(FlowInfo) bool, reason string) int {
+	r.mu.Lock()
+	if r.epoch == nil {
+		r.epoch = map[db.TargetScopeRef]uint64{}
+	}
+	r.epoch[scope]++
+	var hs []*flowHandle
+	for h := range r.byScope[scope] {
+		if match == nil || match(h.info) {
+			hs = append(hs, h)
+			delete(r.byScope[scope], h)
+		}
+	}
+	if len(r.byScope[scope]) == 0 {
+		delete(r.byScope, scope)
+	}
+	r.mu.Unlock()
+	for _, h := range hs {
+		h.mu.Lock()
+		h.revoked, h.done = reason, true
+		h.mu.Unlock()
+		h.closeAll()
+	}
+	return len(hs)
+}
+
+func (r *flowRegistry) list(scope db.TargetScopeRef) []FlowInfo {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]FlowInfo, 0, len(r.byScope[scope]))
+	for h := range r.byScope[scope] {
+		out = append(out, h.info)
+	}
+	return out
+}
+
+func (r *flowRegistry) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, m := range r.byScope {
+		n += len(m)
+	}
+	return n
+}
+
+func (h *flowHandle) closeAll() {
+	h.mu.Lock()
+	cs, client := h.upstream, h.client
+	h.upstream, h.client = nil, nil
+	h.mu.Unlock()
+	for _, c := range cs {
+		_ = c.Close()
+	}
+	if client != nil {
+		_ = client.Close()
+	}
+}
+
+// errFlow is the refusal of a revoked or ended handle; nil while it is live.
+func (h *flowHandle) errFlow() error {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	switch {
+	case h.revoked != "":
+		return intercept.NewTargetRefusal(intercept.TargetGateUnavailable, h.info.Dest,
+			"the admission of this connection was revoked ("+h.revoked+")")
+	case h.done:
+		return intercept.NewTargetRefusal(intercept.TargetGateUnavailable, h.info.Dest,
+			"the connection this admission belonged to has ended")
+	}
+	return nil
+}
+
+// live reports whether h is registered and not revoked.
+func (h *flowHandle) live() bool { return h != nil && h.errFlow() == nil }
+
+// attach adds c to the flow; a revoked or ended flow closes c and refuses.
+func (h *flowHandle) attach(c io.Closer) error {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	if !h.done {
+		h.upstream = append(h.upstream, c)
+		h.mu.Unlock()
+		return nil
+	}
+	h.mu.Unlock()
+	_ = c.Close()
+	return h.errFlow()
+}
+
+// release ends a flow normally: it leaves the registry; nothing is closed
+// (its owner closes its connections).
+func (h *flowHandle) release() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.done {
+		h.mu.Unlock()
+		return
+	}
+	h.done = true
+	h.upstream, h.client = nil, nil
+	h.mu.Unlock()
+	h.reg.remove(h)
+}
+
+// adopt takes over the upstream connections of old (an earlier admission of
+// the same client connection and destination, whose upstream connection a
+// keep-alive request reuses) and ends old. A dial old still makes is refused.
+// old's client is not transferred: it is the same client connection h
+// already holds, so a long keep-alive keeps one client and its upstreams
+// instead of a list that grows with every request.
+// TODO(P2c-2): the reused upstream connection was dialled for old's decision
+// (its pin and addresses); a fine-grained revocation must match on those.
+func (h *flowHandle) adopt(old *flowHandle) {
+	old.mu.Lock()
+	if old.done {
+		old.mu.Unlock()
+		return
+	}
+	cs := old.upstream
+	old.upstream, old.client, old.done = nil, nil, true
+	old.mu.Unlock()
+	old.reg.remove(old)
+	for _, c := range cs {
+		_ = h.attach(c)
+	}
+}
+
+// closerFunc adapts a func to io.Closer.
+type closerFunc func()
+
+func (f closerFunc) Close() error { f(); return nil }
+
+// track gives a an admission handle h: its Dial and UDP4 refuse once h is
+// revoked or released, and each connection it dials is attached to h.
+func track(a Admission, h *flowHandle) Admission {
+	a.handle = h
+	if dial := a.Dial; dial != nil {
+		a.Dial = func(ctx context.Context, network string) (net.Conn, error) {
+			if err := h.errFlow(); err != nil {
+				return nil, err
+			}
+			c, err := dial(ctx, network)
+			if err != nil {
+				return nil, err
+			}
+			if err := h.attach(c); err != nil {
+				return nil, err
+			}
+			return c, nil
+		}
+	}
+	if udp := a.UDP4; udp != nil {
+		a.UDP4 = func() (*net.UDPAddr, error) {
+			if err := h.errFlow(); err != nil {
+				return nil, err
+			}
+			return udp()
+		}
+	}
+	return a
+}
+
+// RevokeScope closes every registered flow of scope (open, or admitted and
+// not dialled yet: its dial is refused) and every decision of it in flight.
+// It returns the number of flows closed.
+func (t *Traffic) RevokeScope(scope db.TargetScopeRef, reason string) int {
+	return t.RevokeWhere(scope, nil, reason)
+}
+
+// RevokeWhere closes the flows of scope that match (nil: all), as
+// RevokeScope. Each close is logged with reason (the event that caused it).
+// TODO(P2c-2): the fine-grained triggers of 5.7.1 call this with predicates
+// (pin, exemption or recon source, upstream IPs, a re-check by the gate).
+func (t *Traffic) RevokeWhere(scope db.TargetScopeRef, match func(FlowInfo) bool, reason string) int {
+	if t == nil {
+		return 0
+	}
+	n := t.flows.revokeWhere(scope, match, reason)
+	if n > 0 {
+		slog.Info("[traffic] closed admitted flows", "task_id", scope.TaskID, "conversation_id", scope.ConversationID, "flows", n, "reason", reason)
+	}
+	return n
+}
+
+// Flows lists the registered flows of scope.
+func (t *Traffic) Flows(scope db.TargetScopeRef) []FlowInfo {
+	if t == nil {
+		return nil
+	}
+	return t.flows.list(scope)
+}

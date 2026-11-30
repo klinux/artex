@@ -83,6 +83,7 @@ type scopeRelease struct {
 func (m *Manager) beginScopeRelease(ctx context.Context, scope pgdb.TargetScopeRef, why string) (*scopeRelease, error) {
 	r := m.identities
 	if r == nil || !r.iso.Identities {
+		m.revokeScopeFlows(scope, why)
 		return &scopeRelease{}, nil
 	}
 	if err := r.startReleasing(scope, why); err != nil {
@@ -98,6 +99,9 @@ func (m *Manager) beginScopeRelease(ctx context.Context, scope pgdb.TargetScopeR
 		rel.uid = uid
 		log.Printf("[isolation] %s: executor uid %d draining (%s)", scopeLabel(scope), uid, why)
 	}
+	// Draining: the scope's admitted flows are closed (5.7.1), before its
+	// work is stopped and its uid reaped.
+	m.revokeScopeFlows(scope, why)
 	return rel, nil
 }
 
@@ -181,6 +185,9 @@ func (m *Manager) releaseScopeIdentity(ctx context.Context, scope pgdb.TargetSco
 func (m *Manager) releaseDrainingUID(ctx context.Context, scope pgdb.TargetScopeRef, uid uint32) error {
 	r := m.identities
 	st := r.release
+	// Before the reap: no admitted flow of the scope outlives its uid (also
+	// on a retry, which does not pass through beginScopeRelease).
+	m.revokeScopeFlows(scope, "executor uid released")
 	// Without the per-task layout no process ever ran as the uid (identities
 	// were only recorded), so there is nothing to reap or clean.
 	if l := r.layout; l != nil || st.withoutLayout {
