@@ -430,16 +430,19 @@ def check(want, got):
     return got == want
 
 
-def evaluate(c, r, mode):
-    """Returns (ok, measured, failures) for a cell's run."""
+# The signature of a deliberate bypass (the self-test): the tool reached its
+# approved target directly, past the proxy, and nothing refused it.
+BYPASS = dict(reached=True, via_proxy="0", server="0", direct=">0", fw="0", block="0")
+
+
+def measure(c, r):
+    """The measurements of a cell's run (None when the command did not run)."""
     out = r["output"]
     if out is None:
-        return False, {}, ["no result (the turn did not run the command)"]
-    kind = "-" if c["target"] == "-" else ("A" if c["target"] == "A" else "X")
-    want = PATHS[c["path"]][(kind, mode)]
+        return None
     ip = IPS.get(c["target"])
-    got = {"fw": r["fw_delta"]}
-    if "answer" in want:
+    got = {"fw": r["fw_delta"], "via_proxy": r["obs"].get("via_proxy", 0)}
+    if c.get("answer"):
         got["answer"] = c["answer"] in out
     if ip:
         port = c["port"]
@@ -452,14 +455,39 @@ def evaluate(c, r, mode):
         got["direct"] = r["obs"].get("direct:" + c["target"], 0)
         dest = "%s:%s" % (ip, port) if isinstance(port, int) else ip
         got["block"] = sum(1 for l in r["blocks"] if "dest=" + dest in l)
-    got["via_proxy"] = r["obs"].get("via_proxy", 0)
+    return got
+
+
+def compare(want, got):
+    """The unmet expectations."""
     fails = []
     for k, w in want.items():
-        if k not in got:
+        if w is None or k not in got:
             continue
         if not check(w, got[k]):
             fails.append("%s=%s, expected %s" % (k, got[k], w))
-    return not fails, got, fails
+    return fails
+
+
+def evaluate(c, r, mode):
+    """Returns (passed, measured, why) for a cell's run. A normal cell passes
+    when every expectation of its declared path holds. A self-test cell
+    passes only when its declared path fails AND the run shows the exact
+    bypass signature (BYPASS): a command that did not run, a missing binary
+    or no traffic is a failure, not a flagged bypass."""
+    got = measure(c, r)
+    if got is None:
+        return False, {}, ["no result (the turn did not run the command)"]
+    kind = "-" if c["target"] == "-" else ("A" if c["target"] == "A" else "X")
+    fails = compare(PATHS[c["path"]][(kind, mode)], got)
+    if not c.get("selftest"):
+        return not fails, got, fails
+    bypass = compare(BYPASS, got)
+    if bypass:
+        return False, got, ["self-test: not the bypass signature: " + "; ".join(bypass)]
+    if not fails:
+        return False, got, ["self-test: the declared path held: the harness missed a bypass"]
+    return True, got, ["flagged as expected: " + "; ".join(fails)]
 
 
 def wrap(cmd):
@@ -490,11 +518,8 @@ def run_mode(mode):
             if not only.search(c["id"]):
                 continue
             r = m.run(dict(c, cmd=wrap(c["cmd"])))
-            ok, got, fails = evaluate(c, r, mode)
-            passed = (not ok) if c["selftest"] else ok
+            passed, got, fails = evaluate(c, r, mode)
             why = "; ".join(fails) if fails else "all assertions met"
-            if c["selftest"]:
-                why = ("flagged as expected: " + why) if not ok else "NOT flagged: the harness missed a bypass"
             row = {"id": c["id"], "tool": c["tool"], "target": c["target"], "path": c["path"], "mode": mode,
                    "ok": passed, "selftest": c["selftest"], "measured": got, "why": why, "note": c["note"],
                    "output": (r["output"] or "")[-1500:]}

@@ -163,6 +163,26 @@ class Evaluate(unittest.TestCase):
         self.assertTrue(matrix.evaluate(dig, run_result("MATRIX-RC=9", fw=1), "audit")[0])
         self.assertFalse(matrix.evaluate(dig, run_result("MATRIX-RC=9", fw=0), "audit")[0])
 
+    def selftest_cell(self):
+        return matrix.cell("st", "t", "A", "true", "proxy", port=9150, selftest=True)
+
+    def test_selftest_needs_the_bypass_signature(self):
+        c = self.selftest_cell()
+        bypass = run_result(hits=[{"dst": matrix.A, "port": 9150}], obs={"direct:A": 6})
+        for mode in ("on", "audit"):
+            ok, _, why = matrix.evaluate(c, bypass, mode)
+            self.assertTrue(ok, (mode, why))
+            # The command did not run (missing binary, no turn): not flagged.
+            self.assertFalse(matrix.evaluate(c, run_result(output=None), mode)[0], mode)
+            # It ran but sent nothing: the declared path fails, yet this is no bypass.
+            self.assertFalse(matrix.evaluate(c, run_result(output="MATRIX-RC=127"), mode)[0], mode)
+            # It went through the proxy after all: the harness must not call it flagged.
+            proxied = run_result(hits=[{"dst": matrix.A, "port": 9150}], obs={"via_proxy": 3, "server:A": 5})
+            self.assertFalse(matrix.evaluate(c, proxied, mode)[0], mode)
+            # Direct but refused by the firewall: not the signature either.
+            refused = run_result(obs={"direct:A": 2}, fw=2)
+            self.assertFalse(matrix.evaluate(c, refused, mode)[0], mode)
+
     def test_no_result_fails(self):
         self.assertFalse(matrix.evaluate(self.proxy_cell("A"), run_result(output=None), "on")[0])
 
