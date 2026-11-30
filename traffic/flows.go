@@ -76,7 +76,12 @@ type flowHandle struct {
 	mu      sync.Mutex
 	revoked string // the revocation's reason; "" while live
 	done    bool   // released or revoked: no longer in the registry
-	closers []io.Closer
+	// client is the client connection (for UDP, the association's close).
+	// Every admission of one client connection registers that same client,
+	// so it is never transferred by adopt: only upstream moves, keeping a
+	// keep-alive connection's handle at one client plus its upstreams.
+	client   io.Closer
+	upstream []io.Closer // the upstream connections dialled for the flow
 }
 
 func (r *flowRegistry) begin(scope db.TargetScopeRef) flowToken {
@@ -88,15 +93,12 @@ func (r *flowRegistry) begin(scope db.TargetScopeRef) flowToken {
 // register adds a handle for an admission decided since tok. client is
 // closed with the flow (nil: none).
 func (r *flowRegistry) register(tok flowToken, kind, dest string, client io.Closer) *flowHandle {
-	h := &flowHandle{reg: r, info: FlowInfo{Scope: tok.scope, Kind: kind, Dest: dest, OpenedAt: time.Now()}}
-	if client != nil {
-		h.closers = append(h.closers, client)
-	}
+	h := &flowHandle{reg: r, info: FlowInfo{Scope: tok.scope, Kind: kind, Dest: dest, OpenedAt: time.Now()}, client: client}
 	r.mu.Lock()
 	if r.epoch[tok.scope] != tok.epoch {
 		r.mu.Unlock()
 		// Refused like any refusal: the listener answers the client.
-		h.revoked, h.done, h.closers = "the scope's flows were revoked while the connection was being decided", true, nil
+		h.revoked, h.done, h.client = "the scope's flows were revoked while the connection was being decided", true, nil
 		return h
 	}
 	if r.byScope == nil {
@@ -175,11 +177,14 @@ func (r *flowRegistry) count() int {
 
 func (h *flowHandle) closeAll() {
 	h.mu.Lock()
-	cs := h.closers
-	h.closers = nil
+	cs, client := h.upstream, h.client
+	h.upstream, h.client = nil, nil
 	h.mu.Unlock()
 	for _, c := range cs {
 		_ = c.Close()
+	}
+	if client != nil {
+		_ = client.Close()
 	}
 }
 
@@ -211,7 +216,7 @@ func (h *flowHandle) attach(c io.Closer) error {
 	}
 	h.mu.Lock()
 	if !h.done {
-		h.closers = append(h.closers, c)
+		h.upstream = append(h.upstream, c)
 		h.mu.Unlock()
 		return nil
 	}
@@ -232,14 +237,17 @@ func (h *flowHandle) release() {
 		return
 	}
 	h.done = true
-	h.closers = nil
+	h.upstream, h.client = nil, nil
 	h.mu.Unlock()
 	h.reg.remove(h)
 }
 
-// adopt takes over the connections of old (an earlier admission of the same
-// client connection and destination, whose upstream connection a keep-alive
-// request reuses) and ends old. A dial old still makes is refused.
+// adopt takes over the upstream connections of old (an earlier admission of
+// the same client connection and destination, whose upstream connection a
+// keep-alive request reuses) and ends old. A dial old still makes is refused.
+// old's client is not transferred: it is the same client connection h
+// already holds, so a long keep-alive keeps one client and its upstreams
+// instead of a list that grows with every request.
 // TODO(P2c-2): the reused upstream connection was dialled for old's decision
 // (its pin and addresses); a fine-grained revocation must match on those.
 func (h *flowHandle) adopt(old *flowHandle) {
@@ -248,8 +256,8 @@ func (h *flowHandle) adopt(old *flowHandle) {
 		old.mu.Unlock()
 		return
 	}
-	cs := old.closers
-	old.closers, old.done = nil, true
+	cs := old.upstream
+	old.upstream, old.client, old.done = nil, nil, true
 	old.mu.Unlock()
 	old.reg.remove(old)
 	for _, c := range cs {

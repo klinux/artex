@@ -517,3 +517,38 @@ func TestFlowsSOCKSUDP(t *testing.T) {
 		t.Fatalf("calls %v", calls)
 	}
 }
+
+// A keep-alive connection re-admitted many times keeps one client and its
+// upstream connections: adopt does not re-transfer the client every new
+// admission registers again, so the handle stays bounded and a revocation
+// closes the client once (review of #27: 100 admissions held 101 closers,
+// each adoption copied a growing list, and the client was closed 100 times).
+func TestFlowHandleKeepAliveAdoptBounded(t *testing.T) {
+	var r flowRegistry
+	client, up := &countCloser{}, &countCloser{}
+	h := r.register(r.begin(scope7), ConnHTTP, "a:80", client)
+	if err := h.attach(up); err != nil {
+		t.Fatal(err)
+	}
+	const admissions = 100
+	for i := 0; i < admissions; i++ {
+		next := r.register(r.begin(scope7), ConnHTTP, "a:80", client)
+		next.adopt(h)
+		h = next
+	}
+	h.mu.Lock()
+	nUp, hasClient := len(h.upstream), h.client != nil
+	h.mu.Unlock()
+	if nUp != 1 || !hasClient {
+		t.Fatalf("after %d admissions: %d upstream, client held %v; want 1 upstream and the client", admissions, nUp, hasClient)
+	}
+	if n := r.count(); n != 1 {
+		t.Fatalf("registry holds %d handles, want 1", n)
+	}
+	if n := r.revokeWhere(scope7, nil, "test"); n != 1 {
+		t.Fatalf("revoked %d", n)
+	}
+	if c, u := client.n.Load(), up.n.Load(); c != 1 || u != 1 {
+		t.Fatalf("revocation closed the client %d time(s) and the upstream %d time(s); want 1 and 1", c, u)
+	}
+}
