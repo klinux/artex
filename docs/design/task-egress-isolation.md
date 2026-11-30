@@ -1619,10 +1619,35 @@ for the recon tools (D8) and the audit procedure; the full gated matrix
   would-be refusal (expected, configuration gap, attribution gap, routing
   gap) and the criteria for `on`. The demo compose gains `NET_ADMIN` and
   passes `ARTEX_TASK_ISOLATION` (default `off`).
-- Observed, not fixed here: bbot fetches from raw.githubusercontent.com,
-  galaxy.ansible.com and publicsuffix.org at the start of a scan, even with
-  `--no-deps`, when its HOME is not the build-time root HOME (as for a task
-  uid). Under `on` those requests are refused (unpinned) unless allowed.
+- bbot start-up data (owner decision on #36: embedded, not allowed). With a
+  fresh, non-root HOME (a task uid) a bbot scan fetched three things before
+  it started: the cloudcheck provider list from raw.githubusercontent.com
+  (and again whenever the cached file is older than 24 h), the public suffix
+  list from publicsuffix.org then raw.githubusercontent.com (tldextract),
+  and the Ansible community.general collection from galaxy.ansible.com
+  (bbot's dependency installer, keyed on
+  `~/.bbot/cache/depsinstaller/setup_status.json`). They are start-up
+  dependencies, not task destinations, and raw.githubusercontent.com is far
+  too broad to allow. The image bakes them into `/opt/bbot-seed`, pinned:
+  the provider list at a fixed cloudcheck commit checked by SHA-256
+  (`CLOUDCHECK_DATA_COMMIT`, `CLOUDCHECK_DATA_SHA256`), tldextract's own
+  suffix snapshot (its version is pinned by `requirements-bbot.lock`)
+  written to its cache under the key bbot's lookup uses with every fetch
+  forced to fail, and the installer's flag for the collection (scans run
+  `--no-deps`, so the collection itself is never used). `artex-toolwrap`
+  copies the seed into the caller's HOME on every bbot run: the provider
+  list each time (into `$HOME/.cache`, which cloudcheck always reads, with
+  a fresh mtime so the 24 h refresh never fires), the tldextract cache once
+  (into `XDG_CACHE_HOME`, set for the agents), the flag when missing.
+  `scripts/toolwrap/lab/check-bbot-offline.sh`, run in the final image with
+  `--network none` as uid 20001: a passive scan starts with no start-up
+  fetch, with the proxy variables set (the lab proxy sees only the scan's
+  own module), without them, and with `XDG_CACHE_HOME` set; the same check
+  on an image without the seed fails (an Ansible install attempt, 19
+  start-up URLs). Local, not in CI: it needs the final image (the bbot
+  venv with every module dependency, Playwright, the web build), which CI
+  does not build for pull requests; the deploy-demo workflow builds it and
+  could run the check before the push.
 
 Before `on` (checklist; `isolationEnforcementAvailable` stayed false until
 every item was done, flipped in P4a):

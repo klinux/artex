@@ -73,5 +73,51 @@ got=$(env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy http_proxy="$P" "$work/bin
 # An unknown name is refused.
 ln -s "$here/artex-toolwrap" "$work/bin/other"
 if "$work/bin/other" >/dev/null 2>&1; then echo "FAIL: unknown name accepted" >&2; fail=1; fi
+# bbot: the pinned start-up data is copied into a fresh HOME.
+seed=$work/seed
+mkdir -p "$seed/cache/cloudcheck" "$seed/cache/python-tldextract/v" "$seed/home/.bbot/cache/depsinstaller"
+echo pinned >"$seed/cache/cloudcheck/cloud_providers_v3.json"
+echo psl >"$seed/cache/python-tldextract/v/data"
+printf '{"ansible:community.general": true}\n' >"$seed/home/.bbot/cache/depsinstaller/setup_status.json"
+export ARTEX_TOOLWRAP_BBOT_SEED=$seed ARTEX_TOOLWRAP_BBOT_PYTHON=python3
+h=$work/taskhome
+mkdir -p "$h"
+bbot_run() { env -u XDG_CACHE_HOME -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy HOME="$h" "$work/bin/bbot" "$@"; }
+got=$(bbot_run -t e)
+[ "$got" = "-t|e|" ] || { echo "FAIL: bbot args with seeding: got '$got'" >&2; fail=1; }
+cc=$h/.cache/cloudcheck/cloud_providers_v3.json
+st=$h/.bbot/cache/depsinstaller/setup_status.json
+[ "$(cat "$cc" 2>/dev/null)" = pinned ] || { echo "FAIL: cloudcheck data not seeded" >&2; fail=1; }
+[ "$(cat "$h/.cache/python-tldextract/v/data" 2>/dev/null)" = psl ] || { echo "FAIL: tldextract cache not seeded" >&2; fail=1; }
+grep -q '"ansible:community.general": true' "$st" || { echo "FAIL: setup status not seeded" >&2; fail=1; }
+# cloudcheck refreshes a file older than 24 h: every run copies it afresh.
+echo stale >"$cc"
+touch -d '3 days ago' "$cc"
+bbot_run >/dev/null
+[ "$(cat "$cc")" = pinned ] && [ -z "$(find "$cc" -mmin +60)" ] || { echo "FAIL: cloudcheck data not renewed" >&2; fail=1; }
+# An existing tldextract cache is kept; an existing status gains the flag.
+echo own >"$h/.cache/python-tldextract/v/data"
+printf '{"other": true}' >"$st"
+bbot_run >/dev/null
+[ "$(cat "$h/.cache/python-tldextract/v/data")" = own ] || { echo "FAIL: tldextract cache overwritten" >&2; fail=1; }
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d=={"other":True,"ansible:community.general":True}, d' "$st" ||
+	{ echo "FAIL: setup status not merged" >&2; fail=1; }
+# XDG_CACHE_HOME, when set, is where tldextract's cache goes; cloudcheck
+# always reads $HOME/.cache.
+x=$work/xdg
+h3=$work/xdghome
+mkdir -p "$h3"
+env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy HOME="$h3" XDG_CACHE_HOME="$x" "$work/bin/bbot" >/dev/null
+[ -d "$x/python-tldextract" ] && [ ! -e "$x/cloudcheck" ] && [ -f "$h3/.cache/cloudcheck/cloud_providers_v3.json" ] ||
+	{ echo "FAIL: cache locations with XDG_CACHE_HOME" >&2; fail=1; }
+# A HOME that cannot be written: bbot still runs, unchanged.
+got=$(env -u XDG_CACHE_HOME -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy HOME=/nonexistent/home "$work/bin/bbot" -t e 2>&1)
+[ "$got" = "-t|e|" ] || { echo "FAIL: unwritable HOME: got '$got'" >&2; fail=1; }
+# Other tools never seed.
+h2=$work/other
+mkdir -p "$h2"
+HOME=$h2 "$work/bin/nuclei" -version >/dev/null
+[ -z "$(ls -A "$h2")" ] || { echo "FAIL: nuclei seeded bbot data" >&2; fail=1; }
+
 [ $fail -eq 0 ] && echo "artex-toolwrap: all checks passed"
 exit $fail

@@ -12,6 +12,8 @@
 #   httpx, ffuf: honour them -> flag added anyway, so the path is explicit
 #   ProjectDiscovery tools also get -duc: their update check would otherwise
 #   reach api.pdtm.sh through the proxy on every run (a refused request).
+#   bbot also gets its pinned start-up data copied into the caller's HOME
+#   (bbot_seed), with or without a proxy variable.
 #
 # The tool is chosen by the name this script is called by (a symlink in
 # /usr/local/bin). Nothing is added when no proxy variable is set, when the
@@ -53,6 +55,46 @@ bbot) real=${ARTEX_TOOLWRAP_BBOT:-/opt/bbot/bin/bbot} ;;
 	exit 127
 	;;
 esac
+
+# bbot_seed copies bbot's pinned start-up data (Dockerfile, /opt/bbot-seed)
+# into the caller's HOME, so a scan starts without fetching it: the
+# cloudcheck provider list (copied on every run: cloudcheck fetches it again
+# once the file is 24 h old), tldextract's suffix list cache (once) and the
+# depsinstaller flag for the Ansible collection (added when missing). A
+# HOME that cannot be written is left alone: bbot then behaves as before.
+bbot_seed() {
+	seed=${ARTEX_TOOLWRAP_BBOT_SEED:-/opt/bbot-seed}
+	[ -d "$seed" ] && [ -n "${HOME:-}" ] || return 0
+	# tldextract follows XDG_CACHE_HOME (set for the agents, see
+	# server/execenv_unix.go); cloudcheck always reads $HOME/.cache.
+	cache=${XDG_CACHE_HOME:-$HOME/.cache}
+	status_dir=$HOME/.bbot/cache/depsinstaller
+	mkdir -p "$cache" "$HOME/.cache/cloudcheck" "$status_dir" 2>/dev/null || return 0
+	cc=$HOME/.cache/cloudcheck/cloud_providers_v3.json
+	if cp "$seed/cache/cloudcheck/cloud_providers_v3.json" "$cc.tmp.$$" 2>/dev/null; then
+		mv -f "$cc.tmp.$$" "$cc"
+	fi
+	if [ ! -e "$cache/python-tldextract" ]; then
+		cp -R "$seed/cache/python-tldextract" "$cache/" 2>/dev/null
+	fi
+	status=$status_dir/setup_status.json
+	if [ ! -s "$status" ]; then
+		cp "$seed/home/.bbot/cache/depsinstaller/setup_status.json" "$status" 2>/dev/null
+	elif ! grep -q '"ansible:community.general": *true' "$status"; then
+		"${ARTEX_TOOLWRAP_BBOT_PYTHON:-/opt/bbot/bin/python}" - "$status" <<'PY' 2>/dev/null
+import json, sys
+p = sys.argv[1]
+with open(p) as f:
+    d = json.load(f)
+d["ansible:community.general"] = True
+with open(p, "w") as f:
+    json.dump(d, f)
+PY
+	fi
+	return 0
+}
+
+[ "$name" = bbot ] && bbot_seed
 
 if [ -z "$proxy" ]; then
 	exec "$real" "$@"
