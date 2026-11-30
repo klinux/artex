@@ -72,9 +72,10 @@ func TestRenderFailsClosed(t *testing.T) {
 		out[6] != "meta skuid { 20000-29999 } counter reject with icmpx admin-prohibited" || len(out) != 7 {
 		t.Fatalf("output chain: %q", out)
 	}
-	// The image's nft 1.0.6 cannot assign meta skuid to a mark (design, "nft
-	// 1.0.6 compatibility").
-	if strings.Contains(rs, "set meta skuid") {
+	// Two forms the image's nft 1.0.6 cannot apply (design, "nft 1.0.6
+	// compatibility"): a mark assigned from meta skuid, and meta l4proto
+	// inside an interval concatenation.
+	if strings.Contains(rs, "set meta skuid") || strings.Contains(rs, "meta l4proto .") {
 		t.Fatalf("the render holds a form nft 1.0.6 refuses:\n%s", rs)
 	}
 	pol := chainBody(t, rs, "policed")
@@ -278,8 +279,8 @@ func TestRenderTaskUpdate(t *testing.T) {
 		"add rule inet artex_egress t20001 ct state new ct mark set 20001",
 		"add rule inet artex_egress t20001 ip daddr @t20001_any4 accept",
 		"add rule inet artex_egress t20001 ip6 daddr @t20001_any6 accept",
-		"add rule inet artex_egress t20001 meta l4proto { tcp, udp } ip daddr . meta l4proto . th dport @t20001_port4 accept",
-		"add rule inet artex_egress t20001 meta l4proto { tcp, udp } ip6 daddr . meta l4proto . th dport @t20001_port6 accept",
+		"add rule inet artex_egress t20001 meta l4proto { tcp, udp } ip daddr . ip protocol . th dport @t20001_port4 accept",
+		"add rule inet artex_egress t20001 meta l4proto { tcp, udp } ip6 daddr . ip6 nexthdr . th dport @t20001_port6 accept",
 		"add rule inet artex_egress t20001 counter reject with icmpx admin-prohibited",
 		"add element inet artex_egress dispatch { 20001 : jump t20001 }",
 	}

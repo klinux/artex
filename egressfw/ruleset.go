@@ -664,8 +664,14 @@ func (c Config) taskRules(uid uint32) []string {
 		markRule(uid),
 		fmt.Sprintf("ip daddr @%s accept", taskSet(uid, "any4")),
 		fmt.Sprintf("ip6 daddr @%s accept", taskSet(uid, "any6")),
-		fmt.Sprintf("meta l4proto { tcp, udp } ip daddr . meta l4proto . th dport @%s accept", taskSet(uid, "port4")),
-		fmt.Sprintf("meta l4proto { tcp, udp } ip6 daddr . meta l4proto . th dport @%s accept", taskSet(uid, "port6")),
+		// The protocol inside the concatenation is ip protocol / ip6 nexthdr,
+		// not meta l4proto: with nft 1.0.6 (the image's) the kernel refuses a
+		// lookup of meta l4proto in an interval concatenation ("Operation not
+		// supported"), so every transaction with a port pin failed. ip6
+		// nexthdr is the first next header: a packet with an extension header
+		// before TCP/UDP matches no port entry and is refused (fail closed).
+		fmt.Sprintf("meta l4proto { tcp, udp } ip daddr . ip protocol . th dport @%s accept", taskSet(uid, "port4")),
+		fmt.Sprintf("meta l4proto { tcp, udp } ip6 daddr . ip6 nexthdr . th dport @%s accept", taskSet(uid, "port6")),
 	}
 	if c.LogPrefix != "" {
 		rules = append(rules, fmt.Sprintf("limit rate 10/second log prefix %q level info", fmt.Sprintf("%st%d ", c.LogPrefix, uid)))
