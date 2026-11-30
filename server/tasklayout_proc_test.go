@@ -98,3 +98,30 @@ func TestProcessesOfUIDFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+// TestLivePolicedUIDs: every policed uid with a live process (real,
+// effective or saved uid), once each; zombies, other uids and processes gone
+// meanwhile are skipped; any other error fails closed.
+func TestLivePolicedUIDs(t *testing.T) {
+	withProc(t, fakeProc{
+		names: []string{"self", "1", "10", "11", "12", "13", "14", "15"},
+		status: map[string]string{
+			"1":  status(1, "S (sleeping)", "0\t0\t0\t0"),
+			"10": status(10, "S (sleeping)", "20004\t20004\t20004\t20004"),
+			"11": status(11, "Z (zombie)", "20005\t20005\t20005\t20005"),
+			"12": status(12, "S (sleeping)", "0\t0\t20006\t0"), // saved uid
+			"13": status(13, "S (sleeping)", "20004\t20004\t20004\t20004"),
+			"15": status(15, "S (sleeping)", "1000\t1000\t1000\t1000"),
+		},
+		errs: map[string]error{"14": syscall.ESRCH},
+	})
+	policed := func(uid uint32) bool { return uid >= 20000 && uid <= 29999 }
+	got, err := livePolicedUIDs(policed)
+	if err != nil || fmt.Sprint(got) != "[20004 20006]" {
+		t.Fatalf("livePolicedUIDs = %v, %v; want [20004 20006]", got, err)
+	}
+	withProc(t, fakeProc{names: []string{"20"}, errs: map[string]error{"20": syscall.EIO}})
+	if _, err := livePolicedUIDs(policed); err == nil {
+		t.Fatal("an unreadable status must fail closed")
+	}
+}

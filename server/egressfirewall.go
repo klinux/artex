@@ -156,6 +156,11 @@ type firewallOptions struct {
 	// server process allowed). In `on` a failure is handled like a failed
 	// probe; audit only logs. nil: no sweep.
 	Sweep func(egressfw.Sweep) error
+	// LiveUIDs lists the policed uids that run a live process, active in
+	// the database or not (production: /proc). When every uid fails closed,
+	// these are reaped too: a process of a released uid that outlived its
+	// release would otherwise keep its sockets. nil: none.
+	LiveUIDs func(policed func(uint32) bool) ([]uint32, error)
 	// FailClosed stops what a uid runs when the firewall cannot confine it:
 	// reap its processes, revoke its proxied flows. scope is nil for the
 	// untasked executor.
@@ -558,22 +563,51 @@ func (fw *taskFirewall) sweepLocked(ctx context.Context) error {
 	}
 }
 
-// failAllLocked fails every uid with a chain, and the untasked executor,
-// closed (`on` only): processes reaped, proxied flows revoked, spawns
-// refused until a reconciliation succeeds. Handled once fw.mu is released
-// (fw.deferred). fw.mu held.
+// failAllLocked fails closed (`on` only) every uid with a chain, the
+// untasked executor, and every other policed uid that runs a live process
+// (LiveUIDs: a released uid's process that outlived its release): processes
+// reaped, proxied flows revoked (uids with a scope), spawns refused until a
+// reconciliation succeeds. Handled once fw.mu is released (fw.deferred).
+// fw.mu held.
 func (fw *taskFirewall) failAllLocked(reason string) {
 	if !fw.o.Enforce {
 		return
 	}
+	listed := map[uint32]bool{}
+	add := func(uid uint32, scope *pgdb.TargetScopeRef) {
+		if listed[uid] {
+			return
+		}
+		listed[uid] = true
+		fw.failed[uid] = reason
+		fw.deferred = append(fw.deferred, firewallFailure{uid: uid, scope: scope, why: reason})
+	}
 	for uid, sc := range fw.scope {
 		sc := sc
-		fw.failed[uid] = reason
-		fw.deferred = append(fw.deferred, firewallFailure{uid: uid, scope: &sc, why: reason})
+		add(uid, &sc)
 	}
 	if u := fw.o.Untasked; u != 0 {
-		fw.failed[u] = reason
-		fw.deferred = append(fw.deferred, firewallFailure{uid: u, why: reason})
+		add(u, nil)
+	}
+	if fw.o.LiveUIDs == nil {
+		return
+	}
+	policed := fw.o.Policed
+	live, err := fw.o.LiveUIDs(func(uid uint32) bool {
+		for _, r := range policed {
+			if uid >= r.First && uid <= r.Last {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		// Spawns stay refused (the firewall is unhealthy); a process of an
+		// inactive uid that could not be found is not reaped.
+		log.Printf("[isolation/firewall] ALERT: list the policed uids with live processes: %v", err)
+	}
+	for _, uid := range live {
+		add(uid, nil)
 	}
 }
 
@@ -961,18 +995,7 @@ func (fw *taskFirewall) check(ctx context.Context) (drift []string, err error) {
 	var fails []firewallFailure
 	if err != nil {
 		fw.healthy = false
-		if fw.o.Enforce {
-			reason := "the firewall could not be restored: " + err.Error()
-			for uid, s := range fw.scope {
-				s := s
-				fw.failed[uid] = reason
-				fails = append(fails, firewallFailure{uid: uid, scope: &s, why: reason})
-			}
-			if u := fw.o.Untasked; u != 0 {
-				fw.failed[u] = reason
-				fails = append(fails, firewallFailure{uid: u, why: reason})
-			}
-		}
+		fw.failAllLocked("the firewall could not be restored: " + err.Error())
 	}
 	fails = append(fails, fw.takeDeferredLocked()...)
 	fw.mu.Unlock()

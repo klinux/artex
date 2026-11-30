@@ -76,6 +76,7 @@ func (m *Manager) firewallOptions(iso TaskIsolation, priv ExecPrivilege) firewal
 		Teardown:   directFlowTeardown,
 		Probe:      egressfw.ProbeTeardown,
 		Sweep:      sweepDirectFlows,
+		LiveUIDs:   livePolicedUIDs,
 		FailClosed: m.firewallFailClosed,
 	}
 }

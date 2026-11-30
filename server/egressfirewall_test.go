@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -495,14 +497,32 @@ func TestFirewallTeardownProbe(t *testing.T) {
 	if got := fc.got(); len(got) != 2 {
 		t.Fatalf("every policed uid fails closed: %v", got)
 	}
+	// Policed uids that are not active but run a process (a released uid
+	// whose process outlived its release) are reaped too, once each.
+	fw.o.LiveUIDs = func(policed func(uint32) bool) ([]uint32, error) {
+		var out []uint32
+		for _, uid := range []uint32{0, 1000, 20001, 20007, 10001, 30000} {
+			if policed(uid) {
+				out = append(out, uid)
+			}
+		}
+		return out, nil
+	}
+	n := len(fc.got())
+	if _, err := fw.check(ctx); err == nil {
+		t.Fatal("the watchdog's render fails with the probe")
+	}
+	if got := fc.got()[n:]; fmt.Sprint(sortedU32(got)) != "[10001 20001 20007]" {
+		t.Fatalf("watchdog failure: every policed uid with a chain, the untasked executor and the live inactive one, once each: %v", got)
+	}
 	probeErr = nil
 	if _, err := fw.check(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if probes != 2 || fw.spawnAllowed(20001) != nil {
+	if probes != 3 || fw.spawnAllowed(20001) != nil {
 		t.Fatalf("the watchdog's render runs the probe again and recovers: %d probes, spawn %v", probes, fw.spawnAllowed(20001))
 	}
-	if err := fw.reconcile(ctx, "periodic reconciliation"); err != nil || probes != 2 {
+	if err := fw.reconcile(ctx, "periodic reconciliation"); err != nil || probes != 3 {
 		t.Fatalf("a passed probe is not run again: %d, %v", probes, err)
 	}
 
@@ -912,4 +932,10 @@ func TestFirewallManagerHooks(t *testing.T) {
 	if !strings.Contains(k.last(), "delete element inet artex_egress dispatch { 20001 }") {
 		t.Fatalf("remove:\n%s", k.last())
 	}
+}
+
+func sortedU32(l []uint32) []uint32 {
+	out := append([]uint32(nil), l...)
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
 }
