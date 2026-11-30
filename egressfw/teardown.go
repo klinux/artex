@@ -95,7 +95,8 @@ func (s Sweep) selects(uid uint32, dst netip.Addr, proto uint8, dport uint16) bo
 // Reachable is what every policed uid reaches besides its own allow list,
 // as the ruleset accepts it: the local listeners (the DNS stub among them in
 // redirect mode), DNS (the resolvers, or in redirect mode port 53 of every
-// address, translated to the stub) and the SOCKS5 UDP relay sockets. The
+// address of each family translated to a stub) and the SOCKS5 UDP relay
+// sockets. The
 // start-up sweep keeps flows to these.
 func (c Config) Reachable() []Allow {
 	var out []Allow
@@ -118,9 +119,15 @@ func (c Config) Reachable() []Allow {
 			out = append(out, Allow{Prefix: host(ap.Addr()), Port: ap.Port()})
 		}
 	case DNSRedirect:
-		out = append(out,
-			Allow{Prefix: netip.MustParsePrefix("0.0.0.0/0"), Port: 53},
-			Allow{Prefix: netip.MustParsePrefix("::/0"), Port: 53})
+		// Port 53 of every address is kept only for a family that is
+		// translated to a stub: without Stub6 the ruleset refuses IPv6 DNS,
+		// so an IPv6 port-53 flow is not kept either.
+		if c.DNS.Stub4.IsValid() {
+			out = append(out, Allow{Prefix: netip.MustParsePrefix("0.0.0.0/0"), Port: 53})
+		}
+		if c.DNS.Stub6.IsValid() {
+			out = append(out, Allow{Prefix: netip.MustParsePrefix("::/0"), Port: 53})
+		}
 	}
 	return out
 }

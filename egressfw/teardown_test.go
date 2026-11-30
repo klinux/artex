@@ -307,11 +307,30 @@ func TestReachable(t *testing.T) {
 	if got := keys(c.Reachable()); got != want {
 		t.Fatalf("resolvers:\n got %s\nwant %s", got, want)
 	}
+	// Redirect without Stub6: the ruleset refuses IPv6 DNS, so it is not kept.
 	c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:15353")}
 	got := keys(c.Reachable())
-	for _, w := range []string{"127.0.0.1/32/tcp/15353", "127.0.0.1/32/udp/15353", "0.0.0.0/0/any/53", "::/0/any/53"} {
+	for _, w := range []string{"127.0.0.1/32/tcp/15353", "127.0.0.1/32/udp/15353", "0.0.0.0/0/any/53"} {
 		if !strings.Contains(got, w) {
 			t.Errorf("redirect: %q lacks %s", got, w)
 		}
+	}
+	if strings.Contains(got, "::/0") {
+		t.Errorf("redirect without Stub6 must not keep IPv6 DNS: %q", got)
+	}
+	sw := Sweep{Policed: func(uint32) bool { return true }, Keep: func(uint32) []Allow { return c.Reachable() }}
+	if !sw.selects(20001, netip.MustParseAddr("2001:db8::53"), ipprotoUDP, 53) || sw.selects(20001, netip.MustParseAddr("192.0.2.53"), ipprotoUDP, 53) {
+		t.Error("without Stub6 the sweep ends IPv6 DNS flows and keeps IPv4 ones")
+	}
+	// With Stub6 both families are translated and kept.
+	c.DNS.Stub6 = ap("[::1]:15353")
+	got = keys(c.Reachable())
+	for _, w := range []string{"0.0.0.0/0/any/53", "::/0/any/53", "::1/128/tcp/15353", "::1/128/udp/15353"} {
+		if !strings.Contains(got, w) {
+			t.Errorf("redirect with Stub6: %q lacks %s", got, w)
+		}
+	}
+	if sw.selects(20001, netip.MustParseAddr("2001:db8::53"), ipprotoUDP, 53) {
+		t.Error("with Stub6 the sweep keeps IPv6 DNS flows")
 	}
 }
