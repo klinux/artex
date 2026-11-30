@@ -31,7 +31,10 @@ import (
 //     registry closes what the change revokes (design 5.7.1 ordering);
 //   - uid released (draining): its chain removed (RenderTaskRemove);
 //   - local listeners (recording proxy, SOCKS5, transparent, CDP proxy):
-//     RenderLocal when one appears or goes.
+//     RenderLocal when one appears or goes;
+//   - SOCKS5 UDP relay sockets: each association's relay port bound to its
+//     owner's uid (RenderRelays) before the ASSOCIATE reply, removed when it
+//     closes and when the uid is closed (openRelay, firewallRelayGuard).
 //
 // Every transaction also writes the table's generation marker, which the
 // watchdog compares, with the table's structure, against what was applied.
@@ -161,11 +164,22 @@ type taskFirewall struct {
 	failed  map[uint32]string
 	lastErr string
 	kick    chan struct{}
+	// relays are the live SOCKS5 UDP relay sockets and their owners: every
+	// render (full or RenderRelays) writes all of them.
+	relays   map[netip.AddrPort]firewallRelay
+	relaySeq uint64
+}
+
+// firewallRelay is one relay binding; id tells a later association that got
+// the same port back from the one being released.
+type firewallRelay struct {
+	uid uint32
+	id  uint64
 }
 
 func newTaskFirewall(o firewallOptions) *taskFirewall {
 	fw := &taskFirewall{o: o, tasks: map[uint32]egressfw.Task{}, scope: map[uint32]pgdb.TargetScopeRef{},
-		failed: map[uint32]string{}, kick: make(chan struct{}, 1)}
+		failed: map[uint32]string{}, kick: make(chan struct{}, 1), relays: map[netip.AddrPort]firewallRelay{}}
 	fw.cfg = fw.baseConfig()
 	return fw
 }
@@ -186,7 +200,17 @@ func (fw *taskFirewall) baseConfig() egressfw.Config {
 	if fw.o.Locals != nil {
 		c.LocalTCP, c.LocalUDP = fw.o.Locals()
 	}
+	c.RelayUDP = relayList(fw.relays)
 	return c
+}
+
+func relayList(m map[netip.AddrPort]firewallRelay) []egressfw.Relay {
+	out := make([]egressfw.Relay, 0, len(m))
+	for ap, r := range m {
+		out = append(out, egressfw.Relay{Addr: ap, UID: r.uid})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Addr.Compare(out[j].Addr) < 0 })
+	return out
 }
 
 func (fw *taskFirewall) mode() string {
@@ -544,17 +568,104 @@ func (fw *taskFirewall) refreshLocked(ctx context.Context, uid uint32, why strin
 	return &firewallFailure{uid: uid, scope: &s, why: reason}
 }
 
-// removeLocked removes uid's chain and sets. fw.mu held.
+// removeLocked removes uid's chain and sets, and in the same transaction
+// the SOCKS5 UDP relay bindings it owns (a closed uid keeps no relay port).
+// fw.mu held.
 func (fw *taskFirewall) removeLocked(ctx context.Context, uid uint32) error {
-	script, err := egressfw.RenderTaskRemove(fw.cfg, uid)
+	cfg := fw.cfg
+	relays := map[netip.AddrPort]firewallRelay{}
+	for ap, r := range fw.relays {
+		if r.uid != uid {
+			relays[ap] = r
+		}
+	}
+	cfg.RelayUDP = relayList(relays)
+	script, err := egressfw.RenderTaskRemove(cfg, uid)
 	if err != nil {
 		return err
 	}
-	if err := fw.applyLocked(ctx, fw.cfg, script); err != nil {
+	if len(relays) != len(fw.relays) {
+		rs, err := egressfw.RenderRelays(cfg)
+		if err != nil {
+			return err
+		}
+		script += rs
+	}
+	if err := fw.applyLocked(ctx, cfg, script); err != nil {
 		return err
 	}
+	if n := len(fw.relays) - len(relays); n > 0 {
+		log.Printf("[isolation/firewall] uid %d closed: %d SOCKS5 UDP relay binding(s) removed", uid, n)
+	}
+	fw.cfg, fw.relays = cfg, relays
 	delete(fw.tasks, uid)
 	delete(fw.scope, uid)
+	return nil
+}
+
+// openRelay binds a SOCKS5 UDP relay socket to its association's owner: from
+// the commit on, the kernel accepts UDP to relay only from sockets of uid and
+// drops it from every other uid, checked when each datagram is sent. It runs
+// in audit and on alike (an ownership protection, like the datagram owner
+// check), and fails closed: an error means the association must be refused.
+// The returned release removes this binding only (the port may have been
+// handed to a later association since).
+func (fw *taskFirewall) openRelay(ctx context.Context, uid uint32, relay netip.AddrPort) (release func(ctx context.Context), err error) {
+	relay = netip.AddrPortFrom(relay.Addr().Unmap(), relay.Port())
+	fw.mu.Lock()
+	defer fw.mu.Unlock()
+	fw.relaySeq++
+	id := fw.relaySeq
+	next := make(map[netip.AddrPort]firewallRelay, len(fw.relays)+1)
+	for ap, r := range fw.relays {
+		next[ap] = r
+	}
+	// A binding left on this port is stale: its socket is closed (the port
+	// could not be bound otherwise) and its release has not run yet.
+	next[relay] = firewallRelay{uid: uid, id: id}
+	if err := fw.applyRelaysLocked(ctx, next); err != nil {
+		return nil, fmt.Errorf("bind SOCKS5 UDP relay %s to uid %d: %w", relay, uid, err)
+	}
+	var once sync.Once
+	return func(ctx context.Context) {
+		once.Do(func() { fw.closeRelay(ctx, relay, id) })
+	}, nil
+}
+
+func (fw *taskFirewall) closeRelay(ctx context.Context, relay netip.AddrPort, id uint64) {
+	fw.mu.Lock()
+	defer fw.mu.Unlock()
+	if r, ok := fw.relays[relay]; !ok || r.id != id {
+		return // replaced by a later association, or removed with its uid
+	}
+	next := make(map[netip.AddrPort]firewallRelay, len(fw.relays))
+	for ap, r := range fw.relays {
+		if ap != relay {
+			next[ap] = r
+		}
+	}
+	if err := fw.applyRelaysLocked(ctx, next); err != nil {
+		// The kernel keeps the binding (owner only, its socket closed) until
+		// the watchdog renders the table again without it.
+		log.Printf("[isolation/firewall] remove SOCKS5 UDP relay %s: %v; the reconciliation removes it", relay, err)
+		fw.relays = next
+		fw.cfg.RelayUDP = relayList(next)
+	}
+}
+
+// applyRelaysLocked replaces the relay sets with next. fw.mu held.
+func (fw *taskFirewall) applyRelaysLocked(ctx context.Context, next map[netip.AddrPort]firewallRelay) error {
+	cfg := fw.cfg
+	cfg.RelayUDP = relayList(next)
+	script, err := egressfw.RenderRelays(cfg)
+	if err != nil {
+		return err
+	}
+	if err := fw.applyLocked(ctx, cfg, script); err != nil {
+		return err
+	}
+	fw.relays = next
+	fw.cfg.RelayUDP = cfg.RelayUDP
 	return nil
 }
 
@@ -778,6 +889,25 @@ func (m *Manager) firewallRemove(ctx context.Context, uid uint32) error {
 	return m.firewall.removeUID(ctx, uid)
 }
 
+// firewallRelayGuard is the traffic.RelayGuard of the SOCKS5 UDP relay:
+// each association's relay port is bound to its owner's uid in the firewall
+// before the ASSOCIATE reply.
+type firewallRelayGuard struct{ fw *taskFirewall }
+
+func (g firewallRelayGuard) RelayPortOpened(uid uint32, relay netip.AddrPort) (func(), error) {
+	ctx, cancel := firewallCtx()
+	defer cancel()
+	release, err := g.fw.openRelay(ctx, uid, relay)
+	if err != nil {
+		return nil, err
+	}
+	return func() {
+		ctx, cancel := firewallCtx()
+		defer cancel()
+		release(ctx)
+	}, nil
+}
+
 // firewallLocalListener adds a loopback listener every policed uid may reach
 // (the CDP proxy, whose port is chosen at run time) and returns its removal.
 func (m *Manager) firewallLocalListener(addr string) (remove func()) {
@@ -818,8 +948,8 @@ func (m *Manager) firewallRefreshLocal() {
 // firewallLocals lists the loopback listeners of the server that agents use:
 // the recording proxy, SOCKS5, the transparent listener and the extra ones
 // (CDP proxy). The SOCKS5 UDP relay sockets (one ephemeral port per
-// association) are not listed: through the firewall in `on` a SOCKS5 UDP
-// association is refused (fail closed), see "P3a status".
+// association) are not local listeners: each is bound to its owner's uid
+// (openRelay), which the owner alone may reach.
 func (m *Manager) firewallLocals() (tcp, udp []netip.AddrPort) {
 	var addrs []string
 	if m.traffic != nil {

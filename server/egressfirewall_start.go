@@ -35,6 +35,12 @@ func StartTaskFirewall(ctx context.Context, m *Manager, priv ExecPrivilege) {
 	}
 	fw := newTaskFirewall(m.firewallOptions(iso, priv))
 	m.firewall = fw
+	// SOCKS5 UDP relay ports bound to their owner at send time, in audit and
+	// on (an ownership protection). Installed before the first render: an
+	// association is refused until a render has created the relay sets.
+	if m.traffic != nil {
+		m.traffic.SetRelayGuard(firewallRelayGuard{fw: fw})
+	}
 	if err := fw.reconcile(ctx, "start-up"); err != nil {
 		if iso.Mode == execid.ModeOn {
 			log.Printf("[isolation/firewall] %v; no agent process may start until it is installed (the watchdog retries)", err)
