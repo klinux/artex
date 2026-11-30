@@ -19,6 +19,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -34,7 +35,6 @@ import (
 	"github.com/miekg/dns"
 
 	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/dnsstub"
 	"github.com/Autumn-27/artex/egressfw"
 )
 
@@ -52,7 +52,30 @@ const (
 	dnsnsDecoy6     = "fd00:213::99"
 	dnsnsAnswerUp   = "192.0.2.53" // what the upstream answers
 	dnsnsAnswerFake = "192.0.2.99" // what every decoy answers
+	dnsnsRate       = 200          // kernel cap per uid in the test (packets/s and burst)
+	dnsnsFlood      = 3000         // datagrams of the flood
 )
+
+// dnsnsRateDrops reads the packets the per-uid DNS limit dropped (the
+// counter of the dns_rate rule in policed).
+func dnsnsRateDrops(t *testing.T) int {
+	t.Helper()
+	out, err := exec.Command("nft", "list", "chain", "inet", fwnsTable, "policed").CombinedOutput()
+	if err != nil {
+		t.Fatalf("nft list chain: %v\n%s", err, out)
+	}
+	total := 0
+	for _, l := range strings.Split(string(out), "\n") {
+		if !strings.Contains(l, "@dns_rate") {
+			continue
+		}
+		f := strings.Fields(l[strings.Index(l, "counter packets"):])
+		if n, err := strconv.Atoi(f[2]); err == nil {
+			total += n
+		}
+	}
+	return total
+}
 
 // TestDNSStubNetnsHelper queries ARTEX_DNSNS_SERVER over ARTEX_DNSNS_HELPER
 // (udp or tcp) for a.example (A, or ARTEX_DNSNS_QTYPE) and prints
@@ -61,6 +84,26 @@ func TestDNSStubNetnsHelper(t *testing.T) {
 	network := os.Getenv(envDnsnsHelper)
 	if network == "" {
 		t.Skip("helper process only")
+	}
+	if network == "flood" {
+		c, err := net.Dial("udp", os.Getenv(envDnsnsServer))
+		if err != nil {
+			fmt.Println("ERR", err)
+			os.Exit(0)
+		}
+		m := new(dns.Msg)
+		m.SetQuestion("flood.example.", dns.TypeA)
+		pkt, _ := m.Pack()
+		sent, errs := 0, 0
+		for i := 0; i < dnsnsFlood; i++ {
+			if _, err := c.Write(pkt); err != nil {
+				errs++
+			} else {
+				sent++
+			}
+		}
+		fmt.Printf("ANSWER sent %d, send errors %d\n", sent, errs)
+		os.Exit(0)
 	}
 	if p, ok := strings.CutPrefix(network, "bind-"); ok {
 		var err error
@@ -253,18 +296,13 @@ func dnsnsInner(t *testing.T) {
 		}
 	}
 
+	// The server's path: guardian sockets, supervisor, stub (default port
+	// 15353 = dnsnsStub); the supervisor is driven by hand (check).
 	slog := &dnsnsLog{}
-	stub, err := dnsstub.Start(dnsstub.Config{
-		Listen4:   netip.MustParseAddrPort(dnsnsStub),
-		Upstreams: []netip.AddrPort{netip.MustParseAddrPort(dnsnsUpstream + ":53")},
-		Owner:     egressfw.SourceOwner,
-		Logf:      slog.logf,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stub.Close()
-
+	taskDNSLogf, taskDNSCheck = slog.logf, time.Hour
+	defer func() { taskDNSLogf, taskDNSCheck = log.Printf, taskDNSCheckDef }()
+	sctx, stop := context.WithCancel(ctx)
+	defer stop()
 	src := &fakePins{pins: map[pgdb.TargetScopeRef][]*pgdb.TargetPin{}}
 	pinned := []*pgdb.TargetPin{pin("ns.example", 0, dnsnsPinnedDNS)}
 	if v6 {
@@ -272,18 +310,24 @@ func dnsnsInner(t *testing.T) {
 	}
 	src.set(fwTaskA, pinned...)
 	fc := &failClosedLog{}
-	fw := newTaskFirewall(firewallOptions{
+	opts := firewallOptions{
 		Enforce:    true,
 		Policed:    []egressfw.UIDRange{{First: 20000, Last: 29999}, {First: fwnsUntasked, Last: fwnsUntasked}},
 		Untasked:   fwnsUntasked,
 		Locals:     func() (tcp, udp []netip.AddrPort) { return nil, nil },
 		Resolvers:  []netip.AddrPort{netip.MustParseAddrPort(dnsnsUpstream + ":53")},
-		DNSStub:    stub.Addr4(),
-		DNSReady:   stub.Healthy,
+		DNSRate:    dnsnsRate,
+		DNSBurst:   dnsnsRate,
 		Source:     src.source(),
 		Backend:    nftBackend(),
 		FailClosed: fc.hook,
-	})
+	}
+	d := startTaskDNS(sctx, &opts)
+	if d == nil || opts.DNSStub.String() != dnsnsStub || opts.DNSReady() != nil {
+		t.Fatalf("stub not started: %s", opts.DNSStub)
+	}
+	stub6 := opts.DNSStub6.IsValid()
+	fw := newTaskFirewall(opts)
 	if err := fw.reconcile(ctx, "start-up"); err != nil {
 		t.Fatal(err)
 	}
@@ -318,12 +362,18 @@ func dnsnsInner(t *testing.T) {
 	if got := upstream.n.Load() - before; got != 12 {
 		t.Errorf("FAIL the upstream got %d queries through the stub, want 12", got)
 	}
-	if v6 {
+	switch {
+	case v6 && stub6:
+		t.Log("== IPv6 port 53 goes to the IPv6 stub, also to a pinned IPv6 host")
+		check(fwnsUIDA, "udp", net.JoinHostPort(dnsnsDecoy6, "53"), "A", "ANSWER "+dnsnsAnswerUp)
+		check(fwnsUIDA, "tcp", net.JoinHostPort(dnsnsDecoy6, "53"), "A", "ANSWER "+dnsnsAnswerUp)
+		noDecoy("IPv6")
+	case v6:
 		t.Log("== IPv6 port 53 is refused without an IPv6 stub, also to a pinned IPv6 host")
 		check(fwnsUIDA, "udp", net.JoinHostPort(dnsnsDecoy6, "53"), "A", "ERR")
 		check(fwnsUIDA, "tcp", net.JoinHostPort(dnsnsDecoy6, "53"), "A", "ERR")
 		noDecoy("IPv6")
-	} else {
+	default:
 		t.Log("no IPv6 in this namespace: IPv6 checks skipped")
 	}
 	t.Log("== the server is not redirected")
@@ -345,14 +395,37 @@ func dnsnsInner(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Log("== the stub down: resolution fails, nothing reaches a resolver, no process starts")
-	stub.Close()
+	t.Log("== the kernel caps each uid's packets to the stub; another uid is not starved")
 	before = upstream.n.Load()
-	for _, network := range []string{"udp", "tcp"} {
-		for _, server := range []string{dnsnsDecoy, dnsnsDocker, dnsnsPinnedDNS, dnsnsUpstream} {
-			check(fwnsUIDA, network, net.JoinHostPort(server, "53"), "A", "ERR")
+	flood := dnsnsQuery(fwnsUIDA, "flood", net.JoinHostPort(dnsnsDecoy, "53"), "")
+	time.Sleep(300 * time.Millisecond)
+	dropped := dnsnsRateDrops(t)
+	got := upstream.n.Load() - before
+	if dropped == 0 || got >= dnsnsFlood {
+		t.Errorf("FAIL flood of %d: %s; the limit dropped %d, the upstream got %d", dnsnsFlood, flood, dropped, got)
+	} else {
+		t.Logf("ok   flood of %d datagrams as uid %d: %s; the kernel limit dropped %d, the upstream got %d", dnsnsFlood, fwnsUIDA, flood, dropped, got)
+	}
+	check(fwnsUIDB, "udp", net.JoinHostPort(dnsnsDecoy, "53"), "A", "ANSWER "+dnsnsAnswerUp)
+	noDecoy("flood")
+	fwnsNoDrift(t, fw)      // the rate set's elements are not drift
+	time.Sleep(time.Second) // uid A's bucket refills
+
+	t.Log("== the serving loop dies: the port stays held, nothing reaches a resolver, no process starts")
+	d.current().Close()
+	if opts.DNSReady() == nil {
+		t.Fatal("a stopped stub reported ready")
+	}
+	for _, network := range []string{"bind-udp", "bind-tcp"} {
+		if got := dnsnsQuery(fwnsUIDA, network, dnsnsStub, ""); !strings.HasPrefix(got, "ERR") {
+			t.Errorf("FAIL uid %d %s %s with the stub down: %q", fwnsUIDA, network, dnsnsStub, got)
+		} else {
+			t.Logf("ok   uid %d %s %s refused with the stub down: %s", fwnsUIDA, network, dnsnsStub, got)
 		}
 	}
+	before = upstream.n.Load()
+	check(fwnsUIDA, "udp", net.JoinHostPort(dnsnsDecoy, "53"), "A", "ERR")
+	check(fwnsUIDA, "tcp", net.JoinHostPort(dnsnsDocker, "53"), "A", "ERR")
 	noDecoy("stub down")
 	if n := upstream.n.Load() - before; n != 0 {
 		t.Errorf("FAIL the upstream got %d task queries with the stub down", n)
@@ -360,20 +433,41 @@ func dnsnsInner(t *testing.T) {
 	if err := fw.spawnAllowed(fwnsUIDA); err == nil || !strings.Contains(err.Error(), "DNS stub") {
 		t.Errorf("FAIL a process may start with the stub down: %v", err)
 	}
-	t.Log("== a task process cannot take the stub's place while it runs")
-	again, err := dnsstub.Start(dnsstub.Config{Listen4: netip.MustParseAddrPort(dnsnsStub),
-		Upstreams: []netip.AddrPort{netip.MustParseAddrPort(dnsnsUpstream + ":53")}, Logf: slog.logf})
-	if err != nil {
-		t.Fatal(err)
+
+	t.Log("== the supervisor restarts the stub on the held port")
+	d.check()
+	if err := opts.DNSReady(); err != nil {
+		t.Fatalf("not restarted: %v", err)
 	}
-	defer again.Close()
+	if !slog.has("ALERT: the stub stopped") {
+		t.Errorf("FAIL no restart alert: %q", slog.lines)
+	}
+	check(fwnsUIDA, "udp", net.JoinHostPort(dnsnsDecoy, "53"), "A", "ANSWER "+dnsnsAnswerUp)
+	check(fwnsUIDA, "tcp", net.JoinHostPort(dnsnsDocker, "53"), "A", "ANSWER "+dnsnsAnswerUp)
+	if err := fw.spawnAllowed(fwnsUIDA); err != nil {
+		t.Errorf("FAIL restarted, processes still refused: %v", err)
+	}
 	for _, network := range []string{"bind-udp", "bind-tcp"} {
 		if got := dnsnsQuery(fwnsUIDA, network, dnsnsStub, ""); !strings.HasPrefix(got, "ERR") {
 			t.Errorf("FAIL uid %d %s %s while the stub runs: %q", fwnsUIDA, network, dnsnsStub, got)
-		} else {
-			t.Logf("ok   uid %d %s %s refused: %s", fwnsUIDA, network, dnsnsStub, got)
 		}
 	}
-	check(fwnsUIDA, "udp", net.JoinHostPort(dnsnsDecoy, "53"), "A", "ANSWER "+dnsnsAnswerUp)
 	noDecoy("restarted")
+
+	t.Log("== audit changes no DNS traffic: no stub, no redirect, the task's resolver answers")
+	stop()
+	aopts := opts
+	aopts.Enforce, aopts.DNSStub, aopts.DNSStub6, aopts.DNSReady = false, netip.AddrPort{}, netip.AddrPort{}, nil
+	if startTaskDNS(ctx, &aopts) != nil || aopts.DNSStub.IsValid() {
+		t.Fatal("audit started a stub")
+	}
+	audit := newTaskFirewall(aopts)
+	if err := audit.reconcile(ctx, "start-up"); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(fwnsList(t), "dns_redirect") || strings.Contains(fwnsList(t), "dns_rate") {
+		t.Fatalf("audit renders a redirect:\n%s", fwnsList(t))
+	}
+	check(fwnsUIDA, "udp", net.JoinHostPort(dnsnsDecoy, "53"), "A", "ANSWER "+dnsnsAnswerFake)
+	check(fwnsUIDA, "tcp", net.JoinHostPort(dnsnsDecoy, "53"), "AXFR", "ANSWER")
 }
