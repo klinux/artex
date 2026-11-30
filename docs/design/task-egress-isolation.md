@@ -1671,7 +1671,10 @@ for the recon tools (D8) and the audit procedure; the full gated matrix
   could run the check before the push.
 P4c status (implemented; `scripts/matrix/`, job `matrix` of
 `.github/workflows/deploy-demo.yml`). The real-tools matrix of section 7,
-run on the deployed image: the gate before `on` is used anywhere.
+run on the deployed image: one part of the gate before `on`. **The gate is
+not complete: `on` is authorized only after #40 + P4d, a green
+`TestTeardownNetns`, and a successful deploy of the combined main. The
+default stays `off`.**
 
 - How. `scripts/matrix/run_matrix.py` (README beside it) runs the image in
   a compose lab with `ARTEX_TASK_ISOLATION=audit`, then `on`. A conversation
@@ -1682,48 +1685,38 @@ run on the deployed image: the gate before `on` is used anywhere.
   operator API (`POST /api/intercept/pending/{id}/decide`), which pins it
   and feeds the firewall; B and C never are, and the commands name them
   without their literal addresses, so only the network layers can stop
-  them. Nothing test-only is in the image: the harness, the fake LLM and
-  the lab live in `scripts/matrix/`.
-- Measured per cell and mode: target reached (the lab's connection log),
-  recording proxy exchange count delta (capture on in the lab), firewall
-  counter delta of the uid's chain and `policed`, and the audit lines
-  `would=block`. Expectations: `on` reaches A and never B or C; `audit`
-  reaches everything and shows the would-be refusals; `dig @<public
-  resolver>` is answered by the stub in `on`.
+  them. Nothing test-only is in the image.
+- Assertions. Every cell declares its path (proxy, direct, proxy-only
+  without a lab target, DNS via the stub, DNS via the default resolver),
+  and the harness asserts every measurement of that path in each mode: lab
+  hits on the target (zero for a refusal in `on`), task-uid packets to the
+  local proxy, server packets to the target (the proxy dialling), task-uid
+  packets to the target (direct), artex's refusal counters, and the audit
+  `would=block` lines for the cell's destination. The packet counts come
+  from an observation table the harness installs in the artex container
+  (`inet matrix_obs`, before artex's chains); each HTTP cell has its own
+  lab port, so the server's one-minute deduplication of audit lines never
+  hides a cell's line. No cell is unasserted. The wrapped recon tools
+  (nuclei, httpx, katana, ffuf, dalfox, bbot, subfinder) are declared
+  `proxy`: one that silently goes direct fails. A self-test cell runs
+  nuclei's real binary past `artex-toolwrap`, declared `proxy`: the run
+  fails unless the harness flags it.
 - Gate. The job `matrix` runs between `image` and `deploy` on the pushed
   image and fails the workflow on any unmet expectation; results are kept
   as an artifact for 30 days. It gates every deploy, whatever mode the
-  demo runs.
-- Found and fixed (separate PRs, each with tests):
-  - #38: the firewall never installed in the image. Its nft (Debian
-    bookworm, 1.0.6) refuses `ct mark set meta skuid` and, applied, the
-    port pin lookup `ip daddr . meta l4proto . th dport` (see "nft 1.0.6
-    compatibility"); every uid failed closed, in `audit` as in `on`.
-  - #38: `ping` and `fping` carried `cap_net_raw=ep`, which the kernel
-    refuses to execute under no-new-privileges with NET_RAW out of the
-    bounding set; the capability is stripped (ICMP datagram sockets).
-  - #39: every approval under isolation was name-only (the forced local
-    proxy counted as a proxy that chooses the address), so no approved
-    address reached the firewall and every direct tool was refused even
-    against an approved target in `on`.
-- Found, not fixed (owner decision): the OpenSSH client refuses a uid
-  without a passwd entry ("No user exists for uid"), task uids and 10001
-  alike, so `ssh`/`sshpass` cannot run as an agent; the cell is recorded
-  only (port 22 is covered by nc, hydra and ssh-audit).
-- Result (local, the image of this branch with #38 and #39): every cell
-  meets its expectation in both modes (51 cells, `on` and `audit`). In
-  `on` every proxied request to B gets the gate's 403 (would-block line,
-  no lab hit) and every direct one a firewall reject (counter, no lab
-  hit), DoH/DoT to C included; every tool reaches A, through the proxy
-  or directly (nmap, nuclei, katana, dalfox, bbot, hydra, nc, ssh-audit,
-  ping); `dig @<public resolver>` is answered by the stub from the lab. In
-  `audit` everything is reached and each refusal shows as a would-block
-  line or firewall count.
-- Not covered yet: the shared browser and Playwright MCP through the
-  server (the matrix runs the Playwright chromium binary as the uid, with
-  and without `--proxy-server`); SOCKS5 TCP/UDP from a real tool;
-  revocation of a live flow (netns tests cover it); IPv6 targets.
-
+  demo runs. It does not by itself make isolation ready for `on`.
+- Found and fixed while building it (each its own PR, merged): #38 (the
+  image's nft 1.0.6 refused two rules, so the firewall never installed;
+  `ping`/`fping` file capabilities), #39 (every approval under isolation
+  was name-only, so no approved address reached the firewall).
+- Not in this matrix (P4d, which extends it): SSH and sshpass as task uids
+  against a lab sshd (task uids and 10001 have no passwd entry today, so
+  the OpenSSH client refuses to start), the shared browser and Playwright
+  MCP driven through the server, SOCKS5 with a real tool (TCP and UDP
+  ASSOCIATE), and IPv6 targets (approved and not, proxied and direct).
+- Live-flow revocation stays in the netns tests: `TestTeardownNetns`
+  (`ARTEX_NETNS_TEST=1`, see "P3c status") is a gate requirement, run
+  locally before `on` (CI cannot run it).
 
 Before `on` (checklist; `isolationEnforcementAvailable` stayed false until
 every item was done, flipped in P4a):
