@@ -14,9 +14,10 @@ import (
 // agent's socket open. After a narrowing update or a removal the server
 // ends both:
 //
-//   - FlushConntrack deletes the conntrack entries marked with the uid (the
-//     output chain sets ct mark to the socket's uid on every new policed
-//     flow) whose original destination the filter selects (ctnetlink, the
+//   - FlushConntrack deletes the conntrack entries marked with the uid (each
+//     task chain opens with "ct state new ct mark set <uid>", so every new
+//     flow the uid's chain judges carries it) whose original destination the
+//     filter selects (ctnetlink, the
 //     netlink form of `conntrack -D --mark <uid> -d <ip>`);
 //   - DestroySockets destroys the uid's TCP and connected UDP sockets whose
 //     peer the filter selects (sock_diag SOCK_DESTROY, what `ss -K` does).

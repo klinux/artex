@@ -102,7 +102,8 @@ func fwRevertInner(t *testing.T) {
 		}
 		_ = release // left installed on purpose: the revert must remove it
 		listing := fwnsList(t)
-		for _, w := range []string{"dns_redirect", "relay_own4", "ct mark set", "policed"} {
+		// No task chain here, so no ct mark rule (it opens each task chain).
+		for _, w := range []string{"dns_redirect", "relay_own4", "dns_rate", "policed"} {
 			if !strings.Contains(listing, w) {
 				t.Fatalf("installed table lacks %q:\n%s", w, listing)
 			}

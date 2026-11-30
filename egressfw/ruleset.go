@@ -376,7 +376,6 @@ func Render(c Config, tasks []Task) (string, error) {
 
 	uids := c.uidMatch()
 	b.WriteString("\tchain output {\n\t\ttype filter hook output priority filter; policy accept;\n")
-	fmt.Fprintf(&b, "\t\t%s\n", c.markRule())
 	for _, r := range relayRules {
 		fmt.Fprintf(&b, "\t\t%s\n", r)
 	}
@@ -503,16 +502,23 @@ func RenderRelays(c Config) (string, error) {
 	return b.String(), nil
 }
 
-// markRule opens the output chain: every new flow of a policed uid gets its
-// owner uid as conntrack mark (design 5.7.1), whatever its verdict, so a
+// markRule opens a task chain: every new flow the uid's chain judges gets
+// the uid as conntrack mark (design 5.7.1), whatever its verdict, so a
 // revocation can find the uid's direct flows by mark (FlushConntrack) and
 // delete them with their NAT bindings. A statement, not a verdict: it judges
 // nothing and is the same in Audit.
-func (c Config) markRule() string {
-	return fmt.Sprintf("meta skuid %s ct state new ct mark set meta skuid", c.uidMatch())
+//
+// The mark is a literal per chain, not "ct mark set meta skuid" in output:
+// nft before 1.1 (the image's Debian bookworm nft 1.0.6) refuses to assign a
+// uid to a mark ("datatype mismatch: expected packet mark, expression has type
+// user ID"), so that rule failed every transaction in the image. Flows that
+// policed accepts before the dispatch (the local listeners, DNS) stay
+// unmarked; no teardown selects them: they are kept by every allow list.
+func markRule(uid uint32) string {
+	return fmt.Sprintf("ct state new ct mark set %d", uid)
 }
 
-// relayRules follow the mark rule in the output chain, for every uid (policed or not) and in
+// relayRules open the output chain, for every uid (policed or not) and in
 // every mode: a UDP packet to a relay is accepted from the relay's owner
 // (address . port . socket uid, read from the sending socket when the
 // packet is sent) and dropped from anyone else. Two sets, because nft cannot
@@ -655,6 +661,7 @@ func (c Config) verdict() string {
 
 func (c Config) taskRules(uid uint32) []string {
 	rules := []string{
+		markRule(uid),
 		fmt.Sprintf("ip daddr @%s accept", taskSet(uid, "any4")),
 		fmt.Sprintf("ip6 daddr @%s accept", taskSet(uid, "any6")),
 		fmt.Sprintf("meta l4proto { tcp, udp } ip daddr . meta l4proto . th dport @%s accept", taskSet(uid, "port4")),
