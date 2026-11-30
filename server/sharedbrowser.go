@@ -83,6 +83,10 @@ type sharedBrowserConfig struct {
 	// SocketOwner, when set (the per-task layout), makes the CDP proxy check
 	// the owner uid of each client socket (cdpProxy.checkOwner).
 	SocketOwner func(peer, dst netip.AddrPort) (uint32, error)
+	// LocalListener, when set (the per-task layout), opens the CDP proxy's
+	// run-time port to the policed uids in the egress firewall and returns
+	// the function that closes it again (Manager.firewallLocalListener).
+	LocalListener func(addr string) (remove func())
 }
 
 // sbPage is one open tab as the server tracks it.

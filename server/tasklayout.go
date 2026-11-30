@@ -64,6 +64,9 @@ func (m *Manager) execPrivForScope(base ExecPrivilege, es agent.ExecScope, alloc
 	}
 	l := m.identities.layout
 	if !es.Valid() {
+		if err := m.firewallSpawnCheck(uint32(base.UID)); err != nil {
+			return ExecPrivilege{}, err
+		}
 		return l.untaskedPriv(base)
 	}
 	scope, err := targetScopeOf(es)

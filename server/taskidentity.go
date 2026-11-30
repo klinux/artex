@@ -24,12 +24,12 @@ import (
 const (
 	// The shared -> per-task layout migration (design 5.3, ApplyTaskLayout).
 	layoutMigrationAvailable = true
-	// Per-task spawning (P1) and the proxy gate (P2b, taskGate) exist; the
-	// connection registry with teardown on revocation (P2c) and the firewall
-	// (P3) do not: without the registry an admitted flow would outlive a
-	// revocation, without the firewall a process can bypass the proxies. Until
-	// both land ARTEX_TASK_ISOLATION=on is refused at start-up (design 5.10,
-	// "P2b status" in 5.11); the enforcing paths run in tests only.
+	// Per-task spawning (P1), the proxy gate (P2b, taskGate), the connection
+	// registry (P2c) and the per-uid firewall (P3a, egressfirewall.go) exist;
+	// the DNS stub (P3b), the direct-flow teardown (P3c) and the SOCKS5 UDP
+	// owner fix (P3d) do not. Until the pre-`on` checklist of the design is
+	// done ARTEX_TASK_ISOLATION=on is refused at start-up (design 5.10, 5.11);
+	// the enforcing paths run in tests only.
 	isolationEnforcementAvailable = false
 )
 
@@ -234,6 +234,14 @@ func (r *taskIdentities) cached(scope pgdb.TargetScopeRef) (id execid.Identity, 
 	return id, ok, ""
 }
 
+// isReleasing reports whether the scope's release runs in this process.
+func (r *taskIdentities) isReleasing(scope pgdb.TargetScopeRef) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, busy := r.releasing[scope]
+	return busy
+}
+
 // remember caches an active uid read from the database, unless the scope's
 // release began meanwhile (then the uid must not be used: ok=false).
 func (r *taskIdentities) remember(scope pgdb.TargetScopeRef, id execid.Identity) (refused string, ok bool) {
@@ -374,6 +382,19 @@ func (m *Manager) TaskIdentitiesEnabled() bool {
 // the lookup failed. Scopes reach a uid through EnsureTaskIdentity when their
 // run is admitted.
 func (m *Manager) TaskIdentity(scope pgdb.TargetScopeRef) (execid.Identity, bool) {
+	id, ok := m.taskIdentity(scope)
+	if !ok {
+		return id, false
+	}
+	// No process of a uid the firewall cannot confine (`on`, design 5.10).
+	if err := m.firewallSpawnCheck(id.UID); err != nil {
+		log.Printf("[isolation] %s: %v", scopeLabel(scope), err)
+		return execid.Identity{}, false
+	}
+	return id, true
+}
+
+func (m *Manager) taskIdentity(scope pgdb.TargetScopeRef) (execid.Identity, bool) {
 	r := m.identities
 	if r == nil || !r.iso.Identities {
 		return execid.Identity{}, false
@@ -406,6 +427,9 @@ func (m *Manager) EnsureTaskIdentity(ctx context.Context, scope pgdb.TargetScope
 		return execid.Identity{}, false, nil
 	}
 	if id, ok, refused := r.cached(scope); ok {
+		if err := m.firewallEnsure(ctx, scope, id.UID); err != nil {
+			return execid.Identity{}, false, err
+		}
 		return id, true, nil
 	} else if refused != "" {
 		return execid.Identity{}, false, fmt.Errorf("%s cannot start: %w (%s)", scopeLabel(scope), pgdb.ErrExecIdentityDraining, refused)
@@ -446,6 +470,11 @@ func (m *Manager) EnsureTaskIdentity(ctx context.Context, scope pgdb.TargetScope
 	}
 	if fresh {
 		log.Printf("[isolation] %s: executor uid %d allocated (mode %s, epoch %s)", scopeLabel(scope), uid, r.iso.Mode, r.iso.Epoch)
+	}
+	// The uid's chain and sets exist before its first process (design 5.4);
+	// in `on` a uid the firewall cannot take refuses the scope's run.
+	if err := m.firewallEnsure(ctx, scope, uid); err != nil {
+		return execid.Identity{}, false, err
 	}
 	return id, true, nil
 }

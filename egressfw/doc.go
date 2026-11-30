@@ -1,6 +1,7 @@
 // Package egressfw renders the nftables ruleset that confines the network
 // egress of ARTEX task executors. It is a prototype for the design in
-// docs/design/task-egress-isolation.md and is not wired into the server.
+// docs/design/task-egress-isolation.md; the server drives it from
+// server/egressfirewall.go (phase P3a).
 //
 // Every agent process of a task runs as that task's own executor uid. The
 // root server installs one table (inet family) in the container's network
