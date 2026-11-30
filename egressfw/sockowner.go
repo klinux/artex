@@ -87,6 +87,7 @@ const (
 	nlmsgDone         = 0x3
 	nlmFRequest       = 0x1
 	nlmFDump          = 0x300 // NLM_F_ROOT | NLM_F_MATCH
+	nlmFDumpIntr      = 0x10  // NLM_F_DUMP_INTR: the dump was interrupted
 	inetDiagSKV6Only  = 11    // INET_DIAG_SKV6ONLY
 	sockDiagByFamily  = 20
 	inetDiagReqV2Len  = 56
@@ -259,6 +260,7 @@ func decodeDiagMessages(buf []byte, seq uint32) (answers []diagAnswer, done bool
 		}
 		mlen := ne.Uint32(buf[0:])
 		mtype := ne.Uint16(buf[4:])
+		mflags := ne.Uint16(buf[6:])
 		mseq := ne.Uint32(buf[8:])
 		if mlen < nlmsgHdrLen || int(mlen) > len(buf) {
 			return nil, false, fmt.Errorf("sock_diag: bad netlink message length %d (have %d)", mlen, len(buf))
@@ -272,6 +274,12 @@ func decodeDiagMessages(buf []byte, seq uint32) (answers []diagAnswer, done bool
 		buf = buf[next:]
 		if mseq != seq {
 			continue
+		}
+		// The kernel sets NLM_F_DUMP_INTR on a dump whose table changed while
+		// it was being walked: the answer set may be incomplete, so a missing
+		// candidate could read as "one owner". Refuse rather than decide on it.
+		if mflags&nlmFDumpIntr != 0 {
+			return nil, true, errors.New("sock_diag: dump interrupted by a concurrent change (NLM_F_DUMP_INTR)")
 		}
 		switch mtype {
 		case nlmsgDone:

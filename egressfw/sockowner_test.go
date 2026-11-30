@@ -321,7 +321,20 @@ func TestDecodeUDPDump(t *testing.T) {
 			binary.NativeEndian.PutUint16(b[16+72:], 64)
 			return b
 		}(),
-		"empty v6only":        withAttr(diagMsg(4, afInet6, 7, src, none, 1, 1), inetDiagSKV6Only, nil),
+		"empty v6only": withAttr(diagMsg(4, afInet6, 7, src, none, 1, 1), inetDiagSKV6Only, nil),
+		// NLM_F_DUMP_INTR: the table changed during the dump, so the answer
+		// set may be incomplete (review of #29).
+		"dump interrupted on an answer": func() []byte {
+			b := diagMsg(4, afInet, 7, src, none, 20001, 1)
+			binary.NativeEndian.PutUint16(b[6:], nlmFDumpIntr|0x2 /* NLM_F_MULTI */)
+			return b
+		}(),
+		"dump interrupted on done": func() []byte {
+			b := append(diagMsg(4, afInet, 7, src, none, 20001, 1), doneMsg(4)...)
+			off := len(b) - len(doneMsg(4))
+			binary.NativeEndian.PutUint16(b[off+6:], nlmFDumpIntr|0x2)
+			return b
+		}(),
 		"truncated attribute": append(diagMsg(4, afInet6, 7, src, none, 1, 1), 1, 2),
 	} {
 		if name == "truncated attribute" {
