@@ -30,8 +30,8 @@ const generationSet = "generation"
 var ErrTableAbsent = errors.New("the nft table does not exist")
 
 // RenderGeneration returns the commands that set the table's generation
-// marker to gen. Append it to a Render, RenderTaskUpdate, RenderTaskRemove or
-// RenderLocal script: nft -f commits the whole script as one transaction.
+// marker to gen. Append it to a Render, RenderTaskUpdate, RenderTaskRemove,
+// RenderLocal or RenderRelays script: nft -f commits the whole script as one transaction.
 func RenderGeneration(c Config, gen uint32) (string, error) {
 	if !reName.MatchString(c.table()) {
 		return "", fmt.Errorf("table name %q is not a plain identifier", c.table())
@@ -79,6 +79,9 @@ func Expect(c Config, tasks []Task, gen uint32) State {
 	udp4, udp6 := splitAddrPorts(c.localUDP())
 	s.Sets["local_tcp4"], s.Sets["local_tcp6"] = len(tcp4), len(tcp6)
 	s.Sets["local_udp4"], s.Sets["local_udp6"] = len(udp4), len(udp6)
+	for _, r := range c.relaySets() {
+		s.Sets[r.name] = len(r.elems)
+	}
 	if c.DNS.Mode == DNSResolvers {
 		d4, d6 := splitAddrPorts(c.DNS.Resolvers)
 		s.Sets["dns4"], s.Sets["dns6"] = len(d4), len(d6)
@@ -95,7 +98,7 @@ func Expect(c Config, tasks []Task, gen uint32) State {
 		s.Dispatch[t.UID] = taskChain(t.UID)
 	}
 	s.Chains["policed"] = len(c.policedRules())
-	s.Chains["output"] = 2
+	s.Chains["output"] = len(relayRules) + 2
 	if c.DNS.Mode == DNSRedirect {
 		n := 1
 		if c.DNS.Stub6.IsValid() {

@@ -54,6 +54,14 @@ type Allow struct {
 	Port  uint16
 }
 
+// Relay is one SOCKS5 UDP relay socket and the uid allowed to send to it.
+type Relay struct {
+	// Addr is the relay's loopback address and port.
+	Addr netip.AddrPort
+	// UID owns the association (its control connection's socket).
+	UID uint32
+}
+
 // Task is the direct-egress allow list of one task executor uid.
 type Task struct {
 	UID   uint32
@@ -100,6 +108,13 @@ type Config struct {
 	// CDP proxy. They must be loopback addresses.
 	LocalTCP []netip.AddrPort
 	LocalUDP []netip.AddrPort
+	// RelayUDP binds each SOCKS5 UDP relay socket (one loopback port per
+	// association) to the uid of its association's owner, at send time:
+	// a UDP packet to a relay address is accepted only from a socket of
+	// that uid and dropped from every other uid. Unlike every other rule
+	// this one is an ownership protection, not a scope decision: it is
+	// rendered with a literal drop, so it enforces in Audit too.
+	RelayUDP []Relay
 	DNS      DNS
 	// Deny is added to BuiltinDeny: destinations no task may reach directly
 	// even when an allow entry would cover them, such as the container's own
@@ -168,6 +183,18 @@ func Validate(c Config, tasks []Task) error {
 		if !ap.IsValid() || !ap.Addr().Unmap().IsLoopback() || ap.Port() == 0 {
 			errs = append(errs, fmt.Errorf("local listener %s must be a loopback address with a port", ap))
 		}
+	}
+	relays := map[netip.AddrPort]bool{}
+	for _, r := range c.RelayUDP {
+		ap := netip.AddrPortFrom(r.Addr.Addr().Unmap(), r.Addr.Port())
+		if !r.Addr.IsValid() || !ap.Addr().IsLoopback() || ap.Port() == 0 {
+			errs = append(errs, fmt.Errorf("UDP relay %s must be a loopback address with a port", r.Addr))
+			continue
+		}
+		if relays[ap] {
+			errs = append(errs, fmt.Errorf("UDP relay %s appears twice", ap))
+		}
+		relays[ap] = true
 	}
 	switch c.DNS.Mode {
 	case DNSResolvers:
@@ -270,6 +297,9 @@ func Render(c Config, tasks []Task) (string, error) {
 	writeSet(&b, "local_tcp6", "ipv6_addr . inet_service", false, addrPortElems(tcp6))
 	writeSet(&b, "local_udp4", "ipv4_addr . inet_service", false, addrPortElems(udp4))
 	writeSet(&b, "local_udp6", "ipv6_addr . inet_service", false, addrPortElems(udp6))
+	for _, s := range c.relaySets() {
+		writeSet(&b, s.name, s.typ, false, s.elems)
+	}
 	if c.DNS.Mode == DNSResolvers {
 		d4, d6 := splitAddrPorts(c.DNS.Resolvers)
 		writeSet(&b, "dns4", "ipv4_addr . inet_service", false, addrPortElems(d4))
@@ -310,6 +340,9 @@ func Render(c Config, tasks []Task) (string, error) {
 
 	uids := c.uidMatch()
 	b.WriteString("\tchain output {\n\t\ttype filter hook output priority filter; policy accept;\n")
+	for _, r := range relayRules {
+		fmt.Fprintf(&b, "\t\t%s\n", r)
+	}
 	fmt.Fprintf(&b, "\t\tmeta skuid %s jump policed\n", uids)
 	// Unreachable while every path through policed ends in a verdict; it keeps
 	// the policy closed if a chain is ever edited to fall through.
@@ -412,6 +445,69 @@ func RenderLocal(c Config) (string, error) {
 		}
 	}
 	return b.String(), nil
+}
+
+// RenderRelays returns the transaction that replaces the SOCKS5 UDP relay
+// sets with c.RelayUDP: the owner set and the port set are flushed and
+// filled in the same transaction, so the kernel never holds a relay port
+// without its owner (or the reverse).
+func RenderRelays(c Config) (string, error) {
+	if err := Validate(c, nil); err != nil {
+		return "", err
+	}
+	tbl := c.table()
+	var b strings.Builder
+	for _, s := range c.relaySets() {
+		fmt.Fprintf(&b, "flush set inet %s %s\n", tbl, s.name)
+		if len(s.elems) > 0 {
+			fmt.Fprintf(&b, "add element inet %s %s { %s }\n", tbl, s.name, strings.Join(s.elems, ", "))
+		}
+	}
+	return b.String(), nil
+}
+
+// relayRules open the output chain, for every uid (policed or not) and in
+// every mode: a UDP packet to a relay is accepted from the relay's owner
+// (address . port . socket uid, read from the sending socket when the
+// packet is sent) and dropped from anyone else. Two sets, because nft cannot
+// compare a packet field with a map lookup's value; RenderRelays always
+// rewrites both in one transaction. The drop is literal: Audit does not
+// soften an ownership protection.
+var relayRules = []string{
+	"meta l4proto udp ip daddr . udp dport . meta skuid @relay_own4 accept",
+	"meta l4proto udp ip daddr . udp dport @relay_port4 counter drop",
+	"meta l4proto udp ip6 daddr . udp dport . meta skuid @relay_own6 accept",
+	"meta l4proto udp ip6 daddr . udp dport @relay_port6 counter drop",
+}
+
+type relaySet struct {
+	name, typ string
+	elems     []string
+}
+
+// relaySets are the owner and port sets of c.RelayUDP, sorted.
+func (c Config) relaySets() []relaySet {
+	rs := append([]Relay(nil), c.RelayUDP...)
+	for i := range rs {
+		rs[i].Addr = netip.AddrPortFrom(rs[i].Addr.Addr().Unmap(), rs[i].Addr.Port())
+	}
+	sort.Slice(rs, func(i, j int) bool { return rs[i].Addr.Compare(rs[j].Addr) < 0 })
+	var own4, own6, port4, port6 []string
+	for _, r := range rs {
+		ap := fmt.Sprintf("%s . %d", r.Addr.Addr(), r.Addr.Port())
+		own := fmt.Sprintf("%s . %d", ap, r.UID)
+		if r.Addr.Addr().Is4() {
+			own4, port4 = append(own4, own), append(port4, ap)
+		} else {
+			own6, port6 = append(own6, own), append(port6, ap)
+		}
+	}
+	return []relaySet{
+		{"relay_own4", "ipv4_addr . inet_service . uid", own4},
+		{"relay_port4", "ipv4_addr . inet_service", port4},
+		{"relay_own6", "ipv6_addr . inet_service . uid", own6},
+		{"relay_port6", "ipv6_addr . inet_service", port6},
+	}
 }
 
 const rejectVerdict = "reject with icmpx admin-prohibited"
