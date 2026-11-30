@@ -191,3 +191,26 @@ func TestExpectDNSRedirect(t *testing.T) {
 		t.Fatal("redirect mode has no resolver sets")
 	}
 }
+
+// TestParseStateDNSRedirectPriority: the nat chain counts as the redirect
+// only on the output hook at priority -101 (before Docker's own NAT).
+func TestParseStateDNSRedirectPriority(t *testing.T) {
+	doc := func(chain string) []byte {
+		return []byte(`{"nftables": [{"table": {"family": "inet", "name": "artex_egress"}}, ` + chain + `]}`)
+	}
+	for prio, want := range map[string]bool{`"prio": -101,`: true, `"prio": -100,`: false, `"prio": 0,`: false, ``: false} {
+		s, err := ParseState(doc(`{"chain": {"family": "inet", "table": "artex_egress", "name": "dns_redirect", "type": "nat", "hook": "output", `+prio+` "policy": "accept"}}`), "artex_egress")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.DNSRedirect != want {
+			t.Errorf("%q: DNSRedirect %v, want %v", prio, s.DNSRedirect, want)
+		}
+	}
+	c := baseConfig()
+	c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:5353")}
+	moved, _ := ParseState(doc(`{"chain": {"family": "inet", "table": "artex_egress", "name": "dns_redirect", "type": "nat", "hook": "output", "prio": 100}}`), "artex_egress")
+	if d := strings.Join(Expect(c, nil, 1).Diff(moved), "; "); !strings.Contains(d, "dns_redirect present=false, expected true") {
+		t.Fatalf("a moved redirect chain must be drift: %q", d)
+	}
+}

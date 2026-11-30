@@ -68,6 +68,10 @@ type Task struct {
 	Allow []Allow
 }
 
+// dnsRedirectPrio is the priority of the dns_redirect chain: dstnat - 1, so
+// it runs before Docker's output NAT for 127.0.0.11.
+const dnsRedirectPrio = -101
+
 // DNSMode selects how policed uids reach DNS.
 type DNSMode int
 
@@ -353,7 +357,7 @@ func Render(c Config, tasks []Task) (string, error) {
 	if c.DNS.Mode == DNSRedirect {
 		// dstnat - 1: runs before Docker's own output NAT for 127.0.0.11, so
 		// the stub wins for every resolver address.
-		b.WriteString("\tchain dns_redirect {\n\t\ttype nat hook output priority -101; policy accept;\n")
+		fmt.Fprintf(&b, "\tchain dns_redirect {\n\t\ttype nat hook output priority %d; policy accept;\n", dnsRedirectPrio)
 		fmt.Fprintf(&b, "\t\tmeta nfproto ipv4 meta skuid %s meta l4proto { tcp, udp } th dport 53 dnat ip to %s\n", uids, c.DNS.Stub4)
 		if c.DNS.Stub6.IsValid() {
 			fmt.Fprintf(&b, "\t\tmeta nfproto ipv6 meta skuid %s meta l4proto { tcp, udp } th dport 53 dnat ip6 to %s\n", uids, c.DNS.Stub6)
@@ -572,6 +576,13 @@ func (c Config) policedRules() []string {
 			"meta nfproto ipv4 meta l4proto { tcp, udp } ct original ip daddr . ct original proto-dst @dns4 accept",
 			"meta nfproto ipv6 meta l4proto { tcp, udp } ct original ip6 daddr . ct original proto-dst @dns6 accept",
 		)
+	}
+	if c.DNS.Mode == DNSRedirect && !c.DNS.Stub6.IsValid() {
+		// No IPv6 stub: dns_redirect translates only IPv4, so an IPv6
+		// port-53 packet reaches the filter with its own destination. It is
+		// refused before the task chains, so a pinned IPv6 host (an any-port
+		// pin) is no resolver either: every DNS query goes to the stub.
+		rules = append(rules, "meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 counter "+c.verdict())
 	}
 	if c.LogPrefix != "" {
 		rules = append(rules,
