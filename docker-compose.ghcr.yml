@@ -34,6 +34,15 @@ services:
     # or file capability may raise them back to root.
     security_opt:
       - "no-new-privileges:true"
+    # NET_ADMIN lets the server (root) install the per-task egress firewall, one
+    # nftables table in this container's own network namespace, with
+    # ARTEX_TASK_ISOLATION=audit or on (docs/design/task-egress-isolation.md,
+    # 5.4 and 5.9). No host firewall is changed. Agent processes never hold it:
+    # they switch to a non-zero uid (which clears every capability) under
+    # no-new-privileges, and the executor shim also drops NET_ADMIN, NET_RAW and
+    # SYS_ADMIN from their bounding set.
+    cap_add:
+      - NET_ADMIN
     depends_on:
       postgres:
         condition: service_healthy
