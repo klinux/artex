@@ -1116,13 +1116,14 @@ fine-grained triggers of 5.7.1.
 Before `on` (checklist; `isolationEnforcementAvailable` stays false until
 every item is done):
 
-- [ ] P2c connection registry and teardown on every trigger of 5.7.1,
+- [x] P2c connection registry and teardown on every trigger of 5.7.1,
   covering pending admissions: the registry entry or a revocable generation
   exists from the gate's decision, so an admission that has not dialled yet
   (a trickled body, pacing, a client waiting out the revocation) cannot dial
   after the revocation. P2c-1 done (registry, pending admissions, scope
   triggers); P2c-2 done (fine-grained triggers, re-check, isolation off,
-  keep-alive reuse). Direct flows: P3.
+  keep-alive reuse). Direct-flow teardown (conntrack, `SOCK_DESTROY`) is
+  part of the P3 item below.
 - [ ] SOCKS5 UDP owner check without the `SO_REUSEADDR` ambiguity: enumerate
   every candidate socket bound to the datagram's source address and port
   and fail closed when there is more than one (or when their owners
