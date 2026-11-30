@@ -68,10 +68,10 @@ type State struct {
 	// DNSRedirect: the nat chain dns_redirect exists on the output hook at
 	// priority -101.
 	DNSRedirect bool
-	// CTMark: the output chain has the rule that sets the conntrack mark of
-	// a new flow to its socket's uid (Config.markRule), which the direct-flow
-	// teardown relies on.
-	CTMark bool
+	// CTMarked lists the task chains whose rules set the conntrack mark of a
+	// new flow to the chain's uid (markRule), which the direct-flow teardown
+	// relies on.
+	CTMarked map[string]bool
 	// DNSRate: the dynamic set of the per-uid DNS rate limit exists (its
 	// element count is not compared: it follows the traffic).
 	DNSRate bool
@@ -81,8 +81,8 @@ type State struct {
 // RenderGeneration(c, gen) leaves in the kernel. tasks must be valid
 // (Validate).
 func Expect(c Config, tasks []Task, gen uint32) State {
-	s := State{Generation: gen, HasGeneration: true, OutputHooked: true, CTMark: true,
-		Chains: map[string]int{}, Sets: map[string]int{}, Dispatch: map[uint32]string{}}
+	s := State{Generation: gen, HasGeneration: true, OutputHooked: true,
+		Chains: map[string]int{}, Sets: map[string]int{}, Dispatch: map[uint32]string{}, CTMarked: map[string]bool{}}
 	tcp4, tcp6 := splitAddrPorts(c.localTCP())
 	udp4, udp6 := splitAddrPorts(c.localUDP())
 	s.Sets["local_tcp4"], s.Sets["local_tcp6"] = len(tcp4), len(tcp6)
@@ -104,9 +104,10 @@ func Expect(c Config, tasks []Task, gen uint32) State {
 		s.Sets[taskSet(t.UID, "port6")] = len(e.port6)
 		s.Chains[taskChain(t.UID)] = len(c.taskRules(t.UID))
 		s.Dispatch[t.UID] = taskChain(t.UID)
+		s.CTMarked[taskChain(t.UID)] = true
 	}
 	s.Chains["policed"] = len(c.policedRules())
-	s.Chains["output"] = 1 + len(relayRules) + 2
+	s.Chains["output"] = len(relayRules) + 2
 	if c.DNS.Mode == DNSRedirect {
 		n := 1
 		if c.DNS.Stub6.IsValid() {
@@ -132,8 +133,10 @@ func (s State) Diff(got State) []string {
 	if !got.OutputHooked {
 		d = append(d, "chain output is not on the output hook")
 	}
-	if s.CTMark && !got.CTMark {
-		d = append(d, "ct mark rule missing from chain output")
+	for _, chain := range sortedKeys(s.CTMarked) {
+		if !got.CTMarked[chain] {
+			d = append(d, "ct mark rule missing from chain "+chain)
+		}
 	}
 	if got.DNSRedirect != s.DNSRedirect {
 		d = append(d, fmt.Sprintf("dns_redirect present=%t, expected %t", got.DNSRedirect, s.DNSRedirect))
@@ -274,8 +277,11 @@ func ParseState(raw []byte, table string) (State, error) {
 				}
 				if r.Table == table {
 					s.Chains[r.Chain]++
-					if r.Chain == "output" && setsCTMarkFromUID(r.Expr) {
-						s.CTMark = true
+					if uid, ok := setsCTMark(r.Expr); ok && r.Chain == taskChain(uid) {
+						if s.CTMarked == nil {
+							s.CTMarked = map[string]bool{}
+						}
+						s.CTMarked[r.Chain] = true
 					}
 				}
 			case "set":
@@ -348,29 +354,28 @@ func ParseState(raw []byte, table string) (State, error) {
 	return s, nil
 }
 
-// setsCTMarkFromUID reports whether a rule's expressions hold the statement
-// "ct mark set meta skuid" (in JSON: a mangle of the ct key mark with the
-// meta key skuid).
-func setsCTMarkFromUID(expr []json.RawMessage) bool {
+// setsCTMark returns the mark a rule's expressions set with the statement
+// "ct mark set <number>" (in JSON: a mangle of the ct key mark with a
+// number).
+func setsCTMark(expr []json.RawMessage) (uint32, bool) {
 	for _, e := range expr {
 		var m struct {
 			Mangle *struct {
 				Key struct {
 					Ct *struct{ Key string } `json:"ct"`
 				} `json:"key"`
-				Value struct {
-					Meta *struct{ Key string } `json:"meta"`
-				} `json:"value"`
+				Value json.RawMessage `json:"value"`
 			} `json:"mangle"`
 		}
-		if json.Unmarshal(e, &m) != nil || m.Mangle == nil {
+		if json.Unmarshal(e, &m) != nil || m.Mangle == nil || m.Mangle.Key.Ct == nil || m.Mangle.Key.Ct.Key != "mark" {
 			continue
 		}
-		if m.Mangle.Key.Ct != nil && m.Mangle.Key.Ct.Key == "mark" && m.Mangle.Value.Meta != nil && m.Mangle.Value.Meta.Key == "skuid" {
-			return true
+		var v uint32
+		if json.Unmarshal(m.Mangle.Value, &v) == nil {
+			return v, true
 		}
 	}
-	return false
+	return 0, false
 }
 
 // elemList returns the elements of a set or map listing: absent (empty), a
@@ -388,4 +393,13 @@ func elemList(raw json.RawMessage) ([]json.RawMessage, error) {
 		return l, nil
 	}
 	return []json.RawMessage{raw}, nil
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
 }

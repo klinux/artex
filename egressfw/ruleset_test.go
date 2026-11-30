@@ -61,17 +61,22 @@ func TestRenderFailsClosed(t *testing.T) {
 		t.Fatalf("unexpected head:\n%s", rs)
 	}
 	out := chainBody(t, rs, "output")
-	// The ct mark of new policed flows first, then the relay ownership rules,
-	// for every uid, then the policed jump.
+	// The relay ownership rules first, for every uid, then the policed jump.
+	// The ct mark is set in each task chain (markRule), not here.
 	if out[0] != "type filter hook output priority filter; policy accept;" ||
-		out[1] != "meta skuid { 20000-29999 } ct state new ct mark set meta skuid" ||
-		out[2] != "meta l4proto udp ip daddr . udp dport . meta skuid @relay_own4 accept" ||
-		out[3] != "meta l4proto udp ip daddr . udp dport @relay_port4 counter drop" ||
-		out[4] != "meta l4proto udp ip6 daddr . udp dport . meta skuid @relay_own6 accept" ||
-		out[5] != "meta l4proto udp ip6 daddr . udp dport @relay_port6 counter drop" ||
-		out[6] != "meta skuid { 20000-29999 } jump policed" ||
-		out[7] != "meta skuid { 20000-29999 } counter reject with icmpx admin-prohibited" {
+		out[1] != "meta l4proto udp ip daddr . udp dport . meta skuid @relay_own4 accept" ||
+		out[2] != "meta l4proto udp ip daddr . udp dport @relay_port4 counter drop" ||
+		out[3] != "meta l4proto udp ip6 daddr . udp dport . meta skuid @relay_own6 accept" ||
+		out[4] != "meta l4proto udp ip6 daddr . udp dport @relay_port6 counter drop" ||
+		out[5] != "meta skuid { 20000-29999 } jump policed" ||
+		out[6] != "meta skuid { 20000-29999 } counter reject with icmpx admin-prohibited" || len(out) != 7 {
 		t.Fatalf("output chain: %q", out)
+	}
+	// Two forms the image's nft 1.0.6 cannot apply (design, "nft 1.0.6
+	// compatibility"): a mark assigned from meta skuid, and meta l4proto
+	// inside an interval concatenation.
+	if strings.Contains(rs, "set meta skuid") || strings.Contains(rs, "meta l4proto .") {
+		t.Fatalf("the render holds a form nft 1.0.6 refuses:\n%s", rs)
 	}
 	pol := chainBody(t, rs, "policed")
 	if last := pol[len(pol)-1]; last != "counter reject with icmpx admin-prohibited" {
@@ -271,10 +276,11 @@ func TestRenderTaskUpdate(t *testing.T) {
 		"flush set inet artex_egress t20001_port6",
 		"add chain inet artex_egress t20001",
 		"flush chain inet artex_egress t20001",
+		"add rule inet artex_egress t20001 ct state new ct mark set 20001",
 		"add rule inet artex_egress t20001 ip daddr @t20001_any4 accept",
 		"add rule inet artex_egress t20001 ip6 daddr @t20001_any6 accept",
-		"add rule inet artex_egress t20001 meta l4proto { tcp, udp } ip daddr . meta l4proto . th dport @t20001_port4 accept",
-		"add rule inet artex_egress t20001 meta l4proto { tcp, udp } ip6 daddr . meta l4proto . th dport @t20001_port6 accept",
+		"add rule inet artex_egress t20001 meta l4proto { tcp, udp } ip daddr . ip protocol . th dport @t20001_port4 accept",
+		"add rule inet artex_egress t20001 meta l4proto { tcp, udp } ip6 daddr . ip6 nexthdr . th dport @t20001_port6 accept",
 		"add rule inet artex_egress t20001 counter reject with icmpx admin-prohibited",
 		"add element inet artex_egress dispatch { 20001 : jump t20001 }",
 	}
@@ -394,7 +400,7 @@ func TestRenderRelays(t *testing.T) {
 		!strings.Contains(rs, "set relay_port4 {\n\t\ttype ipv4_addr . inet_service\n\t\telements = { 127.0.0.1 . 40000 }\n") {
 		t.Fatalf("Render lacks the relay sets:\n%s", rs)
 	}
-	if got := Expect(c, nil, 1); got.Sets["relay_own4"] != 1 || got.Sets["relay_port4"] != 1 || got.Sets["relay_own6"] != 0 || got.Chains["output"] != 7 || !got.CTMark {
+	if got := Expect(c, nil, 1); got.Sets["relay_own4"] != 1 || got.Sets["relay_port4"] != 1 || got.Sets["relay_own6"] != 0 || got.Chains["output"] != 6 || len(got.CTMarked) != 0 {
 		t.Fatalf("Expect: %+v", got)
 	}
 }
@@ -428,12 +434,11 @@ func TestRelayEnforcedInAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := chainBody(t, rs, "output")
-	if out[1] != "meta skuid { 20000-29999 } ct state new ct mark set meta skuid" ||
-		out[3] != "meta l4proto udp ip daddr . udp dport @relay_port4 counter drop" ||
-		out[5] != "meta l4proto udp ip6 daddr . udp dport @relay_port6 counter drop" {
+	if out[2] != "meta l4proto udp ip daddr . udp dport @relay_port4 counter drop" ||
+		out[4] != "meta l4proto udp ip6 daddr . udp dport @relay_port6 counter drop" {
 		t.Fatalf("audit output chain: %q", out)
 	}
-	if out[7] != "meta skuid { 20000-29999 } counter accept" {
+	if out[6] != "meta skuid { 20000-29999 } counter accept" {
 		t.Fatalf("audit must still accept the rest: %q", out)
 	}
 }

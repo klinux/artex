@@ -183,6 +183,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # ARTEX_TASK_ISOLATION is audit or on (needs cap_add NET_ADMIN, see
 # docker-compose.yml). Agents run it in vain: without NET_ADMIN every change
 # is refused (EPERM).
+# ping and fping ship with the file capability cap_net_raw=ep. Agent processes
+# run under no-new-privileges with NET_RAW out of their bounding set, where the
+# kernel refuses to execute such a file at all ("Operation not permitted", found
+# by the P4c real-tools matrix). Without it both use ICMP datagram sockets
+# (net.ipv4.ping_group_range), which need no privilege.
+RUN setcap -r /usr/bin/ping -r /usr/bin/fping \
+    && ! getcap /usr/bin/ping /usr/bin/fping | grep -q cap_
 # Python packages needed by agent-generated scripts
 RUN pip install --no-cache-dir --break-system-packages \
       requests==2.32.3 \

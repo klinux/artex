@@ -2,6 +2,7 @@ package egressfw
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -73,6 +74,7 @@ const listing = `{"nftables": [{"metainfo": {"version": "1.1.7", "json_schema_ve
 {"chain": {"family": "inet", "table": "artex_egress", "name": "policed"}},
 {"chain": {"family": "inet", "table": "artex_egress", "name": "output", "type": "filter", "hook": "output", "prio": 0, "policy": "accept"}},
 {"chain": {"family": "inet", "table": "other", "name": "output", "type": "filter", "hook": "output"}},
+{"rule": {"family": "inet", "table": "artex_egress", "chain": "t20001", "expr": [{"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": "new"}}, {"mangle": {"key": {"ct": {"key": "mark"}}, "value": 20001}}]}},
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "t20001"}},
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "t20001"}},
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "t20001"}},
@@ -88,7 +90,6 @@ const listing = `{"nftables": [{"metainfo": {"version": "1.1.7", "json_schema_ve
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "policed"}},
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "policed"}},
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "policed"}},
-{"rule": {"family": "inet", "table": "artex_egress", "chain": "output", "expr": [{"match": {"op": "==", "left": {"meta": {"key": "skuid"}}, "right": {"set": [{"range": [20000, 29999]}]}}}, {"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": "new"}}, {"mangle": {"key": {"ct": {"key": "mark"}}, "value": {"meta": {"key": "skuid"}}}}]}},
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "output"}},
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "output"}},
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "output"}},
@@ -138,7 +139,7 @@ func TestDiffReportsDrift(t *testing.T) {
 		"unexpected dispatch entry uid 20002":       func(s *State) { s.Dispatch[20002] = "t20001" },
 		"chain t20001 missing":                      func(s *State) { delete(s.Chains, "t20001") },
 		"dns_redirect present=true, expected false": func(s *State) { s.DNSRedirect = true },
-		"ct mark rule missing from chain output":    func(s *State) { s.CTMark = false },
+		"ct mark rule missing from chain t20001":    func(s *State) { delete(s.CTMarked, "t20001") },
 	}
 	for want0, mutate := range cases {
 		s := cloneState(base)
@@ -274,9 +275,10 @@ func TestExpectRuleCountsMatchRender(t *testing.T) {
 				t.Errorf("%s: chain %s renders %d rules, the watchdog expects %d", name, chain, got, n)
 			}
 		}
-		out := strings.Join(chainBody(t, rs, "output"), "\n")
-		if !strings.Contains(out, "ct mark set meta skuid") {
-			t.Errorf("%s: no ct mark rule in output", name)
+		for _, tk := range tasks {
+			if body := chainBody(t, rs, taskChain(tk.UID)); len(body) == 0 || body[0] != fmt.Sprintf("ct state new ct mark set %d", tk.UID) {
+				t.Errorf("%s: chain %s does not open with its ct mark: %q", name, taskChain(tk.UID), body)
+			}
 		}
 		if c.DNS.Mode == DNSRedirect && !strings.Contains(strings.Join(chainBody(t, rs, "policed"), "\n"), "@dns_rate") {
 			t.Errorf("%s: no rate limit in policed", name)

@@ -327,8 +327,8 @@ table inet artex_egress {
 	chain t20001 {
 		ip daddr @t20001_any4 accept
 		ip6 daddr @t20001_any6 accept
-		meta l4proto { tcp, udp } ip daddr . meta l4proto . th dport @t20001_port4 accept
-		meta l4proto { tcp, udp } ip6 daddr . meta l4proto . th dport @t20001_port6 accept
+		meta l4proto { tcp, udp } ip daddr . ip protocol . th dport @t20001_port4 accept
+		meta l4proto { tcp, udp } ip6 daddr . ip6 nexthdr . th dport @t20001_port6 accept
 		limit rate 10/second log prefix "artex-egress t20001 " level info
 		counter reject with icmpx admin-prohibited
 	}
@@ -341,7 +341,6 @@ table inet artex_egress {
 	}
 	chain output {
 		type filter hook output priority filter; policy accept;
-		meta skuid { 10001, 20000-29999 } ct state new ct mark set meta skuid
 		meta skuid { 10001, 20000-29999 } jump policed
 		meta skuid { 10001, 20000-29999 } counter reject with icmpx admin-prohibited
 	}
@@ -486,8 +485,9 @@ going. A **per-scope connection registry** in the server closes them.
 
 Direct flows (the agent's own sockets):
 
-- The output chain marks new policed flows: `ct state new ct mark set meta skuid`
-  (rendered by `egressfw` in P3). On revocation, after the set update:
+- Each task chain marks the new flows it judges: `ct state new ct mark set <uid>`
+  (rendered by `egressfw` in P3; a literal per chain: the image's nft 1.0.6
+  refuses `ct mark set meta skuid`). On revocation, after the set update:
   `conntrack -D --mark <uid> [-d <ip>]` (netlink in production) drops the entries
   and their NAT bindings, so no later rule can treat them as established; and the
   task's sockets to the revoked addresses are destroyed with `SOCK_DESTROY`
@@ -1321,12 +1321,30 @@ own sockets) to a revoked destination are ended, not only rejected from the
 next packet; at start-up every direct flow the configuration does not keep is
 ended before any agent process may start.
 
-- Mark. The output chain opens with `meta skuid <policed> ct state new ct
-  mark set meta skuid`, in every mode (a statement, not a verdict): every new
-  flow of a policed uid carries its uid as conntrack mark, whatever its
-  verdict. The watchdog covers it: `State.CTMark` is read from the listing (a
-  `mangle` of `ct mark` with `meta skuid` in `output`), `Expect` requires it,
-  `Diff` reports it missing, and the output rule count includes it.
+- Mark. Each task chain opens with `ct state new ct mark set <uid>`, in
+  every mode (a statement, not a verdict): every new flow the uid's chain
+  judges carries the uid as conntrack mark, whatever its verdict. (Until the
+  P4c matrix this was one rule `ct mark set meta skuid` at the head of
+  `output`, which the image's nft 1.0.6 refuses: see "nft 1.0.6
+  compatibility" below.) Flows
+  that `policed` accepts before the dispatch (local listeners, DNS) stay
+  unmarked; no teardown selects them. The watchdog covers it:
+  `State.CTMarked` lists the task chains whose listing holds a `mangle` of
+  `ct mark` with the chain's uid, `Expect` requires one per task chain,
+  `Diff` reports a missing one, and the task chain rule count includes it.
+- nft 1.0.6 compatibility (found by the P4c matrix, the first run of the
+  ruleset with the nft of the image, Debian bookworm's 1.0.6; the netns tests
+  run the host's nft 1.1.x, which accepts both forms). Two rules failed every
+  transaction in the image, so the firewall never installed and every uid
+  failed closed, in `audit` as in `on`: `ct mark set meta skuid` ("datatype
+  mismatch: expected packet mark, expression has type user ID"; now a literal
+  mark per task chain, above), and the port pin lookups `ip daddr . meta
+  l4proto . th dport @tN_port4` (the kernel refuses that interval
+  concatenation as nft 1.0.6 encodes it: "Operation not supported"; now
+  `ip daddr . ip protocol . th dport` and `ip6 daddr . ip6 nexthdr . th
+  dport`; an IPv6 packet with an extension header before TCP/UDP matches no
+  port entry and is refused). Every render (full, update, both DNS modes,
+  audit and on) applies with the image's nft.
 - Selection. A revocation (`egressfw.FlowFilter`) ends a flow when a removed
   allow entry covers its destination and none of the uid's current entries
   does (`Keep`): removing a narrower entry under a wider one that stays cuts
