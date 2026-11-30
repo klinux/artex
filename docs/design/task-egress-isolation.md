@@ -1154,6 +1154,101 @@ fine-grained triggers of 5.7.1.
   is not attached (residual of P2c-1); direct-flow teardown (conntrack,
   `SOCK_DESTROY`) is P3.
 
+P3a status (implemented; `server/egressfirewall*.go`, `egressfw/state.go`,
+compose files, Dockerfile). The per-uid firewall wired into the server; DNS
+stays as today and direct-flow teardown is a seam. `on` stays refused: the
+enforcing ruleset runs in tests only.
+
+- Install. `StartTaskFirewall` (after the layout and the self-test, before
+  `server.New` restores any task) renders the whole table in the container's
+  netns when the layout is per-task and the mode is `audit` or `on`: every
+  active uid not being released, with its pins; the policed ranges are the
+  task range and the untasked executor (10001, no chain: proxies and DNS
+  only). `audit` renders `Config.Audit` (log, count, accept); `on` enforces.
+  With the per-task layout and the flag `off`, a table left by an earlier
+  start is deleted.
+- Lifecycle. `EnsureTaskIdentity` (every admission path) installs the uid's
+  chain and sets (`RenderTaskUpdate`) before the uid's first process. The
+  release closes the network first: `beginScopeRelease` removes the chain
+  right after the uid is marked draining (best effort), and
+  `releaseDrainingUID` runs a `network` step (`RenderTaskRemove`, idempotent)
+  before the reap, also on a retry; if it fails the uid is still reaped and
+  then quarantined (`network: ...`).
+- Local listeners. The recording proxy, SOCKS5 and transparent listener (a
+  wildcard bind is listed as 127.0.0.1, plus ::1 for `[::]`; a non-loopback
+  bind is refused and logged), plus run-time ones: the CDP proxy registers its
+  port (`firewallLocalListener`, `RenderLocal`) before it hands out an
+  endpoint and removes it on close. Gap: the SOCKS5 UDP relay sockets (one
+  ephemeral loopback port per association) are not listed, so through the
+  firewall in `on` a SOCKS5 UDP association gets no datagrams through (fail
+  closed); listing them belongs with the P3d owner fix.
+- Sets (5.5, D3). From the scope's active pins, always the full list (never
+  a delta): `pinned_ips` on port 0 = whole host, port p = TCP and UDP p, a CIDR
+  pin an interval. Left out: name-only pins, every pin while the global egress
+  proxy is set (it chooses the address, and a direct connection would bypass
+  it), addresses an asset block rule matches (the pin's name or the address),
+  and addresses overlapping the deny set (one bad pin cannot refuse the whole
+  render); each is logged. Nothing is resolved again. Deny besides the
+  built-ins: the container's own addresses and their networks (the Docker
+  subnet) and the database host. A scope whose target gate is off still gets
+  pins only: direct destinations are never wider than its approvals (D4:
+  unlisted direct traffic rejected).
+- Updates. Hooks where the P2c triggers fire, each before the registry close
+  (5.7.1 ordering): pin approved (pin observer), pin revoked, task or
+  conversation rule changed or gate turned on (`recheckScopeFlows`), global
+  block rule changed (`recheckAllFlows`), global egress proxy changed. One
+  transaction per uid, only when its list changed; a removed or disabled
+  block rule (widening) waits for the periodic reconciliation (full render
+  every 5 min).
+- Generation and watchdog. Every transaction also writes a `generation` set
+  (type mark, read by no rule). Every 10 s (and right after a failed
+  transaction) the watchdog reads `nft -j list table` (`egressfw.Inspect`)
+  and compares it with what was applied (`Expect`/`Diff`: generation, output
+  hook, rule count per chain, element count per set, dispatch entries). Any
+  difference logs an ALERT and renders the table again from the database.
+- Fail closed (5.10). `on` only; `audit` logs and refuses nothing. Start-up
+  render fails: every agent process start is refused (the spawn check in
+  `TaskIdentity` and for the untasked executor) until a render succeeds.
+  Install fails: the scope's admission fails. Widening update fails: the old,
+  stricter set stays, the reconciliation retries. Narrowing update fails: the
+  uid's chain is removed (closed); if that fails too, the uid fails closed:
+  its proxied flows are revoked, its processes reaped, and no process of it
+  may start until a reconciliation succeeds. Watchdog re-render fails: every
+  policed uid fails closed the same way. Deviation: the task is not paused
+  automatically (it is stalled: every spawn refused); a successful
+  reconciliation lets it run again.
+- Capabilities (5.9). `cap_add: [NET_ADMIN]` on the artex service
+  (`docker-compose.yml`, `docker-compose.ghcr.yml`), `nftables` in the image.
+  Agents never hold it: setuid to a non-zero uid under no-new-privileges, and
+  the shim drops NET_ADMIN, NET_RAW and SYS_ADMIN from the bounding set; the
+  netns test checks both a plain task uid and a process started through the
+  real drop shim (CapBnd without them, `nft` refused with EPERM, table
+  unchanged).
+- Seams. P3b: `firewallOptions.DNSStub` renders the redirect mode once the
+  stub exists; until then DNS is accepted to the `/etc/resolv.conf` resolvers
+  on port 53, matched before NAT (Docker's 127.0.0.11 included). P3c:
+  `firewallOptions.Teardown` gets the removed destinations after every
+  narrowing update and release (conntrack by mark, `SOCK_DESTROY`); unset, a
+  revoked direct flow is rejected from its next outgoing packet. The
+  `ct mark` rule is not rendered yet.
+- Tests: `egressfw/state_test.go` (generation, `CheckAllow`, listing parse,
+  every kind of drift); `server/egressfirewall_test.go` (pin feed, install,
+  refresh only on change, approval/revocation, teardown seam, each failure
+  path, audit, watchdog re-apply and fail closed, local refresh, hooks);
+  `server/egressfirewall_wiring_test.go` (database: allocation installs the
+  chain, release removes it, the network step quarantines after the reap,
+  the retry completes, `on` refuses a scope whose chain cannot be installed,
+  pins approved and revoked reach the sets); netns
+  (`ARTEX_NETNS_TEST=1 ... -test.run '^TestFirewallNetns$'`): a task uid reaches
+  its pinned IP and the proxy (attributed), not an unpinned IP, another
+  loopback port or the CDP port until it is listed; another task and 10001
+  reach only the proxy; pin added and revoked; a kept destination sees no gap
+  across 40 updates; the release closes the uid; a table deleted or an output
+  chain flushed from outside is detected and rendered again; a re-render that
+  fails fails every policed uid closed and refuses spawns until restored;
+  audit logs and counts but accepts; a task uid (plain and through the shim)
+  cannot alter the table.
+
 Before `on` (checklist; `isolationEnforcementAvailable` stays false until
 every item is done):
 
@@ -1179,7 +1274,9 @@ every item is done):
   time: a dynamic `meta skuid` rule per relay port, installed before the
   `UDP ASSOCIATE` reply (P3a firewall), with a real send-then-close test.
 - [ ] P3 firewall (nft ruleset and DNS stub), so a process cannot bypass the
-  proxies.
+  proxies. P3a done (ruleset wired, sets fed by pins, watchdog, fail closed,
+  NET_ADMIN); left: the DNS stub (P3b), direct-flow teardown (P3c), the
+  SOCKS5 UDP relay ports in the local set.
 - [x] uid 10001 refused by the proxies in `on` (decided: no allowance).
 - [x] SOCKS5 UDP owner check enforced in `audit` too (decided: explicit
   exception, like the CDP owner check).
@@ -1294,7 +1391,7 @@ flag; with layout `shared` and flag `off` nothing changes.
 | P0 | This document and the `egressfw` prototype | done |
 | P1 | (P1c done: release lifecycle draining → stop-and-join → reap → IPC and file cleanup → released, quarantine with reason and retry, writable-mount sweeper, Norma output ownership. P1b done: per-scope identity for Bash, custom tools, stdio MCP, the shared browser and the file tools; per-task layout, idempotent migration, `revert-layout`, reap on release, self-test extension. P1a done: flag, `exec_layout` and transition rules, `exec_identities` allocator with epochs, sweep interface defaulting to "not clean", allocation at task admission/chat/conversation start, `Manager.TaskIdentity` for the spawn sites.) Identity and filesystem foundation: `exec_identities` with epochs and monotonic allocation, identity in ctx for bash/custom tools/MCP/browser/file tools, per-task layout and migration, home/tmp/spill/scripts, umask, archive restore; release: reap + verification, best-effort IPC/shm/tmp cleanup, start-up writable-mount sweep; `exec_layout` state, flag transitions and `revert-layout`; self-test extension; root tests. Slice: `SocketOwner` logging (audit only) to validate attribution early. | 12-15 days |
 | P2 | (P2b done: go-mitmproxy dial hook (D5), per-task gate on CONNECT/plain HTTP/SOCKS5 TCP+UDP/transparent with exact-address dials, tunnel retarget refusal, per-connection upstream pools, D7, D8, recon sources (D6) with audit log, SOCKS5 UDP datagram owner check; enforced only in `on`, still refused. P2a done: sock_diag `SocketOwner`, uid→scope from active identities, attribution of the recording proxy, SOCKS5 and transparent listeners, scope columns in the traffic store, audit log with gate dry run, CDP proxy owner check.) Proxy attribution and per-task gating: sock_diag `SocketOwner`, uid→scope registry, MITM addon + go-mitmproxy dial hook (D5), SOCKS5/transparent scope in ctx, CDP proxy owner check, platform 403 codes, D7/D8, recon-sources list (D6) with audit log; per-scope connection registry and teardown on every trigger, tests per path. | 9-11 days |
-| P3 | Firewall and DNS: `egressfw` wired behind the flag, start-up ordering and fail-closed checks, pin/scope feeder and reconciliation, own-address/DB deny, ct mark + conntrack flush + `SOCK_DESTROY` on revocation, DNS stub, `RenderLocal` for the CDP port, watchdog, compose `NET_ADMIN`, docs. | 7-9 days |
+| P3 | (P3a done: `egressfw` wired behind the flag, start-up install before any agent, pin feeder with per-uid atomic updates and reconciliation, own-address/subnet/DB deny, `RenderLocal` for the CDP port, generation watchdog, fail closed, compose `NET_ADMIN`.) Firewall and DNS: `egressfw` wired behind the flag, start-up ordering and fail-closed checks, pin/scope feeder and reconciliation, own-address/DB deny, ct mark + conntrack flush + `SOCK_DESTROY` on revocation, DNS stub, `RenderLocal` for the CDP port, watchdog, compose `NET_ADMIN`, docs. | 7-9 days |
 | P4 | Rollout: real-tools matrix in the image (CI with a lab target), skill/tool wrapper updates (explicit proxy flags), audit-mode release and calibration, rollback drill (shared→on→off→on, `revert-layout`), flip the default. | 5-6 days |
 | P5 (optional) | Redirect unlisted TCP to the transparent listener (D4), allow-by-DNS-answer (D3), google/nftables netlink backend, IPv6 for the transparent listener. | 5-8 days |
 
