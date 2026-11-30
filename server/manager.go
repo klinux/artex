@@ -477,10 +477,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg),
 		taskUserAgents: cfg.TaskUserAgents,
 	}
-	// Behind any proxy in the path (the recording proxy, the global egress proxy,
-	// or a custom tool's own proxy) the proxy chooses the address, so a target
-	// approval is name-only.
-	m.interceptor.SetUpstreamProxyCheck(func() bool { return m.ProxyAddr() != "" })
+	// Behind a proxy that chooses the address it connects to, a target
+	// approval is name-only (approvalsNameOnly).
+	m.interceptor.SetUpstreamProxyCheck(m.approvalsNameOnly)
 	m.interceptor.SetToolProxyCheck(m.toolUsesProxy)
 	// The platform's own endpoints need no target approval.
 	m.interceptor.SetDerivedExemptions(m.targetGateEndpoints)
@@ -935,6 +934,31 @@ func (m *Manager) ProxyAddr() string {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.globalProxy
+}
+
+// approvalsNameOnly reports whether a proxy in the path chooses the address a
+// target's traffic goes to, which makes a target approval name-only: the
+// approved addresses then reach no firewall set (D3) and match no address
+// check.
+//
+// With per-task isolation (audit or on, per-task layout) agents always use
+// the local recording proxy (D8), but it does not choose the address: it
+// dials the exact address the gate admitted (D5), and the firewall must hold
+// the approved addresses for the tools that connect directly (D3). Only the
+// global egress proxy, upstream of it, chooses the address then. Counting the
+// local proxy made every approval under isolation name-only, so no approved
+// address ever reached the firewall and every direct tool (nmap, nuclei
+// network templates, ssh, ping) was refused even against an approved target
+// (found by the P4c real-tools matrix). Without isolation the recording proxy
+// resolves names itself and still counts. A custom tool's own proxy is
+// checked per call (toolUsesProxy).
+func (m *Manager) approvalsNameOnly() bool {
+	if m.agentProxyForced() {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		return m.globalProxy != ""
+	}
+	return m.ProxyAddr() != ""
 }
 
 // agentProxyForced reports whether agents must use the local ARTEX proxy
