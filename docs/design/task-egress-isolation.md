@@ -1072,6 +1072,47 @@ core and the coarse triggers.
   separate-client request is not attached (it ends with the client
   connection, which is closed).
 
+P2c-2 status (implemented; `traffic/flows.go`, `traffic/gate.go`,
+`intercept/target_task.go`, `server/trafficgate.go` and the handlers). The
+fine-grained triggers of 5.7.1.
+
+- Provenance: the gate's `Admission.By` (`AdmittedBy`) reports what
+  admitted a connection: cover, destination, the exact approved addresses,
+  and the pin (id, version, key), the stored exemption (its key) or the
+  recon source (its id); `FlowInfo.Admits` keeps it. A keep-alive
+  re-admission that takes over an earlier handle's connections also takes
+  over its decisions (atomically under the registry lock), so a pooled
+  upstream connection stays matched by the decision it was dialled for.
+- Triggers, each after the change is stored (decisions in flight are
+  refused through the epochs; a revocation across scopes bumps a global
+  epoch):
+
+  | Event (hook) | Closes |
+  |---|---|
+  | pin revoked (`revokeTargetPin`, task and conversation) | flows of the scope admitted by the pin's key at its version or an earlier one |
+  | pin superseded (`Interceptor.Decide` -> pin observer) | flows of the scope admitted by an earlier version of the key to an address the new version lacks (an approval only adds addresses today: nothing closes in practice) |
+  | stored exemption removed (`targetGateSetExemptions`) | flows of every scope a stored exemption admitted that the list read after the change lacks |
+  | recon source removed (`targetGateRemoveReconSource`) | flows of every scope admitted by that recon source id |
+  | global asset block rule added, changed or enabled; task rule added, changed or enabled; task or conversation target gate turned on | re-check (`RecheckAll` / `RecheckScope`): each distinct decision of the affected scopes is decided again by the gate (`taskGate.Recheck` -> `intercept.RecheckTaskAdmission`: AdmitTaskConnection's decision on the admitted addresses, nothing resolved, logged or requested; without the registry lock) and every flow holding a refused one is closed, also one that adopted it meanwhile; no re-check possible: all closed |
+  | isolation turned off (`SetGate(nil)`) | everything: the gate is removed, every admission is invalidated first (no pending admission dials afterwards), then the connections are closed |
+
+- Tests: per trigger, end to end through SOCKS5 and the recording proxy
+  with the server's gate and the real API (`server/trafficflows_triggers_test.go`):
+  the covered active streams closed, the covered trickling requests dial
+  nothing, other pins/exemptions/recon sources/hosts and the other scope
+  untouched; registry-level tests for the re-check (in flight, adoption
+  during the re-check, fail closed), for the isolation-off order (between
+  the phases a pending admission refuses and nothing is closed yet), its
+  race with a dialling admission and a decision in flight; keep-alive reuse
+  (`traffic/flows_keepalive_test.go`).
+- Left: no runtime path turns isolation off today (the mode is fixed at
+  start-up; `SetGate(nil)` is the switch); a removed or disabled block rule
+  and a gate turned off only widen, so they re-check nothing; the approval
+  UI report of what was closed (not done); through the egress proxy, an
+  upstream connection the library dialled for a separate-client request
+  is not attached (residual of P2c-1); direct-flow teardown (conntrack,
+  `SOCK_DESTROY`) is P3.
+
 Before `on` (checklist; `isolationEnforcementAvailable` stays false until
 every item is done):
 
@@ -1080,7 +1121,8 @@ every item is done):
   exists from the gate's decision, so an admission that has not dialled yet
   (a trickled body, pacing, a client waiting out the revocation) cannot dial
   after the revocation. P2c-1 done (registry, pending admissions, scope
-  triggers); P2c-2 open (fine-grained triggers).
+  triggers); P2c-2 done (fine-grained triggers, re-check, isolation off,
+  keep-alive reuse). Direct flows: P3.
 - [ ] SOCKS5 UDP owner check without the `SO_REUSEADDR` ambiguity: enumerate
   every candidate socket bound to the datagram's source address and port
   and fail closed when there is more than one (or when their owners
