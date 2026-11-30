@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/execid"
 	"github.com/Autumn-27/artex/traffic"
 )
 
@@ -31,6 +32,40 @@ func TestProxyAddrCoversRecordingAndGlobal(t *testing.T) {
 	m.trafficOn = true
 	if got := m.ProxyAddr(); got == "" {
 		t.Fatal("recording proxy not returned by ProxyAddr")
+	}
+}
+
+// Under per-task isolation the forced local proxy dials the exact admitted
+// address (D5): approvals keep their addresses (D3) unless the global egress
+// proxy, upstream of it, chooses the address. Without isolation the recording
+// proxy still makes approvals name-only.
+func TestApprovalsNameOnly(t *testing.T) {
+	tr, err := traffic.Open(t.TempDir(), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	off := &Manager{traffic: tr, trafficOn: true}
+	if !off.approvalsNameOnly() {
+		t.Fatal("without isolation the recording proxy chooses the address: name-only")
+	}
+	off.trafficOn = false
+	if off.approvalsNameOnly() {
+		t.Fatal("no proxy in the path: approvals keep their addresses")
+	}
+	for _, mode := range []execid.Mode{execid.ModeAudit, execid.ModeOn} {
+		m := &Manager{traffic: tr, trafficOn: true, identities: &taskIdentities{
+			iso: TaskIsolation{Mode: mode, Layout: execid.LayoutPerTask}, layout: &taskLayout{}}}
+		if !m.agentProxyForced() || m.ProxyAddr() == "" {
+			t.Fatalf("%s: the local proxy must be forced", mode)
+		}
+		if m.approvalsNameOnly() {
+			t.Fatalf("%s: the forced local proxy dials the admitted address: approvals keep their addresses", mode)
+		}
+		m.globalProxy = "http://127.0.0.1:9"
+		if !m.approvalsNameOnly() {
+			t.Fatalf("%s: behind the global egress proxy approvals are name-only", mode)
+		}
 	}
 }
 

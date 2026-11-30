@@ -1229,7 +1229,10 @@ that point (the enforcing ruleset ran in tests only); accepted from P4a.
   a delta): `pinned_ips` on port 0 = whole host, port p = TCP and UDP p, a CIDR
   pin an interval. Left out: name-only pins, every pin while the global egress
   proxy is set (it chooses the address, and a direct connection would bypass
-  it), addresses an asset block rule matches (the pin's name, the address's
+  it; the local recording proxy, forced under isolation, does not make an
+  approval name-only: it dials the admitted address, D5. Until the P4c matrix
+  it did, so every approval under isolation was name-only and no approved
+  address reached the sets: `Manager.approvalsNameOnly`), addresses an asset block rule matches (the pin's name, the address's
   spelling, or any address of its range: `db.MatchAssetInterceptRulesPrefix`
   compares a cidr rule by overlap, an exact_ip rule by containment, a
   fuzzy_ip rule over the addresses of a range of at most 256, failing closed
