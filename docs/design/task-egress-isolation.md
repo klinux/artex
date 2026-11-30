@@ -1592,7 +1592,10 @@ for the recon tools (D8) and the audit procedure; the full gated matrix
   proxy variable set it adds the tool's own flag (`-proxy`, `-http-proxy`,
   `-x`, `--proxy`, `-c web.http_proxy=`) and `-duc` to the ProjectDiscovery
   tools, unless the command line already names that option; dalfox only in
-  scan mode, appended (clap). Without a proxy variable it changes nothing.
+  scan mode (`scan`, `url`, `file`, `pipe`, `sxss`, found past the global
+  options and `--config`'s value), in front of a `--` or at the end; other
+  subcommands and a bare target (that form takes no option) are left alone.
+  Without a proxy variable it changes nothing.
   sqlmap is not wrapped (it honours the variables). The wrapper is routing,
   not a boundary: under `on` the firewall rejects a direct connection
   whatever the tool does, so the wrapper turns a reject into a gated,

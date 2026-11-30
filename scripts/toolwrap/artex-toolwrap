@@ -83,24 +83,53 @@ bbot)
 	esac
 	;;
 dalfox)
-	# dalfox (clap) takes --proxy only in scan mode (no subcommand, or
-	# "scan"/"url"/"file"/"pipe"), and after its other arguments, so it is
-	# appended, unless a "--" would turn it into a target.
-	first=
-	dashdash=
+	# dalfox 3.x (clap) takes --proxy only in scan mode: the subcommand
+	# "scan" and the legacy modes "url", "file", "pipe" and "sxss". Every
+	# other subcommand (server, payload, mcp, completion, version, help) and
+	# anything not recognised is left alone, a bare target too: that form
+	# takes no option at all (`dalfox URL --timeout 2` is refused), so the
+	# agent has to write `dalfox url URL` to get the proxy. The subcommand is the first argument that is
+	# neither a global option nor the value of one: the global options of
+	# the pinned dalfox are --config FILE, --debug, --no-color, -S/--silence,
+	# -h/--help and -V/--version, and only --config takes a value.
+	sub=
+	skip=
 	for a in "$@"; do
+		if [ -n "$skip" ]; then
+			skip=
+			continue
+		fi
 		case $a in
-		--) dashdash=1 ;;
+		--config) skip=1 ;;
+		--) break ;;
 		-*) ;;
-		*) [ -z "$first" ] && first=$a ;;
+		*)
+			sub=$a
+			break
+			;;
 		esac
 	done
-	case $first in
-	server | payload | mcp | completion | help | "") exec "$real" "$@" ;;
+	case $sub in
+	scan | url | file | pipe | sxss) ;;
+	*) exec "$real" "$@" ;;
 	esac
-	if [ -z "$dashdash" ] && ! has --proxy -- "$@"; then
-		set -- "$@" --proxy "$proxy"
-	fi
+	has --proxy -- "$@" && exec "$real" "$@"
+	# Options go after the subcommand's other arguments, and before a "--"
+	# (after it --proxy would be a target): rotate the arguments once,
+	# inserting it in front of the first "--", or at the end.
+	n=$#
+	inserted=
+	while [ "$n" -gt 0 ]; do
+		a=$1
+		shift
+		if [ -z "$inserted" ] && [ "$a" = -- ]; then
+			set -- "$@" --proxy "$proxy"
+			inserted=1
+		fi
+		set -- "$@" "$a"
+		n=$((n - 1))
+	done
+	[ -n "$inserted" ] || set -- "$@" --proxy "$proxy"
 	;;
 esac
 

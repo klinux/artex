@@ -35,13 +35,32 @@ check "-x|$P|-u|http://t/FUZZ|-w|w|" ffuf -u http://t/FUZZ -w w
 check "-u|http://t/FUZZ|-x|http://o:1|" ffuf -u http://t/FUZZ -x http://o:1
 check "-c|web.http_proxy=$P|-t|example.com|-y|" bbot -t example.com -y
 check "-t|e|-c|web.http_proxy=http://o:1|" bbot -t e -c web.http_proxy=http://o:1
+# dalfox: --proxy only in scan mode, after the other arguments, before "--".
 check "url|http://t/?q=1|--proxy|$P|" dalfox url "http://t/?q=1"
-check "http://t/?q=1|-S|--proxy|$P|" dalfox "http://t/?q=1" -S
-check "payload|--enum-common|" dalfox payload --enum-common
-check "server|" dalfox server
-check "--version|" dalfox --version
+check "scan|http://t/|--proxy|$P|" dalfox scan http://t/
+check "file|urls.txt|--proxy|$P|" dalfox file urls.txt
+check "pipe|--proxy|$P|" dalfox pipe
+check "sxss|http://t/|--proxy|$P|" dalfox sxss http://t/
+check "http://t/?q=1|" dalfox "http://t/?q=1"
 check "url|t|--proxy|http://o:1|" dalfox url t --proxy http://o:1
-check "url|--|t|" dalfox url -- t
+check "url|--proxy|$P|--|t|" dalfox url -- t
+check "-S|scan|-b|x|--proxy|$P|--|http://t/|" dalfox -S scan -b x -- http://t/
+# Global options before the subcommand, with --config's value skipped.
+check "--config|/tmp/empty.yaml|server|--host|127.0.0.1|--port|19090|" dalfox --config /tmp/empty.yaml server --host 127.0.0.1 --port 19090
+check "--config|/tmp/c.toml|url|http://t/|--proxy|$P|" dalfox --config /tmp/c.toml url http://t/
+check "--config=/tmp/c.toml|--debug|scan|t|--proxy|$P|" dalfox --config=/tmp/c.toml --debug scan t
+check "--no-color|-S|url|t|--proxy|$P|" dalfox --no-color -S url t
+# Other subcommands, bare options and unknown words are left alone.
+check "payload|--json|" dalfox payload --json
+check "server|" dalfox server
+check "mcp|" dalfox mcp
+check "completion|bash|" dalfox completion bash
+check "version|" dalfox version
+check "help|scan|" dalfox help scan
+check "--version|" dalfox --version
+check "-h|" dalfox -h
+check "example.com|" dalfox example.com
+check "|" dalfox
 # Arguments with blanks survive untouched.
 check "-x|$P|-H|X-A: b c|" ffuf -H "X-A: b c"
 check "-u|a b|-x|$P|" ffuf -u "a b" -x "$P"
