@@ -66,13 +66,14 @@ import (
 //     applied generation is rendered again from the database; if that fails,
 //     every policed uid fails closed as above.
 //
-// Seams: DNS stays as today (the resolvers of /etc/resolv.conf, accepted on
-// port 53 before any NAT); firewallOptions.DNSStub switches to the redirect
-// mode once the stub exists (P3b). Direct flows to a revoked address are
-// rejected from the next packet; firewallOptions.Teardown (P3c: conntrack by
-// mark, SOCK_DESTROY) runs after every narrowing update, removal and
-// narrowing full render, in `on`; a teardown that still fails after its
-// retries fails the uid closed (a release: its network step fails).
+// Seams: DNS goes to the stub when firewallOptions.DNSStub is set (P3b,
+// taskdns.go), else to the resolvers of /etc/resolv.conf on port 53 before
+// any NAT (ARTEX_TASK_DNS=resolvers, or audit with no stub). Direct flows
+// to a revoked address are rejected from the next packet;
+// firewallOptions.Teardown (P3c: conntrack by mark, SOCK_DESTROY) runs
+// after every narrowing update, removal and narrowing full render, in
+// `on`; a teardown that still fails after its retries fails the uid closed
+// (a release: its network step fails).
 
 const (
 	firewallTable          = "artex_egress"
@@ -137,8 +138,14 @@ type firewallOptions struct {
 	// /etc/resolv.conf).
 	Resolvers []netip.AddrPort
 	// DNSStub, when valid, renders the redirect mode to the ARTEX DNS stub
-	// instead (P3b seam; nothing sets it yet).
-	DNSStub netip.AddrPort
+	// instead (P3b, server/taskdns.go): every port-53 packet of a policed
+	// uid is translated to it. DNSStub6 is the stub's IPv6 address; invalid,
+	// IPv6 port 53 is refused.
+	DNSStub  netip.AddrPort
+	DNSStub6 netip.AddrPort
+	// DNSReady, when set, reports whether the stub serves; in `on` no agent
+	// process starts while it does not (design 5.10).
+	DNSReady func() error
 	// Deny is added to egressfw.BuiltinDeny.
 	Deny     []netip.Prefix
 	Source   firewallSource
@@ -226,7 +233,7 @@ func (fw *taskFirewall) baseConfig() egressfw.Config {
 		DNS:       egressfw.DNS{Mode: egressfw.DNSResolvers, Resolvers: fw.o.Resolvers},
 	}
 	if fw.o.DNSStub.IsValid() {
-		c.DNS = egressfw.DNS{Mode: egressfw.DNSRedirect, Stub4: fw.o.DNSStub}
+		c.DNS = egressfw.DNS{Mode: egressfw.DNSRedirect, Stub4: fw.o.DNSStub, Stub6: fw.o.DNSStub6}
 	}
 	if fw.o.Locals != nil {
 		c.LocalTCP, c.LocalUDP = fw.o.Locals()
@@ -941,8 +948,8 @@ func sameAddrPorts(a, b []netip.AddrPort) bool {
 }
 
 // spawnAllowed reports whether a process of uid may start. Only `on`
-// refuses: the table is not installed or not as applied, or uid failed
-// closed.
+// refuses: the table is not installed or not as applied, uid failed
+// closed, or the DNS stub does not serve.
 func (fw *taskFirewall) spawnAllowed(uid uint32) error {
 	if fw == nil || !fw.o.Enforce {
 		return nil
@@ -954,6 +961,11 @@ func (fw *taskFirewall) spawnAllowed(uid uint32) error {
 	}
 	if why, bad := fw.failed[uid]; bad {
 		return fmt.Errorf("executor uid %d failed closed (%s): no process of it may start until the firewall is reconciled", uid, why)
+	}
+	if fw.o.DNSReady != nil {
+		if err := fw.o.DNSReady(); err != nil {
+			return fmt.Errorf("the DNS stub is not serving (%v): no agent process may start", err)
+		}
 	}
 	return nil
 }
