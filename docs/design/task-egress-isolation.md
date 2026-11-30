@@ -972,18 +972,59 @@ start-up still refuses.
   identity and policy, or is done by the server; there is no narrow
   allowance. uid 0 is not gated.
 - SOCKS5 UDP owner check: every datagram's source socket is looked up with
-  `egressfw.UDPSocketOwner` (`udp_diag`, exact lookup of the socket a
-  datagram relay -> client reaches; fail closed on any doubt) and must be
+  `egressfw.UDPSocketOwner` (`udp_diag`; since P3d a dump of every socket
+  on the source port; fail closed on any doubt) and must be
   owned by the uid of the association's control connection, before the
   source is pinned and for every later datagram, so a uid that binds the
   pinned port after the owner closed it is refused too. Refusals are
   reported as anomalies. Start-up probes `udp_diag`; without it every
   datagram is dropped. Enforced in `audit` as well: approved by the owner
   (PR #26) as an explicit exception, because it protects the ownership of
-  the association, like the CDP owner check. `SO_REUSEADDR` is not an
-  accepted residual but a blocker before `on` (checklist below): with a port
-  shared by sockets that all opted in, the exact lookup returns one socket
-  and does not prove which socket sent the datagram.
+  the association, like the CDP owner check. `SO_REUSEADDR` was not an
+  accepted residual but a blocker before `on`: with a port shared by sockets
+  that all opted in, an exact lookup returns one socket and does not prove
+  which socket sent the datagram. Closed by P3d (below).
+- P3d status (intermediate hardening — the pre-`on` item stays open, see
+  the checklist; `egressfw/sockowner.go`, `egressfw/sockowner_linux.go`).
+  Review of #29: the lookup sees the socket table when the datagram is
+  read, not the socket that sent it, so a second uid that shares the port,
+  sends and closes before the lookup is attributed to the owner; binding the
+  sender's uid at send time (a per-relay-port `meta skuid` rule in the P3a
+  firewall, installed before the `UDP ASSOCIATE` reply) closes it. A dump
+  carrying `NLM_F_DUMP_INTR` (the table changed during the walk) is refused,
+  since its answer set may be incomplete. `UDPSocketOwner` enumerates every
+  candidate socket instead of an exact lookup: a `udp_diag` dump
+  (`NLM_F_DUMP`) of the IPv4 and the IPv6 table with `id.idiag_sport` set,
+  which `udp_dump` filters in the kernel, so only the sockets of the source
+  port come back; the address is filtered locally (the inet_diag bytecode
+  would express "the address, the wildcard or the v4-mapped address" no
+  more simply). A candidate is bound to the source address or the wildcard
+  (`0.0.0.0`, `::` dual-stack, `::ffff:a.b.c.d`), connected or not; an
+  IPv6-only socket (`INET_DIAG_SKV6ONLY`) is none for an IPv4 source.
+  Decision, fail closed: no candidate, an orphan (no inode), an unknown
+  state, a candidate connected to a peer other than the relay, a dump
+  answer for another port, a truncated or malformed reply or a netlink
+  error refuse; candidates of more than one uid refuse
+  (`ErrAmbiguousSocket`); otherwise their one uid is returned and the relay
+  compares it with the association's owner. In effect a datagram passes
+  only when every socket that could have sent it belongs to the
+  association's uid (several sockets of the owner sharing a port pass).
+  No cache: a remembered allow would let a socket of another uid join the
+  port unseen, the very gap closed here; a lookup costs about 13 us (two
+  netlink round trips, `BenchmarkUDPSocketOwner`). Tests: unit tests of
+  the dump request, the dump decoding and the decision table; real root
+  tests in a user namespace with sockets of uids 20001 and 20002 bound to
+  one port at the same time (`SO_REUSEADDR`, `SO_REUSEPORT`, both; same
+  address, wildcard, dual-stack `[::]`): every datagram from that port is
+  refused and the owner alone passes again
+  (`TestUDPSocketOwnerSharedPortCrossUIDRoot`); `SO_REUSEPORT` alone is
+  refused by the kernel across uids (port-hijack protection), which the
+  test records; end to end through the SOCKS5 relay
+  (`TestSOCKS5UDPOwnerSharedPortRoot`). Residual: the lookup runs when the
+  datagram is read, so a socket of another uid that shares the port, sends
+  and is closed before the lookup is not seen; sharing needs the owner's
+  own socket to opt in (`SO_REUSEADDR`), and any overlap that is seen
+  refuses.
 - Route immutability (`traffic/gate.go`): the global egress proxy is a route
   generation (`egressRoute`, bumped by `SetUpstreamProxy` only when the value
   changes); each admission carries the route it was decided for (direct, or
@@ -1128,7 +1169,15 @@ every item is done):
   every candidate socket bound to the datagram's source address and port
   and fail closed when there is more than one (or when their owners
   differ), with a real test of simultaneous sockets of two uids sharing a
-  port (`SO_REUSEADDR`/`SO_REUSEPORT`, as root in a user namespace).
+  port (`SO_REUSEADDR`/`SO_REUSEPORT`, as root in a user namespace). P3d
+  (intermediate hardening): simultaneous overlap is refused whenever the
+  candidates are of more than one uid (see "P3d status"). **Still open:** the
+  lookup runs after the datagram is read and sees the socket table at that
+  moment, not the socket that sent the packet. A second uid that shares the
+  port, sends and closes before the lookup is attributed to the legitimate
+  owner (review of #29). To close the item, bind the sender's uid at send
+  time: a dynamic `meta skuid` rule per relay port, installed before the
+  `UDP ASSOCIATE` reply (P3a firewall), with a real send-then-close test.
 - [ ] P3 firewall (nft ruleset and DNS stub), so a process cannot bypass the
   proxies.
 - [x] uid 10001 refused by the proxies in `on` (decided: no allowance).

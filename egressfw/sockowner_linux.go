@@ -31,42 +31,71 @@ func socketOwner(src, dst netip.AddrPort) (uint32, error) {
 	return ownerFromAnswers(answers, src, dst)
 }
 
-// udpSocketOwner asks for the UDP socket a datagram relay -> client reaches.
+// udpSocketOwner dumps the UDP sockets bound to the client's port, of both
+// families for an IPv4 client (dual-stack sockets), and applies the
+// decision of UDPSocketOwner to them. No cache: an allow remembered for a
+// source would let a socket of another uid that joins the port meanwhile
+// pass unseen, which is the ambiguity this lookup exists to close; the dump
+// costs two netlink round trips (BenchmarkUDPSocketOwner).
 func udpSocketOwner(client, relay netip.AddrPort) (uint32, error) {
-	answers, err := diagLookup(relay, client, ipprotoUDP)
+	client = netip.AddrPortFrom(client.Addr().Unmap(), client.Port())
+	if !client.IsValid() || client.Port() == 0 || client.Addr().Zone() != "" {
+		return 0, fmt.Errorf("invalid UDP source %s", client)
+	}
+	families := []uint8{afInet6}
+	if client.Addr().Is4() {
+		families = []uint8{afInet, afInet6}
+	}
+	fd, err := openDiagSocket()
 	if err != nil {
 		return 0, err
+	}
+	defer unix.Close(fd)
+	var answers []diagAnswer
+	for _, family := range families {
+		seq := diagSeq.Add(1)
+		req, err := encodeUDPDumpRequest(family, client.Port(), seq)
+		if err != nil {
+			return 0, err
+		}
+		got, err := diagExchange(fd, req, seq, true)
+		if err != nil {
+			return 0, err
+		}
+		answers = append(answers, got...)
 	}
 	return udpOwnerFromAnswers(answers, client, relay)
 }
 
-// diagLookup sends one exact sock_diag request and collects its answers.
-func diagLookup(src, dst netip.AddrPort, proto uint8) ([]diagAnswer, error) {
-	seq := diagSeq.Add(1)
-	req, err := encodeDiagRequestProto(src, dst, seq, proto)
-	if err != nil {
-		return nil, err
-	}
+// openDiagSocket opens a NETLINK_SOCK_DIAG socket with the receive timeout.
+func openDiagSocket() (int, error) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_SOCK_DIAG)
 	if err != nil {
-		return nil, fmt.Errorf("sock_diag socket: %w", err)
+		return -1, fmt.Errorf("sock_diag socket: %w", err)
 	}
-	defer unix.Close(fd)
 	tv := unix.NsecToTimeval(diagTimeout.Nanoseconds())
 	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
-		return nil, fmt.Errorf("sock_diag timeout: %w", err)
+		unix.Close(fd)
+		return -1, fmt.Errorf("sock_diag timeout: %w", err)
 	}
 	if err := unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
-		return nil, fmt.Errorf("sock_diag bind: %w", err)
+		unix.Close(fd)
+		return -1, fmt.Errorf("sock_diag bind: %w", err)
 	}
-	kernel := &unix.SockaddrNetlink{Family: unix.AF_NETLINK}
-	if err := unix.Sendto(fd, req, 0, kernel); err != nil {
+	return fd, nil
+}
+
+// diagExchange sends one request on fd and collects its answers: up to the
+// first answer of an exact lookup, or up to NLMSG_DONE of a dump. A
+// truncated read is an error (a dump answer lost is a candidate unseen).
+func diagExchange(fd int, req []byte, seq uint32, dump bool) ([]diagAnswer, error) {
+	if err := unix.Sendto(fd, req, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
 		return nil, fmt.Errorf("sock_diag send: %w", err)
 	}
-	buf := make([]byte, 8192)
+	buf := make([]byte, 32768)
 	var answers []diagAnswer
 	for {
-		n, from, err := unix.Recvfrom(fd, buf, 0)
+		n, _, flags, from, err := unix.Recvmsg(fd, buf, nil, 0)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
 				continue
@@ -77,16 +106,39 @@ func diagLookup(src, dst netip.AddrPort, proto uint8) ([]diagAnswer, error) {
 		if nl, ok := from.(*unix.SockaddrNetlink); !ok || nl.Pid != 0 {
 			continue
 		}
-		got, done, err := decodeDiagReply(buf[:n], seq)
+		if flags&unix.MSG_TRUNC != 0 {
+			return nil, errors.New("sock_diag: truncated reply")
+		}
+		var got []diagAnswer
+		var done bool
+		if dump {
+			got, done, err = decodeDiagMessages(buf[:n], seq)
+		} else {
+			got, done, err = decodeDiagReply(buf[:n], seq)
+		}
 		if err != nil {
 			return nil, err
 		}
 		answers = append(answers, got...)
 		if done {
-			break
+			return answers, nil
 		}
 	}
-	return answers, nil
+}
+
+// diagLookup sends one exact sock_diag request and collects its answers.
+func diagLookup(src, dst netip.AddrPort, proto uint8) ([]diagAnswer, error) {
+	seq := diagSeq.Add(1)
+	req, err := encodeDiagRequestProto(src, dst, seq, proto)
+	if err != nil {
+		return nil, err
+	}
+	fd, err := openDiagSocket()
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(fd)
+	return diagExchange(fd, req, seq, false)
 }
 
 func probeSocketOwner() error {

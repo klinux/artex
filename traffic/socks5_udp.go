@@ -469,7 +469,10 @@ type UDPOwnerAttributor interface {
 // socket of the association's owner. It fails closed: no UDP owner lookup,
 // an owner that could not be established for the control connection, or a
 // failed lookup refuse the datagram. A refused datagram is reported to the
-// attributor as an anomaly.
+// attributor as an anomaly. A source port shared by sockets of several uids
+// (SO_REUSEADDR) is a failed lookup (egressfw.ErrAmbiguousSocket), so a
+// datagram passes only when every socket that could have sent it belongs to
+// the association's owner.
 func (s *socks5Server) datagramOwnerMatches(from *net.UDPAddr, relay *net.UDPAddr, attr Attribution) bool {
 	reject := func(a Attribution) bool {
 		a.Reason = "UDP datagram not sent by the association's owner (uid " + strconv.FormatUint(uint64(attr.UID), 10) + "): " + a.Reason
