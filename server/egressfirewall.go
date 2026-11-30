@@ -68,7 +68,7 @@ import (
 //
 // Seams: DNS goes to the stub when firewallOptions.DNSStub is set (P3b,
 // taskdns.go), else to the resolvers of /etc/resolv.conf on port 53 before
-// any NAT (ARTEX_TASK_DNS=resolvers, or audit with no stub). Direct flows
+// any NAT (audit, or ARTEX_TASK_DNS=resolvers). Direct flows
 // to a revoked address are rejected from the next packet;
 // firewallOptions.Teardown (P3c: conntrack by mark, SOCK_DESTROY) runs
 // after every narrowing update, removal and narrowing full render, in
@@ -143,6 +143,10 @@ type firewallOptions struct {
 	// IPv6 port 53 is refused.
 	DNSStub  netip.AddrPort
 	DNSStub6 netip.AddrPort
+	// DNSRate and DNSBurst are the kernel's per-uid cap on packets to the
+	// stub (egressfw.DNS.Rate, .Burst; 0: the defaults, 500/s burst 1000).
+	DNSRate  uint32
+	DNSBurst uint32
 	// DNSReady, when set, reports whether the stub serves; in `on` no agent
 	// process starts while it does not (design 5.10).
 	DNSReady func() error
@@ -233,7 +237,8 @@ func (fw *taskFirewall) baseConfig() egressfw.Config {
 		DNS:       egressfw.DNS{Mode: egressfw.DNSResolvers, Resolvers: fw.o.Resolvers},
 	}
 	if fw.o.DNSStub.IsValid() {
-		c.DNS = egressfw.DNS{Mode: egressfw.DNSRedirect, Stub4: fw.o.DNSStub, Stub6: fw.o.DNSStub6}
+		c.DNS = egressfw.DNS{Mode: egressfw.DNSRedirect, Stub4: fw.o.DNSStub, Stub6: fw.o.DNSStub6,
+			Rate: fw.o.DNSRate, Burst: fw.o.DNSBurst}
 	}
 	if fw.o.Locals != nil {
 		c.LocalTCP, c.LocalUDP = fw.o.Locals()

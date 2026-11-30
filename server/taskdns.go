@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,40 +17,78 @@ import (
 )
 
 // The DNS stub of the task uids (design 5.6, P3b). With per-task isolation
-// in audit or on, StartTaskFirewall starts it before the table and renders
-// the redirect mode: every port-53 packet of a policed uid (UDP and TCP, any
-// resolver, Docker's 127.0.0.11 included) is translated to it.
+// on, StartTaskFirewall starts it before the table and renders the redirect
+// mode: every port-53 packet of a policed uid (UDP and TCP, any resolver,
+// Docker's 127.0.0.11 included) is translated to it, after the kernel's
+// per-uid rate limit.
 //
-// ARTEX_TASK_DNS selects the mode: "stub" (default) or "resolvers" (today's
-// behaviour: the resolvers of /etc/resolv.conf accepted on port 53, no
-// redirect; a tool with its own resolver list then gets no DNS).
+// audit always renders the resolvers mode (owner decision, review of #33):
+// audit confines nothing, so it must not change the effective resolver,
+// refuse queries or rate-limit them. The stub is not started.
 //
-// Fail closed (5.10). The stub cannot start (its port is busy):
-//   - on: the redirect is rendered anyway, so DNS fails (no packet reaches a
-//     resolver), every agent process start is refused (DNSReady), and the
-//     start is retried every taskDNSRetry; it then serves IPv4 only (IPv6
-//     port 53 stays refused, the ruleset was rendered without it);
-//   - audit: logged, and the resolvers mode is used (audit confines nothing,
-//     so it must not break DNS either).
+// ARTEX_TASK_DNS selects the mode in on: "stub" (default) or "resolvers"
+// (the P3a behaviour: the resolvers of /etc/resolv.conf accepted on port 53,
+// no redirect; a tool with its own resolver list then gets no DNS).
+// ARTEX_TASK_DNS_PORT is the stub's loopback port (default 15353, on
+// 127.0.0.1 and ::1); it need not be privileged: the port is held, see
+// below.
 //
-// A listener that stops serving later is reported by DNSReady (on: process
-// starts refused; DNS of the running ones fails). The stub keeps its sockets
-// for the life of the server: a task uid cannot bind the port while it runs.
+// The port is never free while the server lives. The server binds the
+// stub's UDP and TCP sockets once (the guardian, independent of the serving
+// loop) and serves duplicates of them through a dnsstub.Stub. When the Stub
+// stops (a listener dies), the guardian keeps the port bound, so no task
+// process can take it and receive the other tasks' queries, and the
+// supervisor starts a new Stub on new duplicates (every taskDNSCheck).
+// Meanwhile DNSReady reports the failure: in on no agent process starts,
+// and DNS of the running ones queues or fails (nothing reaches a resolver).
+//
+// The guardian cannot be bound at start (the port is busy; the log names
+// the uid holding it): the redirect is rendered anyway, so DNS fails, every
+// agent process start is refused, and binding is retried; once bound the
+// stub serves IPv4 only (the ruleset was rendered without the IPv6 stub, so
+// IPv6 port 53 stays refused).
 
-const envTaskDNS = "ARTEX_TASK_DNS"
+const (
+	envTaskDNS      = "ARTEX_TASK_DNS"
+	envTaskDNSPort  = "ARTEX_TASK_DNS_PORT"
+	defaultDNSPort  = 15353
+	taskDNSCheckDef = time.Second
+)
 
 // Variables for the tests.
 var (
-	taskDNSListen4 = netip.MustParseAddrPort("127.0.0.1:5353")
-	taskDNSListen6 = netip.MustParseAddrPort("[::1]:5353")
-	taskDNSRetry   = 10 * time.Second
+	taskDNSLoopback4 = netip.MustParseAddr("127.0.0.1")
+	taskDNSLoopback6 = netip.MustParseAddr("::1")
+	taskDNSCheck     = taskDNSCheckDef
+	taskDNSLogf      = log.Printf
 )
 
-// taskDNS holds the running stub.
+// taskDNSPort reads ARTEX_TASK_DNS_PORT.
+func taskDNSPort() uint16 {
+	v := strings.TrimSpace(os.Getenv(envTaskDNSPort))
+	if v == "" {
+		return defaultDNSPort
+	}
+	n, err := strconv.ParseUint(v, 10, 16)
+	if err != nil || n == 0 {
+		log.Printf("[isolation/dns] %s=%q is not a port: using %d", envTaskDNSPort, v, defaultDNSPort)
+		return defaultDNSPort
+	}
+	return uint16(n)
+}
+
+// taskDNS supervises the stub: the guardian sockets and the current Stub.
 type taskDNS struct {
-	mu   sync.Mutex
-	stub *dnsstub.Stub
-	err  error // why it does not run
+	resolvers []netip.AddrPort
+	listen4   netip.AddrPort
+	every     time.Duration                    // supervisor period (taskDNSCheck at start)
+	logf      func(format string, args ...any) // taskDNSLogf at start
+
+	mu     sync.Mutex
+	guard4 *dnsstub.Sockets
+	guard6 *dnsstub.Sockets
+	stub   *dnsstub.Stub
+	err    error // why it does not serve
 }
 
 func (d *taskDNS) ready() error {
@@ -64,80 +103,134 @@ func (d *taskDNS) ready() error {
 	return d.stub.Healthy()
 }
 
-func (d *taskDNS) set(s *dnsstub.Stub, err error) {
+// current returns the serving Stub (tests).
+func (d *taskDNS) current() *dnsstub.Stub {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.stub, d.err = s, err
+	return d.stub
 }
 
-// startTaskDNS starts the stub and sets the DNS fields of o.
-func startTaskDNS(ctx context.Context, o *firewallOptions) {
+// startTaskDNS starts the stub and sets the DNS fields of o. It returns
+// the supervisor, nil when no stub runs (audit, resolvers mode).
+func startTaskDNS(ctx context.Context, o *firewallOptions) *taskDNS {
+	if !o.Enforce {
+		log.Printf("[isolation/dns] audit: DNS stays on the resolvers %v (no redirect, no stub): audit changes no traffic", o.Resolvers)
+		return nil
+	}
 	switch v := strings.TrimSpace(os.Getenv(envTaskDNS)); v {
 	case "", "stub":
 	case "resolvers":
 		log.Printf("[isolation/dns] %s=resolvers: port 53 to %v accepted, no stub (tools with their own resolvers get no DNS)", envTaskDNS, o.Resolvers)
-		return
+		return nil
 	default:
 		log.Printf("[isolation/dns] %s=%q is not stub or resolvers: using the stub", envTaskDNS, v)
 	}
-	d := &taskDNS{}
-	cfg := taskDNSConfig(o.Resolvers, taskDNSListen6)
-	s, err := dnsstub.Start(cfg)
-	if err == nil {
-		d.set(s, nil)
-		o.DNSStub, o.DNSStub6, o.DNSReady = s.Addr4(), s.Addr6(), d.ready
-		on := s.Addr4().String()
-		if s.Addr6().IsValid() {
-			on += " and " + s.Addr6().String()
-		} else {
-			on += " (no IPv6: IPv6 port 53 is refused)"
-		}
-		log.Printf("[isolation/dns] stub on %s, forwarding to %v: every port-53 packet of the task uids goes to it", on, o.Resolvers)
-		go func() { <-ctx.Done(); _ = s.Close() }()
-		return
+	port := taskDNSPort()
+	d := &taskDNS{resolvers: o.Resolvers, listen4: netip.AddrPortFrom(taskDNSLoopback4, port),
+		every: taskDNSCheck, logf: taskDNSLogf}
+	g4, err := dnsstub.Bind(d.listen4)
+	if err != nil {
+		err = fmt.Errorf("%w%s", err, portHolder(d.listen4))
+		log.Printf("[isolation/dns] ALERT: %v; DNS of the task uids fails and no agent process may start until the stub runs (retried every %s)", err, taskDNSCheck)
+		d.err = err
+		o.DNSStub, o.DNSReady = d.listen4, d.ready
+		go d.supervise(ctx)
+		return d
 	}
-	err = fmt.Errorf("%w%s", err, portHolder(taskDNSListen4))
-	if !o.Enforce {
-		log.Printf("[isolation/dns] audit: %v; the resolvers mode is used instead (nothing is confined in audit)", err)
-		return
+	d.guard4 = g4
+	if g6, err := dnsstub.Bind(netip.AddrPortFrom(taskDNSLoopback6, port)); err == nil {
+		d.guard6 = g6
+	} else {
+		log.Printf("[isolation/dns] %v: IPv6 port 53 is refused to the tasks", err)
 	}
-	log.Printf("[isolation/dns] ALERT: %v; DNS of the task uids fails and no agent process may start until the stub runs (retried every %s)", err, taskDNSRetry)
-	d.set(nil, err)
-	o.DNSStub, o.DNSReady = taskDNSListen4, d.ready
-	go d.retry(ctx, taskDNSConfig(o.Resolvers, netip.AddrPort{}))
+	d.check()
+	o.DNSStub, o.DNSReady = g4.Addr, d.ready
+	if d.guard6 != nil {
+		o.DNSStub6 = d.guard6.Addr
+	}
+	on := o.DNSStub.String()
+	if o.DNSStub6.IsValid() {
+		on += " and " + o.DNSStub6.String()
+	}
+	log.Printf("[isolation/dns] stub on %s, forwarding to %v: every port-53 packet of the task uids goes to it", on, o.Resolvers)
+	go d.supervise(ctx)
+	return d
 }
 
-// retry starts the stub (IPv4 only) until it runs.
-func (d *taskDNS) retry(ctx context.Context, cfg dnsstub.Config) {
-	t := time.NewTicker(taskDNSRetry)
+// supervise restarts the stub (and binds the guardian) until ctx ends.
+func (d *taskDNS) supervise(ctx context.Context) {
+	t := time.NewTicker(d.every)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			d.mu.Lock()
+			_ = d.stub.Close()
+			_ = d.guard4.Close()
+			_ = d.guard6.Close()
+			d.mu.Unlock()
 			return
 		case <-t.C:
+			d.check()
 		}
-		s, err := dnsstub.Start(cfg)
-		if err != nil {
-			d.set(nil, fmt.Errorf("%w%s", err, portHolder(cfg.Listen4)))
-			continue
-		}
-		d.set(s, nil)
-		log.Printf("[isolation/dns] stub on %s (IPv4 only until the next start): agent processes may start", s.Addr4())
-		<-ctx.Done()
-		_ = s.Close()
-		return
 	}
 }
 
-func taskDNSConfig(resolvers []netip.AddrPort, listen6 netip.AddrPort) dnsstub.Config {
-	return dnsstub.Config{
-		Listen4:   taskDNSListen4,
-		Listen6:   listen6,
-		Upstreams: resolvers,
-		Owner:     egressfw.SourceOwner,
-		Logf:      log.Printf,
+// check is one supervisor pass: bind the guardian if it is missing, and
+// start a Stub on duplicates of it if none serves.
+func (d *taskDNS) check() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.guard4 == nil {
+		g, err := dnsstub.Bind(d.listen4)
+		if err != nil {
+			d.err = fmt.Errorf("%w%s", err, portHolder(d.listen4))
+			return
+		}
+		d.guard4 = g // IPv4 only: the ruleset was rendered without IPv6
 	}
+	if d.stub != nil {
+		err := d.stub.Healthy()
+		if err == nil {
+			return
+		}
+		d.logf("[isolation/dns] ALERT: the stub stopped (%v): restarting it on the held port", err)
+		_ = d.stub.Close()
+		d.stub = nil
+	}
+	s, err := d.startLocked()
+	if err != nil {
+		d.err = err
+		d.logf("[isolation/dns] restart the stub: %v", err)
+		return
+	}
+	d.stub, d.err = s, nil
+}
+
+func (d *taskDNS) startLocked() (*dnsstub.Stub, error) {
+	k4, err := d.guard4.Dup()
+	if err != nil {
+		return nil, err
+	}
+	var k6 *dnsstub.Sockets
+	if d.guard6 != nil {
+		if k6, err = d.guard6.Dup(); err != nil {
+			_ = k4.Close()
+			return nil, err
+		}
+	}
+	s, err := dnsstub.Start(dnsstub.Config{
+		Sockets4:  k4,
+		Sockets6:  k6,
+		Upstreams: d.resolvers,
+		Owner:     egressfw.SourceOwner,
+		Logf:      d.logf,
+	})
+	if err != nil {
+		_ = k4.Close()
+		_ = k6.Close()
+	}
+	return s, err
 }
 
 // portHolder names the uid holding the stub's UDP port, if any: a task
