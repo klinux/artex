@@ -35,19 +35,36 @@ func SocketOwner(peer, dst netip.AddrPort) (uint32, error) {
 	return socketOwner(peer, dst)
 }
 
+// ErrAmbiguousSocket is returned by UDPSocketOwner when sockets of more than
+// one uid could have sent the datagram: its source port is shared
+// (SO_REUSEADDR, SO_REUSEPORT, or a wildcard and a specific bind), and the
+// kernel cannot tell which of the sockets sent it.
+var ErrAmbiguousSocket = errors.New("several sockets of different owners share the source port")
+
 // UDPSocketOwner returns the owner uid of the UDP socket that sent a
 // datagram from client (the datagram's source address) to relay (a local UDP
-// socket of the caller). The kernel is asked which socket a datagram from
-// relay to client would be delivered to: the sender's socket, connected or
-// not (udp_diag, an exact lookup like SocketOwner's). It fails closed in the
-// same way: an answer whose local port is not the client's, or whose local
-// address is neither the client's nor the wildcard, whose peer is neither
-// the relay nor unset, an orphan, or several answers are errors.
+// socket of the caller).
 //
-// A UDP port can be shared with SO_REUSEADDR by sockets that all set it; the
-// kernel then names one of them. The SOCKS5 relay pins the source address of
-// an association, so a socket that joins a shared port of another uid is
-// only possible when the other socket opted into sharing it.
+// It enumerates every candidate socket: a udp_diag dump (NLM_F_DUMP), which
+// the kernel filters by the source port, of the IPv4 and the IPv6 table (an
+// IPv4 source can also be a dual-stack IPv6 socket, bound to :: or to the
+// v4-mapped address), kept when the socket's local address is the client's
+// or the wildcard; an IPv6-only socket is no candidate for an IPv4 source.
+// Connected and unconnected sockets are candidates alike.
+//
+// Decision (fail closed, P3d): no candidate is ErrNoSocket; a candidate that
+// is an orphan (no inode), in an unknown state, or connected to a peer other
+// than the relay is an error; candidates of more than one uid are
+// ErrAmbiguousSocket. Otherwise every candidate has the same uid, which is
+// returned: one socket, or several sockets of one owner sharing the port.
+// The caller compares it with the association's uid, so a datagram passes
+// only when every socket that could have sent it belongs to the
+// association's owner. A dump answer for another port, any netlink error and
+// a malformed reply are errors as well.
+//
+// The answer is taken when the datagram is read, not when it was sent: a
+// socket that sent from a shared port and was closed before the lookup is
+// not seen (see the P3d note in docs/design/task-egress-isolation.md).
 func UDPSocketOwner(client, relay netip.AddrPort) (uint32, error) {
 	return udpSocketOwner(client, relay)
 }
@@ -69,6 +86,8 @@ const (
 	nlmsgError        = 0x2
 	nlmsgDone         = 0x3
 	nlmFRequest       = 0x1
+	nlmFDump          = 0x300 // NLM_F_ROOT | NLM_F_MATCH
+	inetDiagSKV6Only  = 11    // INET_DIAG_SKV6ONLY
 	sockDiagByFamily  = 20
 	inetDiagReqV2Len  = 56
 	inetDiagMsgLen    = 72
@@ -141,6 +160,38 @@ func encodeDiagRequestProto(src, dst netip.AddrPort, seq uint32, proto uint8) ([
 	return b, nil
 }
 
+// encodeUDPDumpRequest builds the netlink message dumping the UDP sockets of
+// family whose local port is port. udp_dump skips every socket whose local
+// port differs from id.idiag_sport when it is not zero (and the same for
+// id.idiag_dport, left zero: any peer), so the kernel returns only the
+// sockets bound to that port; their addresses are filtered by the caller
+// (udpOwnerFromAnswers). An address filter in the kernel would need the
+// inet_diag bytecode (INET_DIAG_REQ_BYTECODE), whose bound-address
+// conditions do not express "the address or the wildcard, or the v4-mapped
+// address" any simpler; the few sockets of one port are cheap to filter here.
+func encodeUDPDumpRequest(family uint8, port uint16, seq uint32) ([]byte, error) {
+	if family != afInet && family != afInet6 {
+		return nil, fmt.Errorf("address family %d", family)
+	}
+	if port == 0 {
+		return nil, errors.New("UDP dump of port 0")
+	}
+	ne := binary.NativeEndian
+	b := make([]byte, diagRequestLength)
+	ne.PutUint32(b[0:], diagRequestLength)
+	ne.PutUint16(b[4:], sockDiagByFamily)
+	ne.PutUint16(b[6:], nlmFRequest|nlmFDump)
+	ne.PutUint32(b[8:], seq)
+	r := b[nlmsgHdrLen:]
+	r[0] = family
+	r[1] = ipprotoUDP
+	ne.PutUint32(r[4:], ^uint32(0)) // idiag_states: every state
+	binary.BigEndian.PutUint16(r[8:], port)
+	ne.PutUint32(r[48:], inetDiagNoCookie)
+	ne.PutUint32(r[52:], inetDiagNoCookie)
+	return b, nil
+}
+
 // putSockID writes the address part of struct inet_diag_sockid (36 bytes:
 // sport, dport in network order, then src and dst as 16 bytes each); the
 // interface and cookie that follow are written by the caller.
@@ -180,13 +231,27 @@ type diagAnswer struct {
 	dst    netip.AddrPort
 	uid    uint32
 	inode  uint32
+	// v6only is INET_DIAG_SKV6ONLY, which the kernel attaches to every
+	// AF_INET6 answer: an IPv6-only socket cannot send IPv4.
+	v6only bool
 }
 
 // decodeDiagReply reads the netlink messages of one reply to the request
 // numbered seq. It returns the socket answers; a NLMSG_ERROR with ENOENT is
 // ErrNoSocket, any other error code is returned as such. Messages of another
-// sequence number are skipped (a stale reply).
+// sequence number are skipped (a stale reply). An exact lookup is done with
+// its first answer.
 func decodeDiagReply(buf []byte, seq uint32) (answers []diagAnswer, done bool, err error) {
+	answers, done, err = decodeDiagMessages(buf, seq)
+	if err != nil || done {
+		return answers, done, err
+	}
+	return answers, len(answers) > 0, nil
+}
+
+// decodeDiagMessages is decodeDiagReply for a dump: done is set only by
+// NLMSG_DONE or NLMSG_ERROR, as a dump spans several reads.
+func decodeDiagMessages(buf []byte, seq uint32) (answers []diagAnswer, done bool, err error) {
 	ne := binary.NativeEndian
 	for len(buf) > 0 {
 		if len(buf) < nlmsgHdrLen {
@@ -241,12 +306,43 @@ func decodeDiagReply(buf []byte, seq uint32) (answers []diagAnswer, done bool, e
 			a.dst = netip.AddrPortFrom(da, binary.BigEndian.Uint16(id[2:]))
 			a.uid = ne.Uint32(payload[64:])
 			a.inode = ne.Uint32(payload[68:])
+			if a.v6only, err = readV6Only(payload[inetDiagMsgLen:]); err != nil {
+				return nil, false, err
+			}
 			answers = append(answers, a)
 		default:
 			return nil, false, fmt.Errorf("sock_diag: unexpected netlink message type %d", mtype)
 		}
 	}
-	return answers, len(answers) > 0, nil
+	return answers, false, nil
+}
+
+// readV6Only reads the INET_DIAG_SKV6ONLY attribute from the attributes
+// after an inet_diag_msg; a malformed attribute is an error.
+func readV6Only(attrs []byte) (bool, error) {
+	ne := binary.NativeEndian
+	v6only := false
+	for len(attrs) > 0 {
+		if len(attrs) < 4 {
+			return false, fmt.Errorf("sock_diag: truncated attribute (%d bytes)", len(attrs))
+		}
+		alen, atype := int(ne.Uint16(attrs[0:])), ne.Uint16(attrs[2:])&0x3fff
+		if alen < 4 || alen > len(attrs) {
+			return false, fmt.Errorf("sock_diag: bad attribute length %d (have %d)", alen, len(attrs))
+		}
+		if atype == inetDiagSKV6Only {
+			if alen < 5 {
+				return false, errors.New("sock_diag: empty INET_DIAG_SKV6ONLY")
+			}
+			v6only = attrs[4] != 0
+		}
+		next := (alen + 3) &^ 3
+		if next > len(attrs) {
+			next = len(attrs)
+		}
+		attrs = attrs[next:]
+	}
+	return v6only, nil
 }
 
 // ownerFromAnswers applies the fail-closed rules to the decoded answers of
@@ -282,30 +378,48 @@ func ownerFromAnswers(answers []diagAnswer, src, dst netip.AddrPort) (uint32, er
 // socket, TCP_CLOSE for an unconnected one.
 var udpStates = map[uint8]string{1: "ESTABLISHED", 7: "UNCONNECTED"}
 
-// udpOwnerFromAnswers applies the fail-closed rules to the answers of the
-// lookup of the socket of client that sent to relay.
+// udpOwnerFromAnswers applies the decision of UDPSocketOwner to the dumped
+// sockets of the client's port (both families).
 func udpOwnerFromAnswers(answers []diagAnswer, client, relay netip.AddrPort) (uint32, error) {
 	client = netip.AddrPortFrom(client.Addr().Unmap(), client.Port())
 	relay = netip.AddrPortFrom(relay.Addr().Unmap(), relay.Port())
-	switch len(answers) {
-	case 0:
-		return 0, ErrNoSocket
-	case 1:
-	default:
-		return 0, fmt.Errorf("sock_diag: %d UDP sockets answer %s", len(answers), client)
+	var (
+		uid        uint32
+		candidates int
+		uids       = map[uint32]bool{}
+	)
+	for _, a := range answers {
+		if a.src.Port() != client.Port() {
+			// The dump is filtered by the port: anything else is malformed.
+			return 0, fmt.Errorf("sock_diag: the dump of UDP port %d answered %s", client.Port(), a.src)
+		}
+		if a.src.Addr() != client.Addr() && !a.src.Addr().IsUnspecified() {
+			continue // bound to another local address: cannot send from client
+		}
+		if a.family == afInet6 && client.Addr().Is4() && a.v6only {
+			continue // an IPv6-only socket cannot send IPv4
+		}
+		if a.family == afInet && client.Addr().Is6() {
+			continue
+		}
+		candidates++
+		if a.dst.Port() != 0 && a.dst != relay {
+			return 0, fmt.Errorf("%w: the UDP socket %s is connected to %s, not %s", ErrNoSocket, a.src, a.dst, relay)
+		}
+		if _, ok := udpStates[a.state]; !ok {
+			return 0, fmt.Errorf("%w: the UDP socket %s is in state %d", ErrNoSocket, a.src, a.state)
+		}
+		if a.inode == 0 {
+			return 0, fmt.Errorf("%w: the UDP socket %s has no inode (orphaned)", ErrNoSocket, a.src)
+		}
+		uids[a.uid] = true
+		uid = a.uid
 	}
-	a := answers[0]
-	if a.src.Port() != client.Port() || (a.src.Addr() != client.Addr() && !a.src.Addr().IsUnspecified()) {
-		return 0, fmt.Errorf("%w: the kernel answered the UDP socket %s for %s", ErrNoSocket, a.src, client)
+	switch {
+	case candidates == 0:
+		return 0, fmt.Errorf("%w: no UDP socket is bound to %s", ErrNoSocket, client)
+	case len(uids) > 1:
+		return 0, fmt.Errorf("%w: %d UDP sockets of %d uids can send from %s", ErrAmbiguousSocket, candidates, len(uids), client)
 	}
-	if a.dst.Port() != 0 && a.dst != relay {
-		return 0, fmt.Errorf("%w: the UDP socket %s is connected to %s, not %s", ErrNoSocket, client, a.dst, relay)
-	}
-	if _, ok := udpStates[a.state]; !ok {
-		return 0, fmt.Errorf("%w: the UDP socket %s is in state %d", ErrNoSocket, client, a.state)
-	}
-	if a.inode == 0 {
-		return 0, fmt.Errorf("%w: the UDP socket %s has no inode (orphaned)", ErrNoSocket, client)
-	}
-	return a.uid, nil
+	return uid, nil
 }

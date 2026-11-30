@@ -185,7 +185,153 @@ func TestUDPOwnerFromAnswersFailsClosed(t *testing.T) {
 	if _, err := udpOwnerFromAnswers(nil, client, relay); err == nil {
 		t.Error("no answer accepted")
 	}
-	if _, err := udpOwnerFromAnswers([]diagAnswer{ok, ok}, client, relay); err == nil {
-		t.Error("two answers accepted")
+	if uid, err := udpOwnerFromAnswers([]diagAnswer{ok, ok}, client, relay); err != nil || uid != 20001 {
+		t.Errorf("two sockets of one uid: %d %v", uid, err)
+	}
+}
+
+// TestUDPOwnerDecision is the P3d decision on the candidates of a source
+// port: every candidate must be of one uid, which the caller then compares
+// with the association's owner.
+func TestUDPOwnerDecision(t *testing.T) {
+	client := netip.MustParseAddrPort("127.0.0.1:40000")
+	relay := netip.MustParseAddrPort("127.0.0.1:50000")
+	const own, foreign = 20001, 20002
+	sock := func(uid uint32, src string) diagAnswer {
+		return diagAnswer{family: afInet, state: 7, src: netip.MustParseAddrPort(src), dst: netip.MustParseAddrPort("0.0.0.0:0"), uid: uid, inode: uid}
+	}
+	v6 := func(uid uint32, src string, v6only bool) diagAnswer {
+		a := sock(uid, src)
+		a.family, a.v6only = afInet6, v6only
+		a.src = netip.AddrPortFrom(a.src.Addr().Unmap(), a.src.Port())
+		return a
+	}
+	for _, c := range []struct {
+		name    string
+		answers []diagAnswer
+		uid     uint32
+		err     error // nil: resolves to uid
+	}{
+		{"0 candidates", nil, 0, ErrNoSocket},
+		{"only another address", []diagAnswer{sock(foreign, "127.0.0.2:40000")}, 0, ErrNoSocket},
+		{"1 own", []diagAnswer{sock(own, "127.0.0.1:40000")}, own, nil},
+		{"1 foreign", []diagAnswer{sock(foreign, "127.0.0.1:40000")}, foreign, nil},
+		{"2 same uid", []diagAnswer{sock(own, "127.0.0.1:40000"), sock(own, "0.0.0.0:40000")}, own, nil},
+		{"2 different uids (SO_REUSEADDR)", []diagAnswer{sock(own, "127.0.0.1:40000"), sock(foreign, "127.0.0.1:40000")}, 0, ErrAmbiguousSocket},
+		{"own specific, foreign wildcard", []diagAnswer{sock(own, "127.0.0.1:40000"), sock(foreign, "0.0.0.0:40000")}, 0, ErrAmbiguousSocket},
+		{"foreign dual-stack ::", []diagAnswer{sock(own, "127.0.0.1:40000"), v6(foreign, "[::]:40000", false)}, 0, ErrAmbiguousSocket},
+		{"foreign v4-mapped", []diagAnswer{sock(own, "127.0.0.1:40000"), v6(foreign, "[::ffff:127.0.0.1]:40000", false)}, 0, ErrAmbiguousSocket},
+		{"foreign IPv6-only ::", []diagAnswer{sock(own, "127.0.0.1:40000"), v6(foreign, "[::]:40000", true)}, own, nil},
+		{"foreign on another IPv6 address", []diagAnswer{sock(own, "127.0.0.1:40000"), v6(foreign, "[::1]:40000", false)}, own, nil},
+		{"own and a foreign orphan", []diagAnswer{sock(own, "127.0.0.1:40000"), func() diagAnswer { a := sock(foreign, "0.0.0.0:40000"); a.inode = 0; return a }()}, 0, ErrNoSocket},
+		{"dump answered another port", []diagAnswer{sock(own, "127.0.0.1:40000"), sock(own, "127.0.0.1:40001")}, 0, errors.New("malformed")},
+	} {
+		uid, err := udpOwnerFromAnswers(c.answers, client, relay)
+		switch {
+		case c.err == nil && (err != nil || uid != c.uid):
+			t.Errorf("%s: %d %v, want uid %d", c.name, uid, err, c.uid)
+		case c.err != nil && err == nil:
+			t.Errorf("%s: resolved to uid %d", c.name, uid)
+		case c.err != nil && (c.err == ErrNoSocket || c.err == ErrAmbiguousSocket) && !errors.Is(err, c.err):
+			t.Errorf("%s: %v, want %v", c.name, err, c.err)
+		}
+	}
+	// An IPv6 source: IPv4 sockets are no candidates.
+	c6 := netip.MustParseAddrPort("[::1]:40000")
+	if uid, err := udpOwnerFromAnswers([]diagAnswer{sock(foreign, "0.0.0.0:40000"), v6(own, "[::1]:40000", true)}, c6, netip.MustParseAddrPort("[::1]:50000")); err != nil || uid != own {
+		t.Errorf("IPv6 source: %d %v", uid, err)
+	}
+}
+
+func TestEncodeUDPDumpRequest(t *testing.T) {
+	ne := binary.NativeEndian
+	b, err := encodeUDPDumpRequest(afInet6, 40000, 9)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) != 72 || ne.Uint32(b[0:]) != 72 || ne.Uint16(b[4:]) != sockDiagByFamily || ne.Uint32(b[8:]) != 9 {
+		t.Fatalf("header % x", b[:16])
+	}
+	if f := ne.Uint16(b[6:]); f != nlmFRequest|nlmFDump {
+		t.Fatalf("flags %#x, want NLM_F_REQUEST|NLM_F_DUMP", f)
+	}
+	r := b[16:]
+	if r[0] != afInet6 || r[1] != ipprotoUDP || ne.Uint32(r[4:]) != ^uint32(0) {
+		t.Fatalf("family/proto/states %d/%d/%#x", r[0], r[1], ne.Uint32(r[4:]))
+	}
+	if binary.BigEndian.Uint16(r[8:]) != 40000 || binary.BigEndian.Uint16(r[10:]) != 0 {
+		t.Fatalf("sport/dport %d/%d", binary.BigEndian.Uint16(r[8:]), binary.BigEndian.Uint16(r[10:]))
+	}
+	for _, z := range r[12:48] {
+		if z != 0 {
+			t.Fatalf("addresses/interface not zero: % x", r[12:48])
+		}
+	}
+	for _, bad := range []struct {
+		family uint8
+		port   uint16
+	}{{afInet, 0}, {3, 1}} {
+		if _, err := encodeUDPDumpRequest(bad.family, bad.port, 1); err == nil {
+			t.Errorf("family %d port %d accepted", bad.family, bad.port)
+		}
+	}
+}
+
+// withAttr appends one rtattr to the last message of buf and fixes its length.
+func withAttr(buf []byte, atype uint16, data []byte) []byte {
+	ne := binary.NativeEndian
+	a := make([]byte, (4+len(data)+3)&^3)
+	ne.PutUint16(a[0:], uint16(4+len(data)))
+	ne.PutUint16(a[2:], atype)
+	copy(a[4:], data)
+	buf = append(buf, a...)
+	ne.PutUint32(buf[0:], uint32(len(buf)))
+	return buf
+}
+
+func doneMsg(seq uint32) []byte {
+	ne := binary.NativeEndian
+	b := make([]byte, 16+4)
+	ne.PutUint32(b[0:], uint32(len(b)))
+	ne.PutUint16(b[4:], nlmsgDone)
+	ne.PutUint32(b[8:], seq)
+	return b
+}
+
+func TestDecodeUDPDump(t *testing.T) {
+	src := netip.MustParseAddrPort("0.0.0.0:40000")
+	none := netip.MustParseAddrPort("0.0.0.0:0")
+	// A dump is not done with its first answers, only with NLMSG_DONE.
+	ans, done, err := decodeDiagMessages(diagMsg(4, afInet, 7, src, none, 20001, 1), 4)
+	if err != nil || done || len(ans) != 1 {
+		t.Fatalf("first part: %d answers, done %t, %v", len(ans), done, err)
+	}
+	v6only := withAttr(diagMsg(4, afInet6, 7, src, none, 20002, 2), inetDiagSKV6Only, []byte{1})
+	dual := withAttr(withAttr(diagMsg(4, afInet6, 7, src, none, 20003, 3), 8 /* SHUTDOWN */, []byte{0}), inetDiagSKV6Only, []byte{0})
+	ans, done, err = decodeDiagMessages(append(append(v6only, dual...), doneMsg(4)...), 4)
+	if err != nil || !done || len(ans) != 2 {
+		t.Fatalf("last part: %d answers, done %t, %v", len(ans), done, err)
+	}
+	if !ans[0].v6only || ans[1].v6only || ans[0].uid != 20002 || ans[1].uid != 20003 {
+		t.Fatalf("answers %+v", ans)
+	}
+	for name, buf := range map[string][]byte{
+		"attribute past the message": func() []byte {
+			b := withAttr(diagMsg(4, afInet6, 7, src, none, 1, 1), inetDiagSKV6Only, []byte{1})
+			binary.NativeEndian.PutUint16(b[16+72:], 64)
+			return b
+		}(),
+		"empty v6only":        withAttr(diagMsg(4, afInet6, 7, src, none, 1, 1), inetDiagSKV6Only, nil),
+		"truncated attribute": append(diagMsg(4, afInet6, 7, src, none, 1, 1), 1, 2),
+	} {
+		if name == "truncated attribute" {
+			binary.NativeEndian.PutUint32(buf[0:], uint32(len(buf)))
+		}
+		if _, _, err := decodeDiagMessages(buf, 4); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if _, _, err := decodeDiagMessages(errMsg(4, -22), 4); err == nil {
+		t.Error("EINVAL accepted")
 	}
 }
