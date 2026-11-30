@@ -217,7 +217,18 @@ RUN set -eux; \
     node --version; npm --version
 # Pinned, checksum-verified recon binaries and the sqlmap checkout from the tools stage,
 # plus the baked nuclei template set (see the tools stage for why it is baked).
-COPY --from=tools /out/ /usr/local/bin/
+# The binaries live in /usr/local/lib/artex-tools; /usr/local/bin holds a symlink
+# per tool to artex-toolwrap, which adds the tool's own proxy flag from the
+# agent's HTTP(S)_PROXY (D8: nuclei, katana, subfinder and dalfox ignore the
+# variables) and -duc to the ProjectDiscovery tools. bbot gets the same below.
+COPY --from=tools /out/ /usr/local/lib/artex-tools/
+COPY scripts/toolwrap/artex-toolwrap /usr/local/bin/artex-toolwrap
+RUN set -eux; \
+    chmod 0755 /usr/local/bin/artex-toolwrap; \
+    for t in nuclei httpx katana subfinder ffuf dalfox; do \
+      test -x "/usr/local/lib/artex-tools/$t"; \
+      ln -s artex-toolwrap "/usr/local/bin/$t"; \
+    done
 COPY --from=tools /opt/sqlmap /opt/sqlmap
 COPY --from=tools /opt/nuclei-templates /opt/nuclei-templates
 # Read by nuclei in preference to $HOME/nuclei-templates, so root and the executor
@@ -254,7 +265,7 @@ RUN set -eux; \
     /opt/bbot/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-bbot.lock; \
     /opt/bbot/bin/python -c 'import bbot, sys; assert bbot.__version__ == sys.argv[1], bbot.__version__' "$BBOT_VERSION"; \
     rm -f /tmp/requirements-bbot.lock; \
-    ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
+    ln -s artex-toolwrap /usr/local/bin/bbot; \
     if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
       apt-get update; \
       apt-get install -y --no-install-recommends chromium; \
