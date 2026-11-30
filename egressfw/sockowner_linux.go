@@ -67,6 +67,38 @@ func udpSocketOwner(client, relay netip.AddrPort) (uint32, error) {
 	return udpOwnerFromAnswers(answers, client, relay)
 }
 
+// sourceOwner dumps the sockets of proto bound to the client's port, of both
+// families for an IPv4 client, and applies the decision of SourceOwner.
+func sourceOwner(proto uint8, client netip.AddrPort) (uint32, error) {
+	client = netip.AddrPortFrom(client.Addr().Unmap(), client.Port())
+	if !client.IsValid() || client.Port() == 0 || client.Addr().Zone() != "" {
+		return 0, fmt.Errorf("invalid source %s", client)
+	}
+	families := []uint8{afInet6}
+	if client.Addr().Is4() {
+		families = []uint8{afInet, afInet6}
+	}
+	fd, err := openDiagSocket()
+	if err != nil {
+		return 0, err
+	}
+	defer unix.Close(fd)
+	var answers []diagAnswer
+	for _, family := range families {
+		seq := diagSeq.Add(1)
+		req, err := encodeDumpRequest(family, proto, client.Port(), seq)
+		if err != nil {
+			return 0, err
+		}
+		got, err := diagExchange(fd, req, seq, true)
+		if err != nil {
+			return 0, err
+		}
+		answers = append(answers, got...)
+	}
+	return sourceOwnerFromAnswers(answers, proto, client)
+}
+
 // openDiagSocket opens a NETLINK_SOCK_DIAG socket with the receive timeout.
 func openDiagSocket() (int, error) {
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_SOCK_DIAG)

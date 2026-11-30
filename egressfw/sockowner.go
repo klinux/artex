@@ -72,6 +72,77 @@ func UDPSocketOwner(client, relay netip.AddrPort) (uint32, error) {
 	return udpSocketOwner(client, relay)
 }
 
+// SourceOwner returns the owner uid of the client socket that sent from
+// client over network ("udp" or "tcp"), whatever its peer: the DNS stub's
+// attribution of a redirected query (design 5.6), whose client socket is
+// connected to the resolver it chose, not to the stub. It is for logging and
+// rate limiting only, never for a scope decision.
+//
+// Like UDPSocketOwner it dumps the sockets of the client's port (both
+// families for an IPv4 client) and refuses to guess: no candidate is
+// ErrNoSocket, candidates of more than one uid are ErrAmbiguousSocket. A
+// UDP candidate is bound to the client's address or the wildcard (an
+// IPv6-only socket is no candidate for an IPv4 client); a TCP candidate has
+// exactly the client's address and port and is a client socket
+// (clientStates: no listener, timewait or request socket, which report
+// uid 0). Orphans (no inode) are skipped: they send nothing.
+func SourceOwner(network string, client netip.AddrPort) (uint32, error) {
+	var proto uint8
+	switch network {
+	case "udp":
+		proto = ipprotoUDP
+	case "tcp":
+		proto = ipprotoTCP
+	default:
+		return 0, fmt.Errorf("network %q", network)
+	}
+	return sourceOwner(proto, client)
+}
+
+// sourceOwnerFromAnswers applies the decision of SourceOwner to the dumped
+// sockets of the client's port.
+func sourceOwnerFromAnswers(answers []diagAnswer, proto uint8, client netip.AddrPort) (uint32, error) {
+	client = netip.AddrPortFrom(client.Addr().Unmap(), client.Port())
+	var (
+		uid        uint32
+		candidates int
+		uids       = map[uint32]bool{}
+	)
+	for _, a := range answers {
+		if a.src.Port() != client.Port() || a.inode == 0 {
+			continue
+		}
+		if a.family == afInet && client.Addr().Is6() {
+			continue
+		}
+		if proto == ipprotoTCP {
+			if a.src.Addr() != client.Addr() {
+				continue
+			}
+			if _, ok := clientStates[a.state]; !ok {
+				continue
+			}
+		} else {
+			if a.src.Addr() != client.Addr() && !a.src.Addr().IsUnspecified() {
+				continue
+			}
+			if a.family == afInet6 && client.Addr().Is4() && a.v6only {
+				continue
+			}
+		}
+		candidates++
+		uids[a.uid] = true
+		uid = a.uid
+	}
+	switch {
+	case candidates == 0:
+		return 0, fmt.Errorf("%w: no socket sends from %s", ErrNoSocket, client)
+	case len(uids) > 1:
+		return 0, fmt.Errorf("%w: %d sockets of %d uids send from %s", ErrAmbiguousSocket, candidates, len(uids), client)
+	}
+	return uid, nil
+}
+
 // ProbeUDPSocketOwner checks that UDPSocketOwner works here (udp_diag).
 func ProbeUDPSocketOwner() error { return probeUDPSocketOwner() }
 
@@ -175,11 +246,20 @@ func encodeDiagRequestProto(src, dst netip.AddrPort, seq uint32, proto uint8) ([
 // conditions do not express "the address or the wildcard, or the v4-mapped
 // address" any simpler; the few sockets of one port are cheap to filter here.
 func encodeUDPDumpRequest(family uint8, port uint16, seq uint32) ([]byte, error) {
+	return encodeDumpRequest(family, ipprotoUDP, port, seq)
+}
+
+// encodeDumpRequest is encodeUDPDumpRequest for proto (UDP or TCP: the
+// kernel's TCP dump skips sockets by idiag_sport the same way).
+func encodeDumpRequest(family, proto uint8, port uint16, seq uint32) ([]byte, error) {
+	if proto != ipprotoUDP && proto != ipprotoTCP {
+		return nil, fmt.Errorf("protocol %d", proto)
+	}
 	if family != afInet && family != afInet6 {
 		return nil, fmt.Errorf("address family %d", family)
 	}
 	if port == 0 {
-		return nil, errors.New("UDP dump of port 0")
+		return nil, errors.New("socket dump of port 0")
 	}
 	ne := binary.NativeEndian
 	b := make([]byte, diagRequestLength)
@@ -189,7 +269,7 @@ func encodeUDPDumpRequest(family uint8, port uint16, seq uint32) ([]byte, error)
 	ne.PutUint32(b[8:], seq)
 	r := b[nlmsgHdrLen:]
 	r[0] = family
-	r[1] = ipprotoUDP
+	r[1] = proto
 	ne.PutUint32(r[4:], ^uint32(0)) // idiag_states: every state
 	binary.BigEndian.PutUint16(r[8:], port)
 	ne.PutUint32(r[48:], inetDiagNoCookie)

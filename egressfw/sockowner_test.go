@@ -348,3 +348,45 @@ func TestDecodeUDPDump(t *testing.T) {
 		t.Error("EINVAL accepted")
 	}
 }
+
+// TestSourceOwnerDecision: the DNS stub's attribution takes any peer, and
+// refuses to guess between uids like the UDP owner check.
+func TestSourceOwnerDecision(t *testing.T) {
+	client := netip.MustParseAddrPort("10.0.0.5:40000")
+	const own, foreign = 20001, 20002
+	sock := func(uid uint32, state uint8, src, dst string) diagAnswer {
+		return diagAnswer{family: afInet, state: state, src: netip.MustParseAddrPort(src), dst: netip.MustParseAddrPort(dst), uid: uid, inode: uid}
+	}
+	for _, c := range []struct {
+		name    string
+		proto   uint8
+		answers []diagAnswer
+		uid     uint32
+		err     error
+	}{
+		{"udp connected to the resolver it chose", ipprotoUDP, []diagAnswer{sock(own, 1, "10.0.0.5:40000", "8.8.8.8:53")}, own, nil},
+		{"udp unconnected wildcard", ipprotoUDP, []diagAnswer{sock(own, 7, "0.0.0.0:40000", "0.0.0.0:0")}, own, nil},
+		{"udp two uids", ipprotoUDP, []diagAnswer{sock(own, 1, "10.0.0.5:40000", "8.8.8.8:53"), sock(foreign, 7, "0.0.0.0:40000", "0.0.0.0:0")}, 0, ErrAmbiguousSocket},
+		{"udp none", ipprotoUDP, []diagAnswer{sock(own, 7, "10.0.0.6:40000", "0.0.0.0:0")}, 0, ErrNoSocket},
+		{"udp orphan skipped", ipprotoUDP, []diagAnswer{func() diagAnswer { a := sock(foreign, 7, "0.0.0.0:40000", "0.0.0.0:0"); a.inode = 0; return a }(), sock(own, 1, "10.0.0.5:40000", "8.8.8.8:53")}, own, nil},
+		{"tcp established", ipprotoTCP, []diagAnswer{sock(own, 1, "10.0.0.5:40000", "9.9.9.9:53")}, own, nil},
+		{"tcp listener and timewait skipped", ipprotoTCP, []diagAnswer{sock(foreign, 10, "0.0.0.0:40000", "0.0.0.0:0"), sock(0, 6, "10.0.0.5:40000", "1.1.1.1:53"), sock(own, 1, "10.0.0.5:40000", "9.9.9.9:53")}, own, nil},
+		{"tcp wildcard is no client", ipprotoTCP, []diagAnswer{sock(own, 1, "0.0.0.0:40000", "9.9.9.9:53")}, 0, ErrNoSocket},
+		{"tcp two uids", ipprotoTCP, []diagAnswer{sock(own, 1, "10.0.0.5:40000", "9.9.9.9:53"), sock(foreign, 1, "10.0.0.5:40000", "1.1.1.1:53")}, 0, ErrAmbiguousSocket},
+		{"other port skipped", ipprotoTCP, []diagAnswer{sock(foreign, 1, "10.0.0.5:40001", "9.9.9.9:53"), sock(own, 1, "10.0.0.5:40000", "9.9.9.9:53")}, own, nil},
+	} {
+		uid, err := sourceOwnerFromAnswers(c.answers, c.proto, client)
+		switch {
+		case c.err == nil && (err != nil || uid != c.uid):
+			t.Errorf("%s: %d %v, want uid %d", c.name, uid, err, c.uid)
+		case c.err != nil && !errors.Is(err, c.err):
+			t.Errorf("%s: %d %v, want %v", c.name, uid, err, c.err)
+		}
+	}
+	if _, err := SourceOwner("icmp", client); err == nil {
+		t.Error("unknown network accepted")
+	}
+	if _, err := encodeDumpRequest(afInet, 1, 40000, 1); err == nil {
+		t.Error("protocol 1 accepted")
+	}
+}
