@@ -984,8 +984,15 @@ start-up still refuses.
   accepted residual but a blocker before `on`: with a port shared by sockets
   that all opted in, an exact lookup returns one socket and does not prove
   which socket sent the datagram. Closed by P3d (below).
-- P3d status (implemented; `egressfw/sockowner.go`,
-  `egressfw/sockowner_linux.go`): `UDPSocketOwner` enumerates every
+- P3d status (intermediate hardening — the pre-`on` item stays open, see
+  the checklist; `egressfw/sockowner.go`, `egressfw/sockowner_linux.go`).
+  Review of #29: the lookup sees the socket table when the datagram is
+  read, not the socket that sent it, so a second uid that shares the port,
+  sends and closes before the lookup is attributed to the owner; binding the
+  sender's uid at send time (a per-relay-port `meta skuid` rule in the P3a
+  firewall, installed before the `UDP ASSOCIATE` reply) closes it. A dump
+  carrying `NLM_F_DUMP_INTR` (the table changed during the walk) is refused,
+  since its answer set may be incomplete. `UDPSocketOwner` enumerates every
   candidate socket instead of an exact lookup: a `udp_diag` dump
   (`NLM_F_DUMP`) of the IPv4 and the IPv6 table with `id.idiag_sport` set,
   which `udp_dump` filters in the kernel, so only the sockets of the source
@@ -1158,13 +1165,19 @@ every item is done):
   triggers); P2c-2 done (fine-grained triggers, re-check, isolation off,
   keep-alive reuse). Direct-flow teardown (conntrack, `SOCK_DESTROY`) is
   part of the P3 item below.
-- [x] SOCKS5 UDP owner check without the `SO_REUSEADDR` ambiguity: enumerate
+- [ ] SOCKS5 UDP owner check without the `SO_REUSEADDR` ambiguity: enumerate
   every candidate socket bound to the datagram's source address and port
   and fail closed when there is more than one (or when their owners
   differ), with a real test of simultaneous sockets of two uids sharing a
   port (`SO_REUSEADDR`/`SO_REUSEPORT`, as root in a user namespace). P3d
-  done: refused whenever the candidates are of more than one uid (see "P3d
-  status").
+  (intermediate hardening): simultaneous overlap is refused whenever the
+  candidates are of more than one uid (see "P3d status"). **Still open:** the
+  lookup runs after the datagram is read and sees the socket table at that
+  moment, not the socket that sent the packet. A second uid that shares the
+  port, sends and closes before the lookup is attributed to the legitimate
+  owner (review of #29). To close the item, bind the sender's uid at send
+  time: a dynamic `meta skuid` rule per relay port, installed before the
+  `UDP ASSOCIATE` reply (P3a firewall), with a real send-then-close test.
 - [ ] P3 firewall (nft ruleset and DNS stub), so a process cannot bypass the
   proxies.
 - [x] uid 10001 refused by the proxies in `on` (decided: no allowance).
