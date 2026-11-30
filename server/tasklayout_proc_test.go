@@ -98,3 +98,53 @@ func TestProcessesOfUIDFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+// TestLivePolicedUIDs: every policed uid with a live process (real,
+// effective or saved uid), once each; zombies, other uids and processes gone
+// meanwhile are skipped; any other error fails closed.
+func TestLivePolicedUIDs(t *testing.T) {
+	withProc(t, fakeProc{
+		names: []string{"self", "1", "10", "11", "12", "13", "14", "15"},
+		status: map[string]string{
+			"1":  status(1, "S (sleeping)", "0\t0\t0\t0"),
+			"10": status(10, "S (sleeping)", "20004\t20004\t20004\t20004"),
+			"11": status(11, "Z (zombie)", "20005\t20005\t20005\t20005"),
+			"12": status(12, "S (sleeping)", "0\t0\t20006\t0"), // saved uid
+			"13": status(13, "S (sleeping)", "20004\t20004\t20004\t20004"),
+			"15": status(15, "S (sleeping)", "1000\t1000\t1000\t1000"),
+		},
+		errs: map[string]error{"14": syscall.ESRCH},
+	})
+	policed := func(uid uint32) bool { return uid >= 20000 && uid <= 29999 }
+	got, err := livePolicedUIDs(policed)
+	if err != nil || fmt.Sprint(got) != "[20004 20006]" {
+		t.Fatalf("livePolicedUIDs = %v, %v; want [20004 20006]", got, err)
+	}
+	// An unreadable or malformed status is an error, but the uids found
+	// before and after it are still returned.
+	withProc(t, fakeProc{
+		names: []string{"10", "20", "21", "30"},
+		status: map[string]string{
+			"10": status(10, "S (sleeping)", "20004\t20004\t20004\t20004"),
+			"21": status(21, "S", "0\t0"), // malformed Uid line
+			"30": status(30, "S (sleeping)", "20008\t20008\t20008\t20008"),
+		},
+		errs: map[string]error{"20": syscall.EIO},
+	})
+	got, err = livePolicedUIDs(policed)
+	if err == nil || !errors.Is(err, syscall.EIO) || !strings.Contains(err.Error(), "pid 21") {
+		t.Fatalf("errors must be reported: %v", err)
+	}
+	if fmt.Sprint(got) != "[20004 20008]" {
+		t.Fatalf("partial list: %v, want [20004 20008]", got)
+	}
+	// A listing cut short keeps what was read.
+	withProc(t, fakeProc{
+		names:    []string{"10"},
+		namesErr: syscall.EIO,
+		status:   map[string]string{"10": status(10, "S (sleeping)", "20004\t20004\t20004\t20004")},
+	})
+	if got, err := livePolicedUIDs(policed); err == nil || fmt.Sprint(got) != "[20004]" {
+		t.Fatalf("partial listing: %v, %v", got, err)
+	}
+}

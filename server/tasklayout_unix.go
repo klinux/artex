@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -1019,10 +1020,79 @@ func processesOfUID(uid uint32) ([]int, error) {
 	return out, nil
 }
 
+// livePolicedUIDs lists the uids for which policed is true that run a live
+// process (as real, effective or saved uid), whether or not they are active
+// in the database: a process of a released uid can outlive its release (a
+// server crash) and must be reaped when the firewall fails closed.
+//
+// It reads as much as it can: an error (a listing cut short, an unreadable
+// or malformed status) is collected and returned with every uid found, so
+// one bad pid does not hide the others from the reap; only a process that
+// exited meanwhile is not an error. With an error the list may be
+// incomplete.
+func livePolicedUIDs(policed func(uint32) bool) ([]uint32, error) {
+	var errs []error
+	names, err := procFS.Names()
+	if err != nil {
+		// Readdirnames returns what it read before the error: keep it.
+		errs = append(errs, fmt.Errorf("list /proc: %w", err))
+	}
+	seen := map[uint32]bool{}
+	var out []uint32
+	for _, name := range names {
+		pid, err := strconv.Atoi(name)
+		if err != nil || pid <= 0 || strconv.Itoa(pid) != name {
+			continue
+		}
+		data, err := procFS.Status(name)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+			continue // gone meanwhile
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read the status of pid %d: %w", pid, err))
+			continue
+		}
+		ids, live, err := procStatusIDs(data, pid)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("status of pid %d: %w", pid, err))
+			continue
+		}
+		if !live {
+			continue
+		}
+		for _, id := range ids {
+			if policed(id) && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out, errors.Join(errs...)
+}
+
 // procStatusUID reports whether the /proc/<pid>/status content data is a live
 // process with uid as its real, effective or saved uid. data must carry the
 // process's Pid, its State and its four Uid fields.
 func procStatusUID(data []byte, pid int, uid uint32) (bool, error) {
+	ids, live, err := procStatusIDs(data, pid)
+	if err != nil || !live {
+		return false, err
+	}
+	for _, id := range ids {
+		if id == uid {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// procStatusIDs reads the real, effective and saved uid of the
+// /proc/<pid>/status content data, and whether the process is live (not a
+// zombie). data must carry the process's Pid, its State and its four Uid
+// fields.
+func procStatusIDs(data []byte, pid int) ([3]uint32, bool, error) {
+	var out [3]uint32
 	var ids []string
 	state, gotPid := "", ""
 	seenState, seenUID := false, false
@@ -1036,28 +1106,27 @@ func procStatusUID(data []byte, pid int, uid uint32) (bool, error) {
 		}
 	}
 	if gotPid != strconv.Itoa(pid) {
-		return false, fmt.Errorf("Pid line %q does not match", gotPid)
+		return out, false, fmt.Errorf("Pid line %q does not match", gotPid)
 	}
 	if !seenState || state == "" {
-		return false, errors.New("no State line")
+		return out, false, errors.New("no State line")
 	}
 	if !seenUID || len(ids) != 4 {
-		return false, fmt.Errorf("malformed Uid line %q", strings.Join(ids, " "))
+		return out, false, fmt.Errorf("malformed Uid line %q", strings.Join(ids, " "))
 	}
-	want := uidName(uid)
-	match := false
 	for i, id := range ids {
-		if _, err := strconv.ParseUint(id, 10, 32); err != nil {
-			return false, fmt.Errorf("malformed Uid line %q", strings.Join(ids, " "))
+		v, err := strconv.ParseUint(id, 10, 32)
+		if err != nil {
+			return out, false, fmt.Errorf("malformed Uid line %q", strings.Join(ids, " "))
 		}
-		if i < 3 && id == want {
-			match = true
+		if i < 3 {
+			out[i] = uint32(v)
 		}
 	}
 	if strings.HasPrefix(state, "Z") || strings.HasPrefix(state, "X") {
-		return false, nil
+		return out, false, nil
 	}
-	return match, nil
+	return out, true, nil
 }
 
 // refuseUnfinishedReleases fails revert-layout while any uid is draining or

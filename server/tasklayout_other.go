@@ -26,6 +26,10 @@ func (l *taskLayout) adoptScope(pgdb.TargetScopeRef, execid.Identity) error {
 	return errExecUnsupported
 }
 
+func livePolicedUIDs(func(uint32) bool) ([]uint32, error) {
+	return nil, errors.New("listing processes by uid is not supported on this platform")
+}
+
 func reapExecUID(uint32) error {
 	return errors.New("reaping an executor uid is not supported on this platform")
 }

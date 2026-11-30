@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"errors"
 	"log"
 	"net"
 	"net/netip"
@@ -70,10 +71,12 @@ func (m *Manager) firewallOptions(iso TaskIsolation, priv ExecPrivilege) firewal
 		Deny:      containerDeny(),
 		Source:    m.firewallSource(),
 		Backend:   nftBackend(),
-		// P3c: conntrack flush by mark and SOCK_DESTROY of the uid's sockets
-		// to the removed destinations. Until then a revoked direct flow is
-		// rejected from its next outgoing packet.
-		Teardown:   nil,
+		// P3c: SOCK_DESTROY of the uid's sockets to the removed destinations,
+		// then its conntrack entries by mark.
+		Teardown:   directFlowTeardown,
+		Probe:      egressfw.ProbeTeardown,
+		Sweep:      sweepDirectFlows,
+		LiveUIDs:   livePolicedUIDs,
 		FailClosed: m.firewallFailClosed,
 	}
 }
@@ -132,6 +135,36 @@ func (m *Manager) firewallFailClosed(uid uint32, scope *pgdb.TargetScopeRef, why
 			log.Printf("[isolation/firewall] reap executor uid %d: %v", uid, err)
 		}
 	}
+}
+
+// directFlowTeardown ends the direct flows of uid to the removed
+// destinations keep no longer covers (design 5.7.1, P3c): its sockets to
+// them are destroyed first (SOCK_DESTROY: the agent sees ECONNABORTED), then
+// their conntrack entries, marked with the uid, are deleted (with the entry
+// a destroyed socket's reset left). A kernel without SOCK_DESTROY is an
+// error like any other: the ruleset filters output only, so a surviving
+// socket could still read what was received or is in flight (the start-up
+// probe reports it before any task runs).
+func directFlowTeardown(_ context.Context, uid uint32, removed, keep []egressfw.Allow) error {
+	f := egressfw.FlowFilter{UID: uid, Removed: removed, Keep: keep}
+	socks, serr := egressfw.DestroySockets(f)
+	entries, cerr := egressfw.FlushConntrack(f)
+	if socks > 0 || entries > 0 {
+		log.Printf("[isolation/firewall] uid %d: %d direct socket(s) destroyed, %d conntrack entr(ies) deleted", uid, socks, entries)
+	}
+	return errors.Join(serr, cerr)
+}
+
+// sweepDirectFlows is the start-up sweep: the sockets of policed uids to
+// destinations they do not keep are destroyed, then the conntrack entries
+// marked with a policed uid that are not kept are deleted. A socket opened
+// before any table existed has no marked entry; destroying it is enough (an
+// unmarked entry cannot carry a packet past the sets).
+func sweepDirectFlows(s egressfw.Sweep) error {
+	socks, serr := egressfw.SweepSockets(s)
+	entries, cerr := egressfw.SweepConntrack(s)
+	log.Printf("[isolation/firewall] start-up sweep: %d direct socket(s) destroyed, %d conntrack entr(ies) deleted", socks, entries)
+	return errors.Join(serr, cerr)
 }
 
 // removeStaleFirewall deletes the table a previous audit or on start left in

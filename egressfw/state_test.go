@@ -88,6 +88,7 @@ const listing = `{"nftables": [{"metainfo": {"version": "1.1.7", "json_schema_ve
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "policed"}},
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "policed"}},
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "policed"}},
+{"rule": {"family": "inet", "table": "artex_egress", "chain": "output", "expr": [{"match": {"op": "==", "left": {"meta": {"key": "skuid"}}, "right": {"set": [{"range": [20000, 29999]}]}}}, {"match": {"op": "in", "left": {"ct": {"key": "state"}}, "right": "new"}}, {"mangle": {"key": {"ct": {"key": "mark"}}, "value": {"meta": {"key": "skuid"}}}}]}},
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "output"}},
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "output"}},
 {"rule": {"family": "inet", "table": "artex_egress", "chain": "output"}},
@@ -137,6 +138,7 @@ func TestDiffReportsDrift(t *testing.T) {
 		"unexpected dispatch entry uid 20002":       func(s *State) { s.Dispatch[20002] = "t20001" },
 		"chain t20001 missing":                      func(s *State) { delete(s.Chains, "t20001") },
 		"dns_redirect present=true, expected false": func(s *State) { s.DNSRedirect = true },
+		"ct mark rule missing from chain output":    func(s *State) { s.CTMark = false },
 	}
 	for want0, mutate := range cases {
 		s := cloneState(base)

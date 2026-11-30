@@ -27,6 +27,11 @@
 // socket of the owner's uid and dropped from any other, judged on the socket
 // that sends the packet, at send time.
 //
+// The output chain also sets the conntrack mark of every new policed flow to
+// its socket's uid. After a revocation FlushConntrack and DestroySockets end
+// the uid's direct flows to the removed destinations (ctnetlink by mark,
+// sock_diag SOCK_DESTROY).
+//
 // The package only renders text for `nft -f -`; Apply runs it. SocketOwner
 // maps an accepted loopback connection to the uid of the client socket
 // (NETLINK_SOCK_DIAG exact lookup, fail closed), the kernel-backed task

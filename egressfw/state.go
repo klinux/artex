@@ -67,13 +67,17 @@ type State struct {
 	Dispatch map[uint32]string
 	// DNSRedirect: the nat chain dns_redirect exists.
 	DNSRedirect bool
+	// CTMark: the output chain has the rule that sets the conntrack mark of
+	// a new flow to its socket's uid (Config.markRule), which the direct-flow
+	// teardown relies on.
+	CTMark bool
 }
 
 // Expect returns the State that Render(c, tasks) followed by
 // RenderGeneration(c, gen) leaves in the kernel. tasks must be valid
 // (Validate).
 func Expect(c Config, tasks []Task, gen uint32) State {
-	s := State{Generation: gen, HasGeneration: true, OutputHooked: true,
+	s := State{Generation: gen, HasGeneration: true, OutputHooked: true, CTMark: true,
 		Chains: map[string]int{}, Sets: map[string]int{}, Dispatch: map[uint32]string{}}
 	tcp4, tcp6 := splitAddrPorts(c.localTCP())
 	udp4, udp6 := splitAddrPorts(c.localUDP())
@@ -98,7 +102,7 @@ func Expect(c Config, tasks []Task, gen uint32) State {
 		s.Dispatch[t.UID] = taskChain(t.UID)
 	}
 	s.Chains["policed"] = len(c.policedRules())
-	s.Chains["output"] = len(relayRules) + 2
+	s.Chains["output"] = 1 + len(relayRules) + 2
 	if c.DNS.Mode == DNSRedirect {
 		n := 1
 		if c.DNS.Stub6.IsValid() {
@@ -122,6 +126,9 @@ func (s State) Diff(got State) []string {
 	}
 	if !got.OutputHooked {
 		d = append(d, "chain output is not on the output hook")
+	}
+	if s.CTMark && !got.CTMark {
+		d = append(d, "ct mark rule missing from chain output")
 	}
 	if got.DNSRedirect != s.DNSRedirect {
 		d = append(d, fmt.Sprintf("dns_redirect present=%t, expected %t", got.DNSRedirect, s.DNSRedirect))
@@ -247,12 +254,18 @@ func ParseState(raw []byte, table string) (State, error) {
 					s.DNSRedirect = c.Hook == "output" && c.Type == "nat"
 				}
 			case "rule":
-				var r struct{ Chain, Table string }
+				var r struct {
+					Chain, Table string
+					Expr         []json.RawMessage
+				}
 				if err := json.Unmarshal(body, &r); err != nil {
 					return State{}, fmt.Errorf("parse rule: %w", err)
 				}
 				if r.Table == table {
 					s.Chains[r.Chain]++
+					if r.Chain == "output" && setsCTMarkFromUID(r.Expr) {
+						s.CTMark = true
+					}
 				}
 			case "set":
 				var st struct {
@@ -318,6 +331,31 @@ func ParseState(raw []byte, table string) (State, error) {
 		return State{}, ErrTableAbsent
 	}
 	return s, nil
+}
+
+// setsCTMarkFromUID reports whether a rule's expressions hold the statement
+// "ct mark set meta skuid" (in JSON: a mangle of the ct key mark with the
+// meta key skuid).
+func setsCTMarkFromUID(expr []json.RawMessage) bool {
+	for _, e := range expr {
+		var m struct {
+			Mangle *struct {
+				Key struct {
+					Ct *struct{ Key string } `json:"ct"`
+				} `json:"key"`
+				Value struct {
+					Meta *struct{ Key string } `json:"meta"`
+				} `json:"value"`
+			} `json:"mangle"`
+		}
+		if json.Unmarshal(e, &m) != nil || m.Mangle == nil {
+			continue
+		}
+		if m.Mangle.Key.Ct != nil && m.Mangle.Key.Ct.Key == "mark" && m.Mangle.Value.Meta != nil && m.Mangle.Value.Meta.Key == "skuid" {
+			return true
+		}
+	}
+	return false
 }
 
 // elemList returns the elements of a set or map listing: absent (empty), a

@@ -70,7 +70,9 @@ import (
 // port 53 before any NAT); firewallOptions.DNSStub switches to the redirect
 // mode once the stub exists (P3b). Direct flows to a revoked address are
 // rejected from the next packet; firewallOptions.Teardown (P3c: conntrack by
-// mark, SOCK_DESTROY) runs after every narrowing update and removal.
+// mark, SOCK_DESTROY) runs after every narrowing update, removal and
+// narrowing full render, in `on`; a teardown that still fails after its
+// retries fails the uid closed (a release: its network step fails).
 
 const (
 	firewallTable          = "artex_egress"
@@ -112,8 +114,13 @@ func nftBackend() firewallBackend {
 	}
 }
 
-// directTeardown ends the direct flows of uid to removed destinations (P3c).
-type directTeardown func(ctx context.Context, uid uint32, removed []egressfw.Allow) error
+// directTeardown ends the direct flows of uid to removed destinations that
+// keep (the uid's current allow list) no longer covers (P3c: SOCK_DESTROY
+// of its sockets, its conntrack entries by mark).
+type directTeardown func(ctx context.Context, uid uint32, removed, keep []egressfw.Allow) error
+
+// Teardown retries (design 5.10: retry, then fail closed).
+var firewallTeardownBackoff = []time.Duration{50 * time.Millisecond, 250 * time.Millisecond}
 
 // firewallOptions configure a taskFirewall.
 type firewallOptions struct {
@@ -137,6 +144,23 @@ type firewallOptions struct {
 	Source   firewallSource
 	Backend  firewallBackend
 	Teardown directTeardown
+	// Probe checks that the direct-flow teardown works here
+	// (egressfw.ProbeTeardown). It runs after the first render that
+	// succeeds, before the firewall is healthy; in `on` a failure keeps it
+	// unhealthy (no agent process starts) and is tried again by the
+	// watchdog. nil: no probe.
+	Probe func() error
+	// Sweep ends, once, after the probe and before the firewall is
+	// healthy, every direct flow of a policed uid that the current
+	// configuration does not keep (start-up: nothing tells what an earlier
+	// server process allowed). In `on` a failure is handled like a failed
+	// probe; audit only logs. nil: no sweep.
+	Sweep func(egressfw.Sweep) error
+	// LiveUIDs lists the policed uids that run a live process, active in
+	// the database or not (production: /proc). When every uid fails closed,
+	// these are reaped too: a process of a released uid that outlived its
+	// release would otherwise keep its sockets. nil: none.
+	LiveUIDs func(policed func(uint32) bool) ([]uint32, error)
 	// FailClosed stops what a uid runs when the firewall cannot confine it:
 	// reap its processes, revoke its proxied flows. scope is nil for the
 	// untasked executor.
@@ -168,6 +192,13 @@ type taskFirewall struct {
 	// render (full or RenderRelays) writes all of them.
 	relays   map[netip.AddrPort]firewallRelay
 	relaySeq uint64
+	// deferred are failures found under fw.mu by a full render (a teardown
+	// that failed), handled by its caller once fw.mu is released.
+	deferred []firewallFailure
+	// probed: Probe has passed (or failed in audit, where it is only logged).
+	probed bool
+	// swept: the start-up sweep has run (or was skipped in audit).
+	swept bool
 }
 
 // firewallRelay is one relay binding; id tells a later association that got
@@ -385,8 +416,17 @@ func sameAllows(a, b []egressfw.Allow) bool {
 // firewall is healthy and every uid that failed closed may run again.
 func (fw *taskFirewall) reconcile(ctx context.Context, why string) error {
 	fw.mu.Lock()
-	defer fw.mu.Unlock()
-	return fw.reconcileLocked(ctx, why)
+	err := fw.reconcileLocked(ctx, why)
+	fails := fw.takeDeferredLocked()
+	fw.mu.Unlock()
+	fw.failClosed(fails)
+	return err
+}
+
+func (fw *taskFirewall) takeDeferredLocked() []firewallFailure {
+	f := fw.deferred
+	fw.deferred = nil
+	return f
 }
 
 func (fw *taskFirewall) reconcileLocked(ctx context.Context, why string) error {
@@ -421,18 +461,155 @@ func (fw *taskFirewall) reconcileLocked(ctx context.Context, why string) error {
 		return fmt.Errorf("firewall (%s): apply the ruleset: %w", why, err)
 	}
 	fw.cfg = cfg
+	prev, prevScope := fw.tasks, fw.scope
 	fw.tasks = map[uint32]egressfw.Task{}
 	for _, t := range tasks {
 		fw.tasks[t.UID] = t
 	}
 	fw.scope = scopes
+	if err := fw.startupGateLocked(ctx); err != nil {
+		fw.healthy, fw.dirty, fw.lastErr = false, true, err.Error()
+		fw.failAllLocked(err.Error())
+		return fmt.Errorf("firewall (%s): %w", why, err)
+	}
 	fw.healthy, fw.dirty, fw.lastErr = true, false, ""
 	if len(fw.failed) > 0 {
 		log.Printf("[isolation/firewall] %d executor uid(s) that failed closed may run again", len(fw.failed))
 		fw.failed = map[uint32]string{}
 	}
+	// A full render narrows too (an update that failed earlier, a uid no
+	// longer active): end the direct flows it revoked.
+	for uid, old := range prev {
+		next := fw.tasks[uid]
+		if err := fw.teardown(ctx, uid, removedAllows(old.Allow, next.Allow), next.Allow); err != nil {
+			reason := fmt.Sprintf("direct flows revoked by the %s could not be ended: %v", why, err)
+			fw.failed[uid] = reason
+			var sp *pgdb.TargetScopeRef
+			if sc, ok := prevScope[uid]; ok {
+				sp = &sc
+			}
+			fw.deferred = append(fw.deferred, firewallFailure{uid: uid, scope: sp, why: reason})
+		}
+	}
 	log.Printf("[isolation/firewall] table %s rendered (%s, mode %s): %d executor uid(s), generation %d", firewallTable, why, fw.mode(), len(tasks), fw.gen)
 	return nil
+}
+
+// startupGateLocked runs, once, what must hold before the firewall is
+// healthy after its first render: the teardown probe, then the start-up
+// sweep. In `on` an error keeps the firewall unhealthy; in audit it is
+// logged. fw.mu held.
+func (fw *taskFirewall) startupGateLocked(ctx context.Context) error {
+	if !fw.probed && fw.o.Probe != nil {
+		if err := fw.o.Probe(); err != nil {
+			if fw.o.Enforce {
+				return fmt.Errorf("the direct-flow teardown does not work here: %w", err)
+			}
+			log.Printf("[isolation/firewall] audit: the direct-flow teardown does not work here (%v); `on` would refuse every agent process", err)
+		} else {
+			log.Printf("[isolation/firewall] direct-flow teardown available (ctnetlink, SOCK_DESTROY)")
+		}
+		fw.probed = true
+	}
+	if !fw.swept && fw.o.Sweep != nil {
+		if !fw.o.Enforce {
+			log.Printf("[isolation/firewall] audit: the start-up sweep of direct flows is skipped (audit confines nothing)")
+			fw.swept = true
+			return nil
+		}
+		if err := fw.sweepLocked(ctx); err != nil {
+			return fmt.Errorf("the start-up sweep of direct flows failed: %w", err)
+		}
+		fw.swept = true
+	}
+	return nil
+}
+
+// sweepLocked ends every direct flow of a policed uid not kept by the
+// rendered state ("universe minus the kept list"): a uid with a chain keeps
+// its allow list, and every policed uid keeps what the ruleset lets it reach
+// anyway (local listeners, DNS or the DNS stub, the SOCKS5 UDP relays).
+// Retried like a teardown. fw.mu held.
+func (fw *taskFirewall) sweepLocked(ctx context.Context) error {
+	cfg := fw.cfg
+	reach := cfg.Reachable()
+	tasks := make(map[uint32][]egressfw.Allow, len(fw.tasks))
+	for uid, t := range fw.tasks {
+		tasks[uid] = append(append([]egressfw.Allow(nil), t.Allow...), reach...)
+	}
+	sw := egressfw.Sweep{
+		Policed: cfg.PolicesUID,
+		Keep: func(uid uint32) []egressfw.Allow {
+			if k, ok := tasks[uid]; ok {
+				return k
+			}
+			return reach
+		},
+	}
+	var err error
+	for i := 0; ; i++ {
+		if err = fw.o.Sweep(sw); err == nil {
+			return nil
+		}
+		log.Printf("[isolation/firewall] start-up sweep (try %d): %v", i+1, err)
+		if i == len(firewallTeardownBackoff) || errors.Is(err, egressfw.ErrDestroyUnsupported) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-time.After(firewallTeardownBackoff[i]):
+		}
+	}
+}
+
+// failAllLocked fails closed (`on` only) every uid with a chain, the
+// untasked executor, and every other policed uid that runs a live process
+// (LiveUIDs: a released uid's process that outlived its release): processes
+// reaped, proxied flows revoked (uids with a scope), spawns refused until a
+// reconciliation succeeds. Handled once fw.mu is released (fw.deferred).
+// fw.mu held.
+func (fw *taskFirewall) failAllLocked(reason string) {
+	if !fw.o.Enforce {
+		return
+	}
+	listed := map[uint32]bool{}
+	add := func(uid uint32, scope *pgdb.TargetScopeRef) {
+		if listed[uid] {
+			return
+		}
+		listed[uid] = true
+		fw.failed[uid] = reason
+		fw.deferred = append(fw.deferred, firewallFailure{uid: uid, scope: scope, why: reason})
+	}
+	for uid, sc := range fw.scope {
+		sc := sc
+		add(uid, &sc)
+	}
+	if u := fw.o.Untasked; u != 0 {
+		add(u, nil)
+	}
+	if fw.o.LiveUIDs == nil {
+		return
+	}
+	policed := fw.o.Policed
+	live, err := fw.o.LiveUIDs(func(uid uint32) bool {
+		for _, r := range policed {
+			if uid >= r.First && uid <= r.Last {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		// The uids found are reaped all the same; a process of an inactive
+		// uid that could not be read is not. Spawns stay refused (the
+		// firewall is unhealthy).
+		log.Printf("[isolation/firewall] ALERT: list the policed uids with live processes (%d found): %v", len(live), err)
+	}
+	for _, uid := range live {
+		add(uid, nil)
+	}
 }
 
 // ensureScope installs uid's chain and sets when it has none (a fresh
@@ -549,7 +726,9 @@ func (fw *taskFirewall) refreshLocked(ctx context.Context, uid uint32, why strin
 	if err == nil {
 		fw.tasks[uid] = t
 		log.Printf("[isolation/firewall] uid %d (%s): sets updated (%s): %d direct destination(s), %d removed", uid, scopeLabel(scope), why, len(allow), len(removed))
-		fw.teardown(ctx, uid, removed)
+		if terr := fw.teardown(ctx, uid, removed, allow); terr != nil {
+			return fw.teardownFailedLocked(uid, scope, why, terr)
+		}
 		return nil
 	}
 	if len(removed) == 0 {
@@ -560,7 +739,9 @@ func (fw *taskFirewall) refreshLocked(ctx context.Context, uid uint32, why strin
 	// A revocation that could not be applied: close the uid instead.
 	log.Printf("[isolation/firewall] uid %d (%s): narrowing update (%s) failed: %v; removing its chain", uid, scopeLabel(scope), why, err)
 	if rerr := fw.removeLocked(ctx, uid); rerr == nil {
-		fw.teardown(ctx, uid, old.Allow)
+		if terr := fw.teardown(ctx, uid, old.Allow, nil); terr != nil {
+			return fw.teardownFailedLocked(uid, scope, why, terr)
+		}
 		return nil
 	} else {
 		err = errors.Join(err, rerr)
@@ -569,6 +750,15 @@ func (fw *taskFirewall) refreshLocked(ctx context.Context, uid uint32, why strin
 	fw.failed[uid] = reason
 	s := scope
 	return &firewallFailure{uid: uid, scope: &s, why: reason}
+}
+
+// teardownFailedLocked fails uid closed when the direct flows a revocation
+// removed could not be ended (design 5.10: its processes are reaped, its
+// proxied flows revoked, no new process until a reconciliation).
+func (fw *taskFirewall) teardownFailedLocked(uid uint32, scope pgdb.TargetScopeRef, why string, err error) *firewallFailure {
+	reason := fmt.Sprintf("direct flows revoked by %s could not be ended: %v", why, err)
+	fw.failed[uid] = reason
+	return &firewallFailure{uid: uid, scope: &scope, why: reason}
 }
 
 // removeLocked removes uid's chain and sets, and in the same transaction
@@ -681,18 +871,40 @@ func (fw *taskFirewall) removeUID(ctx context.Context, uid uint32) error {
 	if err := fw.removeLocked(ctx, uid); err != nil {
 		return fmt.Errorf("remove the firewall chain of executor uid %d: %w", uid, err)
 	}
-	if len(old.Allow) > 0 {
-		fw.teardown(ctx, uid, old.Allow)
+	// A teardown failure fails the release's network step: the uid is still
+	// reaped, then quarantined.
+	if err := fw.teardown(ctx, uid, old.Allow, nil); err != nil {
+		return fmt.Errorf("end the direct flows of executor uid %d: %w", uid, err)
 	}
 	return nil
 }
 
-func (fw *taskFirewall) teardown(ctx context.Context, uid uint32, removed []egressfw.Allow) {
+// teardown ends the direct flows of uid to removed destinations that keep
+// no longer covers, after the ruleset change (design 5.7.1), retrying
+// (firewallTeardownBackoff) before it returns the error. In audit nothing is
+// torn down (audit confines nothing): the destinations are logged.
+func (fw *taskFirewall) teardown(ctx context.Context, uid uint32, removed, keep []egressfw.Allow) error {
 	if fw.o.Teardown == nil || len(removed) == 0 {
-		return
+		return nil
 	}
-	if err := fw.o.Teardown(ctx, uid, removed); err != nil {
-		log.Printf("[isolation/firewall] uid %d: direct-flow teardown: %v", uid, err)
+	if !fw.o.Enforce {
+		log.Printf("[isolation/firewall] audit: uid %d lost %d direct destination(s); its direct flows to them are left open", uid, len(removed))
+		return nil
+	}
+	var err error
+	for i := 0; ; i++ {
+		if err = fw.o.Teardown(ctx, uid, removed, keep); err == nil {
+			return nil
+		}
+		log.Printf("[isolation/firewall] uid %d: direct-flow teardown (try %d): %v", uid, i+1, err)
+		if i == len(firewallTeardownBackoff) || errors.Is(err, egressfw.ErrDestroyUnsupported) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-time.After(firewallTeardownBackoff[i]):
+		}
 	}
 }
 
@@ -784,19 +996,9 @@ func (fw *taskFirewall) check(ctx context.Context) (drift []string, err error) {
 	var fails []firewallFailure
 	if err != nil {
 		fw.healthy = false
-		if fw.o.Enforce {
-			reason := "the firewall could not be restored: " + err.Error()
-			for uid, s := range fw.scope {
-				s := s
-				fw.failed[uid] = reason
-				fails = append(fails, firewallFailure{uid: uid, scope: &s, why: reason})
-			}
-			if u := fw.o.Untasked; u != 0 {
-				fw.failed[u] = reason
-				fails = append(fails, firewallFailure{uid: u, why: reason})
-			}
-		}
+		fw.failAllLocked("the firewall could not be restored: " + err.Error())
 	}
+	fails = append(fails, fw.takeDeferredLocked()...)
 	fw.mu.Unlock()
 	if err != nil {
 		log.Printf("[isolation/firewall] %v", err)
@@ -806,7 +1008,12 @@ func (fw *taskFirewall) check(ctx context.Context) (drift []string, err error) {
 }
 
 func (fw *taskFirewall) failClosed(fails []firewallFailure) {
+	seen := map[uint32]bool{}
 	for _, f := range fails {
+		if seen[f.uid] {
+			continue // listed by a full render and by the watchdog
+		}
+		seen[f.uid] = true
 		log.Printf("[isolation/firewall] uid %d fails closed: %s", f.uid, f.why)
 		if fw.o.FailClosed != nil {
 			fw.o.FailClosed(f.uid, f.scope, f.why)
