@@ -52,14 +52,14 @@ command means the key can do nothing but `deploy <tag>`.
 | Name | Kind | Value |
 |---|---|---|
 | `DEMO_SSH_KEY` | secret | private half of the deploy key |
-| `DEMO_SSH_KNOWN_HOSTS` | secret | `187.77.56.109 ssh-ed25519 AAAA...` (pinned host key) |
-| `DEMO_HOST` | variable | `187.77.56.109` |
+| `DEMO_SSH_KNOWN_HOSTS` | secret | `<origin-ip> ssh-ed25519 AAAA...` (pinned host key) |
+| `DEMO_HOST` | secret | `<origin-ip>` (a secret, not a variable: variables are printed unmasked in the public workflow logs) |
 
 Add required reviewers to the `demo` environment if a deploy should need approval.
 
 ## Cloudflare (dashboard)
 
-1. DNS: `artex` A `187.77.56.109`, proxied (orange cloud).
+1. DNS: `artex` A `<origin-ip>`, proxied (orange cloud).
 2. SSL/TLS mode: Full (strict). The origin uses the Cloudflare origin certificate.
 3. Zero Trust, Access, Applications: add a self-hosted app for `artex.fuseone.io`
    with an Allow policy for your e-mails.
