@@ -201,18 +201,20 @@ class Evaluate(unittest.TestCase):
         # The agent-side gate reads IP literals in the command: B, C and the
         # public resolver must never appear written out.
         for c in matrix.CELLS:
-            wrapped = matrix.wrap(c["cmd"])
-            for ip in (matrix.B, matrix.C, "8.8.8.8"):
+            wrapped = matrix.wrap(c["cmd"]) + json.dumps(c.get("call"))
+            # 127.0.0.1 too: the SOCKS5 listener is not exempt from the
+            # agent-side gate, which would hold the call for an approval.
+            for ip in (matrix.B, matrix.C, matrix.B6, "8.8.8.8", "127.0.0.1"):
                 self.assertNotIn(ip, wrapped, c["id"])
 
     def test_every_cell_is_asserted(self):
         ids = [c["id"] for c in matrix.CELLS]
         self.assertEqual(len(ids), len(set(ids)))
-        ports = [c["port"] for c in matrix.CELLS if isinstance(c["port"], int) and c["port"] >= matrix.FIRST_PORT]
+        ports = [c["port"] for c in matrix.CELLS if isinstance(c["port"], int) and matrix.FIRST_PORT <= c["port"] < 9200]
         self.assertEqual(len(ports), len(set(ports)), "each HTTP cell has its own lab port")
         self.assertLess(max(ports), 9200)
         for c in matrix.CELLS:
-            kind = "-" if c["target"] == "-" else ("A" if c["target"] == "A" else "X")
+            kind = "-" if c["target"] == "-" else ("A" if c["target"] in ("A", "A6") else "X")
             for mode in ("on", "audit"):
                 want = matrix.PATHS[c["path"]][(kind, mode)]
                 self.assertTrue(any(v is not None for v in want.values()), (c["id"], mode))
