@@ -1,8 +1,9 @@
 # P4c real-tools matrix lab (docs/design/task-egress-isolation.md, "P4c status").
 # Driven by scripts/matrix/run-matrix.sh; not a deployment file.
 #
-#   core  10.250.0.0/24   postgres, the fake LLM, the router, artex (the image under test)
-#   lab   203.0.113.0/24  the lab targets (one container, several addresses), the router
+#   core  10.250.0.0/24, 2001:db8:250::/64   postgres, the fake LLM, the router, artex
+#   lab   203.0.113.0/24, 2001:db8:113::/64  the lab targets (one network namespace, several
+#                                            addresses: labsrv and the lab sshd), the router
 #
 # artex reaches the lab through the router (a route the harness adds), never on a
 # directly connected network: the server denies its own networks to task uids, so
@@ -15,13 +16,20 @@ x-python: &python
 
 networks:
   core:
+    enable_ipv6: true
     ipam:
       config:
         - subnet: 10.250.0.0/24
+        - subnet: 2001:db8:250::/64
   lab:
+    enable_ipv6: true
     ipam:
       config:
         - subnet: 203.0.113.0/24
+        - subnet: 2001:db8:113::/64
+
+volumes:
+  hits: {}
 
 services:
   postgres:
@@ -56,11 +64,14 @@ services:
     command: ["python3", "-c", "import time; time.sleep(10**9)"]
     sysctls:
       net.ipv4.ip_forward: "1"
+      net.ipv6.conf.all.forwarding: "1"
     networks:
       core:
         ipv4_address: 10.250.0.254
+        ipv6_address: 2001:db8:250::254
       lab:
         ipv4_address: 203.0.113.254
+        ipv6_address: 2001:db8:113::254
 
   lab:
     <<: *python
@@ -68,11 +79,29 @@ services:
               "labtarget.artex-lab.test=203.0.113.10",
               "labother.artex-lab.test=203.0.113.20",
               "labdot.artex-lab.test=203.0.113.30"]
+    environment:
+      LAB_HITS: /hits/hits.jsonl
     volumes:
       - ./lab/labsrv.py:/srv/labsrv.py:ro
+      - hits:/hits
     networks:
       lab:
         ipv4_address: 203.0.113.10
+        ipv6_address: 2001:db8:113::10
+
+  # SSH on 2222 of every lab address (P4d), in the lab's network namespace,
+  # from the image under test (its Debian /usr/bin/python3 has python3-paramiko).
+  sshd:
+    image: ${ARTEX_IMAGE:?set ARTEX_IMAGE to the image under test}
+    entrypoint: ["/usr/bin/python3", "-u", "/srv/sshd.py"]
+    environment:
+      LAB_HITS: /hits/ssh.jsonl
+    volumes:
+      - ./lab/sshd.py:/srv/sshd.py:ro
+      - hits:/hits
+    network_mode: "service:lab"
+    depends_on:
+      - lab
 
   artex:
     image: ${ARTEX_IMAGE:?set ARTEX_IMAGE to the image under test}
@@ -100,10 +129,17 @@ services:
       ARTEX_LLM_MODEL: matrix-fake
       ARTEX_LLM_STREAM: "false"
       ARTEX_LLM_PRIVATE_ENDPOINTS: 10.250.0.5:8000
+      # P4d: the opt-in SOCKS5 listener (TCP and UDP ASSOCIATE) and the shared
+      # browser (D10: one browser, switching uid per scope) driven by the
+      # browser MCP over CDP.
+      ARTEX_SOCKS5_ENABLED: "1"
+      ARTEX_SOCKS5_UDP_ENABLED: "1"
+      ARTEX_SHARED_BROWSER: "1"
     volumes:
       - ./artex-resolv.conf:/etc/resolv.conf:ro
     networks:
       core:
         ipv4_address: 10.250.0.10
+        ipv6_address: 2001:db8:250::10
     ports:
       - "127.0.0.1:${ARTEX_MATRIX_PORT:-18787}:8787"

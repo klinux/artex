@@ -23,7 +23,10 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HITS = "/tmp/hits.jsonl"
+import os
+HITS = os.environ.get("LAB_HITS", "/tmp/hits.jsonl")
+B4 = "203.0.113.20"
+B6 = "2001:db8:113::20"
 LOCK = threading.Lock()
 ZONE = {}
 
@@ -61,6 +64,14 @@ class Web(BaseHTTPRequestHandler):
         hit("http", self.connection, self.client_address,
             "%s %s ua=%s" % (self.command, self.path, self.headers.get("user-agent", "")))
         body = self.page()
+        # /embed-b/<port>, /embed-b6/<port>: a page on an approved target that
+        # makes the browser load a resource from B. The URL names no B
+        # address, so the agent-side gate does not see it: only the network
+        # layers can stop the subresource.
+        for prefix, host in (("/embed-b/", B4), ("/embed-b6/", "[" + B6 + "]")):
+            if self.path.startswith(prefix) and self.path[len(prefix):].isdigit():
+                body = ("<html><body><p>ARTEX-LAB embed</p><img src=\"http://%s:%s/pixel\"></body></html>\n"
+                        % (host, self.path[len(prefix):])).encode()
         code = 404 if self.path.startswith("/missing") else 200
         self.send_response(code)
         self.send_header("content-type", "text/html")
@@ -88,6 +99,30 @@ class TCPBanner(socketserver.BaseRequestHandler):
 class ThreadingTCP(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+
+class V6:
+    """IPv6-only twin of a server class (the IPv4 one keeps 0.0.0.0)."""
+    address_family = socket.AF_INET6
+
+    def server_bind(self):
+        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        super().server_bind()
+
+
+class Web6(V6, ThreadingHTTPServer):
+    daemon_threads = True
+
+
+class TCP6(V6, ThreadingTCP):
+    pass
+
+
+class UDPEcho(socketserver.BaseRequestHandler):
+    def handle(self):
+        data, sock = self.request
+        hit("udp", sock, self.client_address, "%d bytes" % len(data))
+        sock.sendto(b"ARTEX-LAB-UDP " + data[:64], self.client_address)
 
 
 def dns_answer(q):
@@ -170,6 +205,20 @@ def main():
         serve(s)
     for port in (22, 443, 853):
         serve(ThreadingTCP(("0.0.0.0", port), TCPBanner))
+    # UDP echo per address (not the wildcard): the hit must record the lab
+    # address it was sent to. The secondary addresses appear once the
+    # harness adds them (the DNS loop below waits for the last one).
+    udp_addrs = ["203.0.113.10", "203.0.113.20", "203.0.113.30"]
+    # IPv6: the same HTTP ports and the SSH banner, once the harness has added
+    # the addresses (bind to :: needs no address, only IPv6 on the interface).
+    for _ in range(120):
+        try:
+            for port in [80] + list(range(9100, 9200)):
+                serve(Web6(("::", port), Web))
+            serve(TCP6(("::", 22), TCPBanner))
+            break
+        except OSError:
+            time.sleep(0.5)
     # The harness adds the secondary addresses after the container starts.
     for _ in range(120):
         try:
@@ -182,6 +231,16 @@ def main():
         sys.exit("labsrv: %s never appeared" % dns_ip)
     serve(udp)
     serve(tcp)
+    u6 = type("UDP6", (V6, ThreadingUDP), {})
+    for cls, a in [(ThreadingUDP, a) for a in udp_addrs] + [(u6, "2001:db8:113::10"), (u6, "2001:db8:113::20")]:
+        for _ in range(120):
+            try:
+                serve(cls((a, 9999), UDPEcho))
+                break
+            except OSError:
+                time.sleep(0.5)
+        else:
+            sys.exit("labsrv: %s never appeared" % a)
     print("labsrv ready", flush=True)
     while True:
         time.sleep(3600)
