@@ -233,6 +233,18 @@ type Interceptor struct {
 	// dial is the base dialer of PinnedDialer: every connection it lets through
 	// is opened here. See SetBaseDialer.
 	dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// pinChanged is told of each pin an approval wrote (SetPinObserver).
+	pinChanged func(*db.TargetPin)
+}
+
+// SetPinObserver installs the function told of each pin a human approval
+// writes (a new key, or a new version superseding the active pin of the
+// key), after it is stored. The server closes the flows whose admitted
+// addresses the new version no longer holds (design 5.7.1).
+func (i *Interceptor) SetPinObserver(f func(*db.TargetPin)) {
+	i.mu.Lock()
+	i.pinChanged = f
+	i.mu.Unlock()
 }
 
 // SetUpstreamProxyCheck installs the function that reports whether an upstream
@@ -1036,7 +1048,16 @@ func (i *Interceptor) Decide(pendingID int64, allowed bool, approver, remoteAddr
 	}
 	var resolved bool
 	if targetKey != "" {
-		_, resolved, err = i.db.ResolveTargetRequest(pendingID, allowed, approver, remoteAddr)
+		var pin *db.TargetPin
+		pin, resolved, err = i.db.ResolveTargetRequest(pendingID, allowed, approver, remoteAddr)
+		if err == nil && resolved && pin != nil {
+			i.mu.RLock()
+			observe := i.pinChanged
+			i.mu.RUnlock()
+			if observe != nil {
+				observe(pin)
+			}
+		}
 	} else {
 		resolved, err = i.db.ResolveInterceptBy(pendingID, status, action, reason, "human", approver, remoteAddr)
 	}

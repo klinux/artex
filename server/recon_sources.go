@@ -15,10 +15,8 @@ import (
 // per-task approval. Proxy only (the firewall never gets them), initially
 // empty, one exact host and one port per entry (intercept.ValidateReconSource),
 // every change stored with its approver (the session's JWT subject) and the
-// entry before and after (db.ReconSourceChange), and logged.
-//
-// TODO(P2c-2): removing an entry must close the flows it admitted (5.7.1),
-// with traffic.RevokeWhere on every scope.
+// entry before and after (db.ReconSourceChange), and logged. Removing an
+// entry closes the flows it admitted in every scope (design 5.7.1).
 
 func (s *Server) targetGateListReconSources(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -95,6 +93,7 @@ func (s *Server) targetGateRemoveReconSource(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	slog.Info("[target-gate] recon source removed", "host", src.Host, "port", src.Port, "approver", approver)
+	s.m.reconRemovedFlows(src)
 	writeJSON(w, 200, map[string]any{"removed": src})
 }
 

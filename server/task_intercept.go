@@ -104,6 +104,8 @@ func (s *Server) taskInterceptCreateRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	// The task's flows are re-checked against its rules (design 5.7.1).
+	s.m.recheckScopeFlows(db.TargetScopeRef{TaskID: taskID}, "task asset rule added")
 	writeJSON(w, 200, rule)
 }
 
@@ -136,6 +138,7 @@ func (s *Server) taskInterceptUpdateRule(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.m.recheckScopeFlows(db.TargetScopeRef{TaskID: taskID}, "task asset rule changed")
 	writeJSON(w, 200, rule)
 }
 
@@ -187,6 +190,9 @@ func (s *Server) taskInterceptToggleRule(w http.ResponseWriter, r *http.Request)
 	if err := pg.Assets().ToggleTaskInterceptRule(taskID, ruleID, req.Enabled); err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if req.Enabled {
+		s.m.recheckScopeFlows(db.TargetScopeRef{TaskID: taskID}, "task asset rule enabled")
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
 }

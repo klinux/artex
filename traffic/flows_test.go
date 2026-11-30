@@ -69,8 +69,8 @@ func (c *countCloser) Close() error { c.n.Add(1); return nil }
 func TestFlowRegistryHandle(t *testing.T) {
 	var r flowRegistry
 	ca, cb := &countCloser{}, &countCloser{}
-	ha := r.register(r.begin(scope7), ConnHTTP, "a:80", ca)
-	hb := r.register(r.begin(scope8), ConnHTTP, "b:80", cb)
+	ha := r.register(r.begin(scope7), ConnHTTP, "a:80", AdmittedBy{}, ca)
+	hb := r.register(r.begin(scope8), ConnHTTP, "b:80", AdmittedBy{}, cb)
 	up := &countCloser{}
 	if err := ha.attach(up); err != nil || r.count() != 2 {
 		t.Fatalf("attach %v count %d", err, r.count())
@@ -89,7 +89,7 @@ func TestFlowRegistryHandle(t *testing.T) {
 	tok := r.begin(scope8)
 	r.revokeWhere(scope8, func(FlowInfo) bool { return false }, "test")
 	cc := &countCloser{}
-	if h := r.register(tok, ConnHTTP, "c:80", cc); h.errFlow() == nil || r.count() != 1 {
+	if h := r.register(tok, ConnHTTP, "c:80", AdmittedBy{}, cc); h.errFlow() == nil || r.count() != 1 {
 		t.Fatal("an admission decided across a revocation is live")
 	}
 	if !hb.live() {
@@ -97,7 +97,7 @@ func TestFlowRegistryHandle(t *testing.T) {
 	}
 	// A tracked admission revoked before its dial does not dial.
 	var dials atomic.Int32
-	h := r.register(r.begin(scope8), ConnSOCKSTCP, "d:1", nil)
+	h := r.register(r.begin(scope8), ConnSOCKSTCP, "d:1", AdmittedBy{}, nil)
 	a := track(Admission{Dial: func(context.Context, string) (net.Conn, error) { dials.Add(1); return nil, io.EOF }}, h)
 	r.revokeWhere(scope8, nil, "test")
 	if _, err := a.Dial(context.Background(), "tcp"); err == nil || dials.Load() != 0 {
@@ -105,7 +105,7 @@ func TestFlowRegistryHandle(t *testing.T) {
 	}
 	// Release leaves the registry without closing anything.
 	cr := &countCloser{}
-	hr := r.register(r.begin(scope7), ConnHTTP, "e:80", cr)
+	hr := r.register(r.begin(scope7), ConnHTTP, "e:80", AdmittedBy{}, cr)
 	hr.release()
 	if r.count() != 0 || cr.n.Load() != 0 || hr.errFlow() == nil {
 		t.Fatalf("release: count %d closed %d", r.count(), cr.n.Load())
@@ -526,13 +526,13 @@ func TestFlowsSOCKSUDP(t *testing.T) {
 func TestFlowHandleKeepAliveAdoptBounded(t *testing.T) {
 	var r flowRegistry
 	client, up := &countCloser{}, &countCloser{}
-	h := r.register(r.begin(scope7), ConnHTTP, "a:80", client)
+	h := r.register(r.begin(scope7), ConnHTTP, "a:80", AdmittedBy{}, client)
 	if err := h.attach(up); err != nil {
 		t.Fatal(err)
 	}
 	const admissions = 100
 	for i := 0; i < admissions; i++ {
-		next := r.register(r.begin(scope7), ConnHTTP, "a:80", client)
+		next := r.register(r.begin(scope7), ConnHTTP, "a:80", AdmittedBy{}, client)
 		next.adopt(h)
 		h = next
 	}

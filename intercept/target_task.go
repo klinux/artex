@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // Task connections through the ARTEX proxies (design 5.7, phase P2b).
@@ -58,6 +60,18 @@ type TaskAdmission struct {
 	// Cover is what admitted it: pin, name_only, stored, recon or gate_off.
 	Cover       string
 	ViaUpstream bool
+
+	// What admitted it, precisely (the connection registry matches a
+	// revocation on it, design 5.7.1): the pin (cover pin or name_only: its
+	// id, version and key; a pin's key is host and port, port 0 covering
+	// every port), the stored exemption (cover stored: its TargetKey) or the
+	// recon source (cover recon: its id).
+	PinID      int64
+	PinVersion int
+	PinHost    string
+	PinPort    int
+	Exemption  string
+	ReconID    int64
 }
 
 // Target is host:port of the admission.
@@ -65,11 +79,12 @@ func (a TaskAdmission) Target() string { return net.JoinHostPort(a.Host, strconv
 
 // reconStore is implemented by a target store that holds the recon sources.
 type reconStore interface {
-	ReconSourceKeys() (map[string]bool, error)
+	// ReconSourceKeys returns the id of each entry by TargetKey.
+	ReconSourceKeys() (map[string]int64, error)
 }
 
 // ReconSourceKeys implements reconStore for the database.
-func (s dbTargetStore) ReconSourceKeys() (map[string]bool, error) {
+func (s dbTargetStore) ReconSourceKeys() (map[string]int64, error) {
 	return s.d.ReconSourceKeys()
 }
 
@@ -96,7 +111,7 @@ func (i *Interceptor) AdmitTaskConnection(ctx context.Context, scope TargetScope
 	blocked := func(res TargetResult) error {
 		return &dialError{code: res.Code, target: t.String(), reason: res.Reason}
 	}
-	var recon map[string]bool
+	var recon map[string]int64
 	if rs, ok := i.targets.(reconStore); ok {
 		if recon, err = rs.ReconSourceKeys(); err != nil {
 			return TaskAdmission{}, blocked(TargetResult{Code: TargetGateUnavailable, Reason: "the recon sources could not be read: " + err.Error()})
@@ -128,7 +143,73 @@ func (i *Interceptor) AdmitTaskConnection(ctx context.Context, scope TargetScope
 	if len(ct.ips) == 0 {
 		return TaskAdmission{}, blocked(TargetResult{Code: TargetResolveFailed, Reason: "no address was resolved for " + t.String()})
 	}
-	return TaskAdmission{Host: t.Host, Port: t.Port, Addrs: append([]string(nil), ct.ips...), Cover: ct.cover, ViaUpstream: o.ViaUpstream}, nil
+	a := TaskAdmission{Host: t.Host, Port: t.Port, Addrs: append([]string(nil), ct.ips...), Cover: ct.cover, ViaUpstream: o.ViaUpstream}
+	switch {
+	case ct.pin != nil:
+		a.PinID, a.PinVersion, a.PinHost, a.PinPort = ct.pin.ID, ct.pin.Version, ct.pin.Host, ct.pin.Port
+	case ct.cover == coverStored:
+		a.Exemption = db.TargetKey(t.Host, t.Port)
+	case ct.cover == coverRecon:
+		a.ReconID = ct.reconID
+	}
+	return a, nil
+}
+
+// RecheckTaskAdmission decides again, without any side effect, whether
+// admission a of an agent process of scope would still be admitted (design
+// 5.7.1: a block rule or the scope's rules changed; the connection registry
+// closes the flows that are no longer). It runs the decision of
+// AdmitTaskConnection on the addresses a admitted (nothing is resolved: the
+// flow is connected to those), and writes no decided row, records no first
+// use, raises no approval request and dials nothing. nil: still admitted; a
+// refusal carries the platform code (a target no pin covers any more is
+// TARGET_APPROVAL_PENDING, without a request).
+func (i *Interceptor) RecheckTaskAdmission(ctx context.Context, scope TargetScope, toolName string, a TaskAdmission) error {
+	addr := a.Target()
+	if i == nil || i.targets == nil {
+		return &dialError{code: TargetGateUnavailable, target: addr, reason: "the target gate is not available"}
+	}
+	t, err := parseTargetAddr(addr)
+	if err != nil {
+		return &dialError{code: TargetGateUnavailable, target: addr, reason: "the address of the connection could not be read (" + err.Error() + ")"}
+	}
+	if len(a.Addrs) == 0 {
+		return &dialError{code: TargetGateUnavailable, target: addr, reason: "the admission holds no address"}
+	}
+	if scope.Enabled == nil || !scope.Enabled() {
+		ref, err := scope.ref()
+		if err != nil {
+			return &dialError{code: TargetGateUnavailable, target: addr, reason: err.Error()}
+		}
+		rules, err := i.targets.BlockRules(ref)
+		if err != nil {
+			return &dialError{code: TargetGateUnavailable, target: addr, reason: "the asset rules could not be read: " + err.Error()}
+		}
+		ct := &checkedTarget{Target: t, ips: a.Addrs}
+		if rule, hit := blockRule(rules, ct); hit {
+			return &dialError{code: TargetRuleBlocked, target: addr, reason: fmt.Sprintf("%s is blocked by an asset rule. %s", t, rule.Reason())}
+		}
+		return nil
+	}
+	var recon map[string]int64
+	if rs, ok := i.targets.(reconStore); ok {
+		if recon, err = rs.ReconSourceKeys(); err != nil {
+			return &dialError{code: TargetGateUnavailable, target: addr, reason: "the recon sources could not be read: " + err.Error()}
+		}
+	}
+	input, _ := json.Marshal(map[string]string{"dial": addr})
+	ctx = WithCall(ctx, toolName, input)
+	proxied := a.ViaUpstream
+	c := &targetCheck{i: i, ctx: ctx, scope: scope, tool: toolName, input: input, fresh: true, dry: true,
+		noDerived: true, recon: recon, proxied: &proxied, addrs: a.Addrs}
+	unpinned, res := c.run([]Target{t})
+	if res.Code != "" {
+		return &dialError{code: res.Code, target: addr, reason: res.Reason}
+	}
+	if len(unpinned) > 0 {
+		return &dialError{code: TargetApprovalPending, target: addr, reason: notCovered(unpinned[0], scope)}
+	}
+	return nil
 }
 
 // admitGateOff applies the asset block rules of the scope (global and the

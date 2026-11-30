@@ -31,6 +31,10 @@ const maxUnpinnedTargets = 5
 // address is what was written, nothing was resolved.
 const literalResolver = "literal"
 
+// admittedResolver is the resolver recorded when a re-check takes the
+// addresses an admission approved: nothing was resolved.
+const admittedResolver = "admitted"
+
 // targetStore is what the gate reads and writes. The database implements it.
 type targetStore interface {
 	// BlockRules returns the asset block rules that apply to the scope: the
@@ -123,12 +127,17 @@ type targetCheck struct {
 	// noDerived ignores the derived exemptions: task traffic through an ARTEX
 	// proxy does not get them (D7, AdmitTaskConnection).
 	noDerived bool
-	// recon holds the recon sources (D6) by TargetKey; they admit like a
-	// stored exemption. Only task connections through a proxy pass them.
-	recon map[string]bool
+	// recon holds the recon sources (D6), their ids by TargetKey; they admit
+	// like a stored exemption. Only task connections through a proxy pass
+	// them.
+	recon map[string]int64
 	// proxied, when set, says whether a proxy picks the address of this
 	// connection, in place of the interceptor's upstream-proxy checks.
 	proxied *bool
+	// addrs, when set, are the addresses of a name instead of a lookup: a
+	// re-check of an admission compares the addresses it admitted
+	// (RecheckTaskAdmission).
+	addrs []string
 }
 
 // derived reports whether a derived exemption covers key for this check.
@@ -153,6 +162,10 @@ type checkedTarget struct {
 	err        error // the name did not resolve
 	exemptVoid bool
 	cover      string // what let the target pass; empty when nothing did
+	// pin is the pin that let it pass (cover pin or name_only); reconID the
+	// recon source (cover recon).
+	pin     *db.TargetPin
+	reconID int64
 }
 
 func (t Target) String() string {
@@ -254,8 +267,8 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			// A void exemption is not a block: the target goes on like any other.
 			ct.exemptVoid = true
 		}
-		if c.recon[key] && exemptionHolds(ct) {
-			ct.cover = coverRecon
+		if id := c.recon[key]; id != 0 && exemptionHolds(ct) {
+			ct.cover, ct.reconID = coverRecon, id
 			uses = append(uses, func() { c.reconUsed(ct) })
 			continue
 		}
@@ -280,7 +293,7 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 			pin = coveringPin(pins, ct.ips, nameOnly)
 		}
 		if pin != nil {
-			ct.cover = coverPin
+			ct.cover, ct.pin = coverPin, pin
 			if nameOnly || pin.NameOnlyEffective {
 				ct.cover = coverNameOnly
 			}
@@ -322,6 +335,10 @@ func (c *targetCheck) run(targets []Target) ([]TargetRequest, TargetResult) {
 
 // resolve fills the addresses of a name. fresh skips the cache.
 func (c *targetCheck) resolve(ct *checkedTarget, fresh bool) {
+	if c.addrs != nil {
+		ct.resolver, ct.ips, ct.resolvedAt, ct.err = admittedResolver, append([]string(nil), c.addrs...), time.Now().UTC(), nil
+		return
+	}
 	ct.resolver = c.i.resolve.name()
 	res, err := c.i.resolve.lookup(c.ctx, ct.Host, fresh)
 	ct.ips, ct.resolvedAt, ct.err = res.ips, res.at, err

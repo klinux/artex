@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -63,6 +64,13 @@ func (s *Server) updateTaskMetadata(w http.ResponseWriter, r *http.Request) {
 	if task == nil {
 		writeErr(w, http.StatusNotFound, "task not found")
 		return
+	}
+	if request.TargetGate != nil && *request.TargetGate {
+		// The gate turned on: what it admitted while off is re-checked
+		// (design 5.7.1).
+		if id, err := strconv.ParseInt(taskID, 10, 64); err == nil {
+			s.m.recheckScopeFlows(db.TargetScopeRef{TaskID: id}, "task target gate turned on")
+		}
 	}
 	writeJSON(w, http.StatusOK, taskDTO(task, s.resolvedTaskStatus(task)))
 }

@@ -60,15 +60,15 @@ func (d *DB) ListReconSources() ([]ReconSource, error) {
 	return out, rows.Err()
 }
 
-// ReconSourceKeys returns the entries as a set of TargetKey(host, port).
-func (d *DB) ReconSourceKeys() (map[string]bool, error) {
+// ReconSourceKeys returns the id of each entry by TargetKey(host, port).
+func (d *DB) ReconSourceKeys() (map[string]int64, error) {
 	list, err := d.ListReconSources()
 	if err != nil {
 		return nil, err
 	}
-	keys := make(map[string]bool, len(list))
+	keys := make(map[string]int64, len(list))
 	for _, r := range list {
-		keys[TargetKey(r.Host, r.Port)] = true
+		keys[TargetKey(r.Host, r.Port)] = r.ID
 	}
 	return keys, nil
 }

@@ -2,6 +2,7 @@ package intercept
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,10 +15,10 @@ import (
 // reconFake adds a recon-source list to the fake store.
 type reconFake struct {
 	*fakeStore
-	keys map[string]bool
+	keys map[string]int64
 }
 
-func (r reconFake) ReconSourceKeys() (map[string]bool, error) { return r.keys, nil }
+func (r reconFake) ReconSourceKeys() (map[string]int64, error) { return r.keys, nil }
 
 func admit(g *gateFixture, addr string, o TaskConnOptions) (TaskAdmission, error) {
 	return g.ic.AdmitTaskConnection(context.Background(), g.scope, "artex-proxy/connect", addr, o)
@@ -133,7 +134,7 @@ func TestAdmitTaskStoredExemption(t *testing.T) {
 // path (task proxy connections), and only when its addresses are public.
 func TestAdmitTaskReconSourceExactOnly(t *testing.T) {
 	g, _ := dialGate(t)
-	g.ic.targets = reconFake{fakeStore: g.store, keys: map[string]bool{"crt.sh:443": true}}
+	g.ic.targets = reconFake{fakeStore: g.store, keys: map[string]int64{"crt.sh:443": 41}}
 	for _, h := range []string{"crt.sh", "api.crt.sh", "evil.crt.sh.attacker.test"} {
 		g.res.set(h, "198.51.100.20")
 	}
@@ -276,4 +277,107 @@ func TestAdmitTaskPGRequestAndRecon(t *testing.T) {
 	}
 	_, err = ic.AdmitTaskConnection(t.Context(), scope, "artex-proxy/connect", "crt.sh:8443", TaskConnOptions{})
 	taskRefused(t, "other port", err, TargetApprovalPending)
+}
+
+// An admission reports what admitted it (the connection registry matches
+// the revocations of design 5.7.1 on it): the pin's id, version and key
+// (also a pin on port 0, also name-only), the stored exemption's key, the
+// recon source's id; nothing for a scope whose gate is off.
+func TestAdmitTaskReportsWhatAdmitted(t *testing.T) {
+	g, _ := dialGate(t)
+	g.res.set("app.example.com", "203.0.113.7")
+	g.res.set("any.example.com", "203.0.113.8")
+	g.res.set("pypi.org", "151.101.0.223")
+	g.res.set("crt.sh", "198.51.100.20")
+	g.pin("app.example.com", 443, "203.0.113.7")
+	p0 := g.pin("any.example.com", 0, "203.0.113.8")
+	p0.Version = 3
+	g.store.exempt = []db.TargetExemption{{Host: "pypi.org", Port: 443}}
+	g.ic.targets = reconFake{fakeStore: g.store, keys: map[string]int64{"crt.sh:443": 41}}
+	cases := []struct {
+		addr string
+		o    TaskConnOptions
+		want TaskAdmission
+	}{
+		{"app.example.com:443", TaskConnOptions{}, TaskAdmission{Cover: coverPin, PinID: 1, PinVersion: 1, PinHost: "app.example.com", PinPort: 443}},
+		{"app.example.com:443", TaskConnOptions{ViaUpstream: true}, TaskAdmission{Cover: coverNameOnly, PinID: 1, PinVersion: 1, PinHost: "app.example.com", PinPort: 443}},
+		{"any.example.com:8443", TaskConnOptions{}, TaskAdmission{Cover: coverPin, PinID: 2, PinVersion: 3, PinHost: "any.example.com", PinPort: 0}},
+		{"pypi.org:443", TaskConnOptions{}, TaskAdmission{Cover: coverStored, Exemption: "pypi.org:443"}},
+		{"crt.sh:443", TaskConnOptions{}, TaskAdmission{Cover: coverRecon, ReconID: 41}},
+	}
+	for _, c := range cases {
+		a, err := admit(g, c.addr, c.o)
+		if err != nil {
+			t.Fatalf("%s: %v", c.addr, err)
+		}
+		got := TaskAdmission{Cover: a.Cover, PinID: a.PinID, PinVersion: a.PinVersion, PinHost: a.PinHost, PinPort: a.PinPort,
+			Exemption: a.Exemption, ReconID: a.ReconID}
+		if !reflect.DeepEqual(got, c.want) || len(a.Addrs) != 1 {
+			t.Fatalf("%s %+v: %+v, want %+v", c.addr, c.o, a, c.want)
+		}
+	}
+	g.scope.Enabled = func() bool { return false }
+	a, err := admit(g, "app.example.com:443", TaskConnOptions{})
+	if err != nil || a.Cover != coverGateOff || a.PinID != 0 || a.Exemption != "" || a.ReconID != 0 {
+		t.Fatalf("gate off: %+v %v", a, err)
+	}
+}
+
+// A re-check decides an admission again on the addresses it admitted,
+// without side effects: nothing is resolved, logged or requested. It refuses
+// once a block rule matches the name or an admitted address, once the pin
+// is gone (approval pending, no request), and with the scope's gate turned
+// on for an admission made while it was off; a scope whose gate is off gets
+// the block rules only.
+func TestRecheckTaskAdmission(t *testing.T) {
+	g, _ := dialGate(t)
+	g.res.set("app.example.com", "203.0.113.7")
+	pin := g.pin("app.example.com", 443, "203.0.113.7")
+	a, err := admit(g, "app.example.com:443", TaskConnOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recheck := func() error {
+		return g.ic.RecheckTaskAdmission(context.Background(), g.scope, "artex-proxy/connect", a)
+	}
+	lookups, logged := g.res.lookups("app.example.com"), len(g.store.outcomes())
+	// The name moved to an address no pin holds: the flow is connected to
+	// the admitted one, which still passes.
+	g.res.set("app.example.com", "198.51.100.66")
+	if err := recheck(); err != nil {
+		t.Fatalf("unchanged policy: %v", err)
+	}
+	g.store.rules = []db.AssetInterceptRule{{Enabled: true, Kind: "exact_ip", Pattern: "203.0.113.7"}}
+	taskRefused(t, "rule on the admitted address", recheck(), TargetRuleBlocked)
+	g.store.rules = []db.AssetInterceptRule{{Enabled: true, Kind: "exact_domain", Pattern: "app.example.com"}}
+	taskRefused(t, "rule on the name", recheck(), TargetRuleBlocked)
+	g.store.rules = []db.AssetInterceptRule{{Enabled: true, Kind: "exact_ip", Pattern: "198.51.100.66"}}
+	if err := recheck(); err != nil {
+		t.Fatalf("a rule on an address the flow does not reach: %v", err)
+	}
+	g.store.rules = nil
+	pin.Status = db.TargetPinRevoked
+	taskRefused(t, "pin revoked", recheck(), TargetApprovalPending)
+	if g.res.lookups("app.example.com") != lookups || len(g.store.outcomes()) != logged {
+		t.Fatalf("side effects: lookups %d->%d, logged %v", lookups, g.res.lookups("app.example.com"), g.store.outcomes())
+	}
+	// Admitted while the gate was off, re-checked with it on: no pin covers it.
+	g.scope.Enabled = func() bool { return false }
+	off, err := admit(g, "other.example.com:443", TaskConnOptions{})
+	if err == nil {
+		t.Fatal("unresolvable name admitted")
+	}
+	g.res.set("other.example.com", "203.0.113.8")
+	if off, err = admit(g, "other.example.com:443", TaskConnOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.ic.RecheckTaskAdmission(context.Background(), g.scope, "x", off); err != nil {
+		t.Fatalf("gate still off: %v", err)
+	}
+	g.store.rules = []db.AssetInterceptRule{{Enabled: true, Kind: "cidr", Pattern: "203.0.113.0/24"}}
+	taskRefused(t, "gate off, rule on the address", g.ic.RecheckTaskAdmission(context.Background(), g.scope, "x", off), TargetRuleBlocked)
+	g.store.rules = nil
+	g.scope.Enabled = func() bool { return true }
+	taskRefused(t, "gate turned on", g.ic.RecheckTaskAdmission(context.Background(), g.scope, "x", off), TargetApprovalPending)
+	taskRefused(t, "no address", g.ic.RecheckTaskAdmission(context.Background(), g.scope, "x", TaskAdmission{Host: "app.example.com", Port: 443}), TargetGateUnavailable)
 }
