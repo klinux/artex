@@ -18,8 +18,9 @@ stays on the container's resolvers (no stub, no redirect).
    `artex isolation revert-layout` (below). Take a database and data backup
    first (`scripts/backup.sh`, see its header for the compose form).
 2. **Image.** Deploy a build that contains P3 and P4 (run the deploy-demo
-   workflow). `on` stays refused until the build allows it (P4a), and the
-   default stays `off`.
+   workflow). This build accepts an explicit `on` (P4a); the default stays
+   `off`, and `on` is used only once the P4c matrix passes on the deployed
+   image.
 3. **Compose.** `deploy.sh` only swaps the image. Copy the current
    `deploy/demo/compose.yml` to `/opt/artex/compose.yml` by hand: it adds
    `cap_add: [NET_ADMIN]` (the server installs the firewall in the
@@ -180,8 +181,3 @@ exercise:
     -e ARTEX_TASK_ISOLATION=off artex isolation revert-layout -data /app/data
   docker compose up -d artex
   ```
-
-  Known gap until P4a: with the shared layout, a firewall table left by an
-  earlier per-task start is not removed. Check with `docker compose exec
-  artex nft list tables` and, if `inet artex_egress` is still there, restart
-  the container (a new network namespace drops it).
