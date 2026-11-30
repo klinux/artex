@@ -1312,18 +1312,18 @@ every item is done):
   triggers); P2c-2 done (fine-grained triggers, re-check, isolation off,
   keep-alive reuse). Direct-flow teardown (conntrack, `SOCK_DESTROY`) is
   part of the P3 item below.
-- [ ] SOCKS5 UDP owner check without the `SO_REUSEADDR` ambiguity: enumerate
+- [x] SOCKS5 UDP owner check without the `SO_REUSEADDR` ambiguity: enumerate
   every candidate socket bound to the datagram's source address and port
   and fail closed when there is more than one (or when their owners
   differ), with a real test of simultaneous sockets of two uids sharing a
   port (`SO_REUSEADDR`/`SO_REUSEPORT`, as root in a user namespace). Two
-  parts, both needed. P3d (#29, on main, intermediate hardening): the
+  parts, both on main. P3d (#29, intermediate hardening): the
   enumeration refuses simultaneous overlap whenever the candidates are of
   more than one uid (see "P3d status"); it cannot see a second uid that
   shares the port, sends and closes before the lookup. P3a (#30): the
   send-time binding of each relay port to its owner (`meta skuid`), installed
   before the `UDP ASSOCIATE` reply, with the real send-then-close test, closes
-  that race. Mark done once #30 is on main.
+  that race (TestRelayOwnerNetns, on and audit).
 - [ ] P3 firewall (nft ruleset and DNS stub), so a process cannot bypass the
   proxies. P3a done (ruleset wired, sets fed by pins, watchdog, fail closed,
   NET_ADMIN, SOCKS5 UDP relay ports bound to their owner); left: the DNS
