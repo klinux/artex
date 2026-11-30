@@ -20,10 +20,8 @@ import (
 // (design 5.7: "policed uid without scope or unknown uid -> refuse"). The
 // server's own connections (uid 0) never reach the gate.
 //
-// It is installed only when isolation enforces (ARTEX_TASK_ISOLATION=on),
-// which the start-up still refuses (isolationEnforcementAvailable) until the
-// connection registry (P2c, closing on every trigger of 5.7.1) and the
-// firewall (P3) exist; tests install it directly.
+// It is installed only when isolation enforces (ARTEX_TASK_ISOLATION=on, an
+// explicit opt-in; the default is off).
 type taskGate struct {
 	scope func(pgdb.TargetScopeRef) (intercept.TargetScope, bool)
 	ic    *intercept.Interceptor

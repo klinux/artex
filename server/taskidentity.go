@@ -24,13 +24,14 @@ import (
 const (
 	// The shared -> per-task layout migration (design 5.3, ApplyTaskLayout).
 	layoutMigrationAvailable = true
-	// Per-task spawning (P1), the proxy gate (P2b, taskGate), the connection
-	// registry (P2c) and the per-uid firewall (P3a, egressfirewall.go) exist;
-	// the DNS stub (P3b), the direct-flow teardown (P3c) and the SOCKS5 UDP
-	// owner fix (P3d) do not. Until the pre-`on` checklist of the design is
-	// done ARTEX_TASK_ISOLATION=on is refused at start-up (design 5.10, 5.11);
-	// the enforcing paths run in tests only.
-	isolationEnforcementAvailable = false
+	// Every enforcing piece exists: per-task spawning (P1), the proxy gate
+	// (P2b, taskGate), the connection registry (P2c), the per-uid firewall
+	// (P3a), the DNS stub (P3b), the direct-flow teardown (P3c) and the SOCKS5
+	// UDP owner checks (P3d, P3a relay binding); the pre-`on` checklist of the
+	// design is complete. An explicit ARTEX_TASK_ISOLATION=on is therefore
+	// accepted. The default stays off (execid.ParseMode); flipping it is the
+	// last step of P4, after the real-tools matrix and the rollback drill.
+	isolationEnforcementAvailable = true
 )
 
 // TaskIsolation is the start-up state of per-task isolation.
