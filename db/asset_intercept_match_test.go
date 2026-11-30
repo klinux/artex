@@ -1,6 +1,9 @@
 package db
 
-import "testing"
+import (
+	"net/netip"
+	"testing"
+)
 
 func rule(kind, pattern string, enabled bool) AssetInterceptRule {
 	return AssetInterceptRule{Kind: kind, Pattern: pattern, Enabled: enabled}
@@ -126,5 +129,41 @@ func TestAssetInterceptCandidates(t *testing.T) {
 	_, ips, _ := b.interceptCandidates()
 	if r, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{rule("cidr", "10.0.0.0/8", true)}, nil, ips, nil); !ok {
 		t.Fatalf("an IP in a URL should be hit by CIDR, ips=%v rule=%+v", ips, r)
+	}
+}
+
+func TestMatchAssetInterceptRulesPrefix(t *testing.T) {
+	cases := []struct {
+		name   string
+		rule   AssetInterceptRule
+		prefix string
+		want   bool
+	}{
+		{"cidr inside the range", rule("cidr", "10.20.1.0/24", true), "10.20.0.0/16", true},
+		{"cidr holding the range", rule("cidr", "10.0.0.0/8", true), "10.20.0.0/16", true},
+		{"cidr partly overlapping", rule("cidr", "10.20.255.0/23", true), "10.20.255.0/24", true},
+		{"cidr written unmasked", rule("cidr", "10.20.1.9/24", true), "10.20.0.0/16", true},
+		{"cidr in mapped form", rule("cidr", "::ffff:10.20.1.0/120", true), "10.20.0.0/16", true},
+		{"cidr outside", rule("cidr", "10.21.0.0/16", true), "10.20.0.0/16", false},
+		{"cidr v6 inside", rule("cidr", "2001:db8:1::/48", true), "2001:db8::/32", true},
+		{"cidr v6 vs v4", rule("cidr", "::/0", true), "10.20.0.0/16", false},
+		{"exact_ip inside", rule("exact_ip", "10.20.3.4", true), "10.20.0.0/16", true},
+		{"exact_ip mapped inside", rule("exact_ip", "::ffff:10.20.3.4", true), "10.20.0.0/16", true},
+		{"exact_ip outside", rule("exact_ip", "10.21.3.4", true), "10.20.0.0/16", false},
+		{"exact_ip equal to a single address", rule("exact_ip", "203.0.113.5", true), "203.0.113.5/32", true},
+		{"fuzzy_ip in a small range", rule("fuzzy_ip", ".0.77", true), "10.20.0.0/24", true},
+		{"fuzzy_ip absent from a small range", rule("fuzzy_ip", ".9.", true), "10.20.0.0/24", false},
+		{"fuzzy_ip over a large range fails closed", rule("fuzzy_ip", "999", true), "10.20.0.0/16", true},
+		{"disabled rule", rule("cidr", "10.20.1.0/24", false), "10.20.0.0/16", false},
+		{"domain rule never matches a range", rule("exact_domain", "10.20.0.0/16", true), "10.20.0.0/16", false},
+		{"bad cidr pattern", rule("cidr", "10.20.1.0", true), "10.20.0.0/16", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, _, got := MatchAssetInterceptRulesPrefix([]AssetInterceptRule{c.rule}, netip.MustParsePrefix(c.prefix))
+			if got != c.want {
+				t.Fatalf("got %v, want %v", got, c.want)
+			}
+		})
 	}
 }

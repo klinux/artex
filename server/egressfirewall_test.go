@@ -206,6 +206,38 @@ func TestPinAllows(t *testing.T) {
 	}
 }
 
+// TestPinAllowsRangeOverlap: a block rule anywhere inside a pinned network
+// takes the whole network out of the direct allow list, whatever the rule's
+// spelling; a rule outside it leaves it in.
+func TestPinAllowsRangeOverlap(t *testing.T) {
+	cfg := egressfw.Config{Table: firewallTable, Policed: []egressfw.UIDRange{{First: 20000, Last: 29999}}}
+	cases := []struct {
+		name string
+		rule pgdb.AssetInterceptRule
+		pin  string
+		kept bool
+	}{
+		{"cidr inside the pinned network", pgdb.AssetInterceptRule{Kind: "cidr", Pattern: "10.20.1.0/24"}, "10.20.0.0/16", false},
+		{"exact_ip inside the pinned network", pgdb.AssetInterceptRule{Kind: "exact_ip", Pattern: "10.20.3.4"}, "10.20.0.0/16", false},
+		{"cidr partly overlapping", pgdb.AssetInterceptRule{Kind: "cidr", Pattern: "10.20.254.0/23"}, "10.20.255.0/24", false},
+		{"cidr holding the pin", pgdb.AssetInterceptRule{Kind: "cidr", Pattern: "10.0.0.0/8"}, "10.20.0.0/16", false},
+		{"cidr outside", pgdb.AssetInterceptRule{Kind: "cidr", Pattern: "10.21.0.0/16"}, "10.20.0.0/16", true},
+		{"exact_ip outside", pgdb.AssetInterceptRule{Kind: "exact_ip", Pattern: "10.21.3.4"}, "10.20.0.0/16", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			c.rule.Enabled = true
+			allow, dropped := pinAllows(cfg, []*pgdb.TargetPin{pin(c.pin, 0, c.pin)}, []pgdb.AssetInterceptRule{c.rule}, false)
+			if kept := len(allow) == 1; kept != c.kept {
+				t.Fatalf("kept %v, want %v: allow %v, dropped %q", kept, c.kept, allow, dropped)
+			}
+			if !c.kept && (len(dropped) != 1 || !strings.Contains(dropped[0], "blocked by an asset rule")) {
+				t.Fatalf("dropped %q", dropped)
+			}
+		})
+	}
+}
+
 func TestFirewallReconcileAndEnsure(t *testing.T) {
 	ctx := context.Background()
 	fw, k, src, _ := testFirewall(t, true)

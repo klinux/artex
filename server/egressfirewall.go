@@ -266,9 +266,9 @@ func (fw *taskFirewall) allowFor(ctx context.Context, cfg egressfw.Config, uid u
 // pinAllows turns the active pins of a scope into direct allow entries (D3):
 // the approved addresses of each pin that compares addresses, on the pin's
 // port (TCP and UDP) or every port. Name-only pins, and every pin when
-// nameOnlyAll, add nothing. Entries an asset block rule matches, or that the
-// ruleset would refuse (overlapping the deny set), are left out and listed
-// in dropped.
+// nameOnlyAll, add nothing. Entries an asset block rule matches anywhere in
+// their range, or that the ruleset would refuse (overlapping the deny set),
+// are left out whole and listed in dropped.
 func pinAllows(cfg egressfw.Config, pins []*pgdb.TargetPin, rules []pgdb.AssetInterceptRule, nameOnlyAll bool) (allow []egressfw.Allow, dropped []string) {
 	if nameOnlyAll {
 		return nil, nil
@@ -300,11 +300,14 @@ func pinAllows(cfg egressfw.Config, pins []*pgdb.TargetPin, rules []pgdb.AssetIn
 				dropped = append(dropped, fmt.Sprintf("pin %s: address %q is not an IP or a network, left out", key, raw))
 				continue
 			}
-			ips := []string{raw}
-			if !pfx.IsSingleIP() {
-				ips = append(ips, pfx.Addr().String())
+			// The whole entry is left out when a rule matches its spelling or
+			// any address of its range: a block rule inside a pinned network
+			// takes the network out (conservative; no range subtraction).
+			r, hit := pgdb.AssetInterceptRule{}, false
+			if r, _, hit = pgdb.MatchAssetInterceptRules(rules, nil, []string{raw}, nil); !hit {
+				r, _, hit = pgdb.MatchAssetInterceptRulesPrefix(rules, pfx)
 			}
-			if r, _, hit := pgdb.MatchAssetInterceptRules(rules, nil, ips, nil); hit {
+			if hit {
 				dropped = append(dropped, fmt.Sprintf("pin %s: %s blocked by an asset rule (%s), left out", key, raw, r.Reason()))
 				continue
 			}
