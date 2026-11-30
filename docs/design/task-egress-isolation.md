@@ -1167,6 +1167,9 @@ enforcing ruleset runs in tests only.
   only). `audit` renders `Config.Audit` (log, count, accept); `on` enforces.
   With the per-task layout and the flag `off`, a table left by an earlier
   start is deleted.
+  Known gap (review of #30, before the P4 rollback drill): with the shared
+  layout `StartTaskFirewall` returns before that delete, so a table left by
+  an earlier per-task start survives a revert to the shared layout.
 - Lifecycle. `EnsureTaskIdentity` (every admission path) installs the uid's
   chain and sets (`RenderTaskUpdate`) before the uid's first process. The
   release closes the network first: `beginScopeRelease` removes the chain
@@ -1214,8 +1217,12 @@ enforcing ruleset runs in tests only.
   a delta): `pinned_ips` on port 0 = whole host, port p = TCP and UDP p, a CIDR
   pin an interval. Left out: name-only pins, every pin while the global egress
   proxy is set (it chooses the address, and a direct connection would bypass
-  it), addresses an asset block rule matches (the pin's name or the address),
-  and addresses overlapping the deny set (one bad pin cannot refuse the whole
+  it), addresses an asset block rule matches (the pin's name, the address's
+  spelling, or any address of its range: `db.MatchAssetInterceptRulesPrefix`
+  compares a cidr rule by overlap, an exact_ip rule by containment, a
+  fuzzy_ip rule over the addresses of a range of at most 256, failing closed
+  above; a hit takes the whole entry out, no range subtraction; review of
+  #30), and addresses overlapping the deny set (one bad pin cannot refuse the whole
   render); each is logged. Nothing is resolved again. Deny besides the
   built-ins: the container's own addresses and their networks (the Docker
   subnet) and the database host. A scope whose target gate is off still gets
