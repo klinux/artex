@@ -1262,9 +1262,9 @@ enforcing ruleset runs in tests only.
   netns test checks both a plain task uid and a process started through the
   real drop shim (CapBnd without them, `nft` refused with EPERM, table
   unchanged).
-- Seams. P3b: `firewallOptions.DNSStub` renders the redirect mode once the
-  stub exists; until then DNS is accepted to the `/etc/resolv.conf` resolvers
-  on port 53, matched before NAT (Docker's 127.0.0.11 included). P3c:
+- Seams. P3b: done, see "P3b status" (in `on` every port-53 packet goes to
+  the DNS stub; `audit` and `ARTEX_TASK_DNS=resolvers` keep the
+  `/etc/resolv.conf` resolvers on port 53, matched before NAT). P3c:
   `firewallOptions.Teardown` gets the removed destinations after every
   narrowing update and release (conntrack by mark, `SOCK_DESTROY`); unset, a
   revoked direct flow is rejected from its next outgoing packet. Done in P3c
@@ -1442,23 +1442,38 @@ ended before any agent process may start.
   may start; conntrack(8), when installed, checks the entries.
 
 P3b status (implemented; `dnsstub/`, `server/taskdns.go`,
-`egressfw/ruleset.go`, `egressfw/state.go`, `egressfw/sockowner*.go`). The
-DNS stub of 5.6 runs and the firewall renders the redirect mode: every
-port-53 packet of a policed uid reaches the stub only.
+`egressfw/ruleset.go`, `egressfw/state.go`, `egressfw/sockowner*.go`;
+revised after the owner review of #33). In `on` the DNS stub of 5.6 runs
+and the firewall renders the redirect mode: every port-53 packet of a
+policed uid reaches the stub only, within a per-uid kernel rate limit.
 
-- Start-up. `StartTaskFirewall` starts the stub before the first render
-  (`startTaskDNS`): `127.0.0.1:5353` UDP and TCP, plus `[::1]:5353` when
-  the container has IPv6; upstreams are the resolvers of
-  `/etc/resolv.conf` (Docker's 127.0.0.11), tried in order, the stub's own
-  address left out. The firewall then renders `dns_redirect` (nat output,
-  priority -101, before Docker's own NAT for 127.0.0.11): a policed uid's
-  TCP and UDP port 53 is translated to the stub whatever resolver the tool
+- Modes. `on`: `StartTaskFirewall` starts the stub before the first render
+  (`startTaskDNS`) on `127.0.0.1:<port>` UDP and TCP, plus `[::1]:<port>`
+  when the container has IPv6; `ARTEX_TASK_DNS_PORT` sets the port (default
+  15353: not the mDNS port, and no privileged port is relied on, since
+  `ip_unprivileged_port_start` varies; the port is held instead, below).
+  Upstreams are the resolvers of `/etc/resolv.conf` (Docker's 127.0.0.11),
+  tried in order. The firewall renders `dns_redirect` (nat output,
+  priority -101, before Docker's own NAT for 127.0.0.11): TCP and UDP port
+  53 of a policed uid is translated to the stub whatever resolver the tool
   chose (its own list, Docker's, a pinned host). `ARTEX_TASK_DNS=resolvers`
-  keeps the P3a mode (resolvers accepted on port 53 before NAT, no
-  redirect).
-- IPv6. Without the IPv6 stub, IPv6 port 53 is refused in `policed` before
-  the task dispatch, so an any-port pin of an IPv6 host is no resolver
-  either (audit: logged and counted).
+  keeps the P3a mode. `audit` always renders the resolvers mode and starts
+  no stub (owner decision): audit confines nothing, so it must not change
+  the effective resolver, refuse queries or rate-limit them.
+- IPv6. With the IPv6 stub, IPv6 port 53 is redirected to it; without it,
+  IPv6 port 53 is refused in `policed` before the task dispatch, so an
+  any-port pin of an IPv6 host is no resolver either.
+- Rate limit, kernel first. In redirect mode the first rules of `policed`
+  count every packet to the stub (redirected, or sent to it directly)
+  against its uid: a dynamic set keyed by `meta skuid`, `update @dns_rate
+  { meta skuid limit rate over 500/second burst 1000 packets }`; over the
+  cap a packet is rejected before the stub sees it. One uid flooding does
+  not starve another. The watchdog expects the set by presence (its
+  elements follow the traffic). The stub's own token bucket is the second
+  line: per uid when the source socket is attributed, one shared bucket
+  for the unattributed (per-address buckets let a send-and-close client
+  from varied loopback addresses earn fresh bursts), in a map bounded at
+  4096 (least recently used evicted).
 - Policy (D2: DNS exfiltration through the resolvers is the accepted
   residual). Forward only: one message to the first upstream that answers,
   over the protocol the query came in on (a truncated UDP answer passes
@@ -1467,59 +1482,70 @@ port-53 packet of a policed uid reaches the stub only.
   proxies and are untouched. Refused: AXFR and IXFR (REFUSED: a stream the
   stub does not relay), opcodes other than QUERY (NOTIMP) and messages with
   other than one question (FORMERR, by the server's accept function),
-  responses (dropped, no answer), a client over its token bucket (REFUSED,
-  500/s with a burst of 1000 per client). Upstream failure, or no upstream
-  at all: SERVFAIL (no DNS, not broken).
-- Attribution (logging and rate limiting only, nothing is decided on it).
-  A redirected query's client socket is connected to the resolver it
+  responses (dropped), a client over its bucket (REFUSED). Upstream
+  failure, or no upstream at all: SERVFAIL (no DNS, not broken).
+- Attribution (logging and the stub's bucket only, nothing is decided on
+  it). A redirected query's client socket is connected to the resolver it
   chose, not to the stub, so `egressfw.SourceOwner` dumps the UDP or TCP
   sockets of the source port (sock_diag) and refuses to guess: no
   candidate or candidates of more than one uid is "unknown"; TCP takes
-  client sockets with the exact source address only (no listener,
-  timewait or request socket, which report uid 0). The bucket is per uid
-  when known, else per source address. Each query is logged (uid, qname,
-  qtype, rcode, up to four answers), rate limited (20 lines/s) with a
-  count of the lines left out.
-- The stub's port. Bound without `SO_REUSEADDR` and kept for the life of
-  the server, so no task uid can bind it (UDP or TCP, specific or
-  wildcard) while the stub runs; a process that did would receive every
-  task's queries. A busy port at start names its holder's uid in the log.
-- Fail closed (5.10). The stub cannot start: in `on` the redirect is
-  rendered anyway (DNS fails, no packet reaches a resolver),
-  `firewallOptions.DNSReady` makes `spawnAllowed` refuse every agent
-  process, and the start is retried every 10 s, IPv4 only (the ruleset
-  was rendered without the IPv6 stub, so IPv6 port 53 stays refused). In
-  `audit` the resolvers mode is used instead (audit confines nothing). A
-  listener that stops serving later is reported by `DNSReady` as well.
+  client sockets with the exact source address only. Each query is logged
+  (uid, qname, qtype, rcode, up to four answers), 20 lines/s with a count
+  of the lines left out.
+- The port is never free while the server lives (owner decision). The
+  server binds the stub's UDP and TCP sockets once, without
+  `SO_REUSEADDR` (the guardian, independent of the serving loop), and
+  serves `dup(2)` copies of them through a `dnsstub.Stub`. A Stub that
+  stops (its listener dies) leaves the port bound, so no task process can
+  bind it and receive the other tasks' queries; the supervisor (every 1 s)
+  starts a new Stub on new copies. Meanwhile `DNSReady` makes
+  `spawnAllowed` refuse every agent process, and queries of the running
+  ones queue or time out without reaching a resolver. Socket activation
+  or a separate process would be stronger; not needed now.
+- Fail closed (5.10). The guardian cannot be bound at start (the port is
+  busy; the log names the holder's uid): the redirect is rendered anyway
+  (DNS fails), process starts are refused, and binding is retried by the
+  supervisor, IPv4 only (the ruleset was rendered without the IPv6 stub,
+  so IPv6 port 53 stays refused).
 - Watchdog. `dns_redirect` counts as present only on the output hook at
   priority -101 (a chain moved after Docker's NAT would let 127.0.0.11 be
-  translated first); its rule count and the `policed` rules, IPv6 refusal
-  included, are in `Expect`.
-- Not in P3b: tools that must reach a target's authoritative server
-  directly (`dig @ns.target`, AXFR or `version.bind` tests) now get the
-  recursive resolver's answer or a refusal: every port-53 packet goes to
-  the stub (D2). Direct port 53 to a pinned target would need a per-uid
-  exception in the NAT chain (open question for the owner). A DNS-redirect
-  NAT binding is not dropped on revocation (P3c).
+  translated first); its rule count, the `policed` rules (rate limit and
+  IPv6 refusal included) and the presence of `dns_rate` are in `Expect`.
+- Deferred (owner decision D1 of the review): tools that must reach a
+  target's authoritative server directly (`dig @ns.target`, AXFR,
+  `version.bind`) get the recursive resolver's answer or a refusal. No
+  automatic per-pin exception: P4+ may add an explicit opt-in per scope and
+  exact destination, preferably forwarded by the stub, not a NAT exception
+  (which would reopen an opaque channel on port 53). A DNS-redirect NAT
+  binding is not dropped on revocation (P3c).
 - Tests: `dnsstub/stub_test.go` (UDP and TCP forwarding, truncation passed
   through, AXFR/IXFR/UPDATE/two questions refused without reaching the
-  upstream, responses unanswered, rate limit per uid and per source,
-  upstream down and fallback to the next, no upstream, start refusals,
-  busy port, port held against UDP/wildcard/TCP binds, IPv6 optional, log
-  rate limit); `egressfw` (`TestRenderDNSRedirectNoStub6`,
-  `TestParseStateDNSRedirectPriority`, `TestSourceOwnerDecision`,
-  `TestSourceOwnerSelf`); `server/taskdns_test.go` (redirect rendered with
-  the bound stub, resolvers mode, busy port: audit falls back, on keeps the
-  redirect, names the holder, refuses spawns and recovers once the port is
-  free); netns (`ARTEX_NETNS_TEST=1 ... -test.run '^TestDNSStubNetns$'`):
-  UDP and TCP queries of a task uid, a uid without a chain and 10001 to a
-  decoy of their own, Docker's 127.0.0.11, an any-port pinned host and the
-  upstream itself are all answered by the upstream through the stub and no
-  decoy sees one; IPv6 port 53 refused without an IPv6 stub, also to a
-  pinned IPv6 host; the server is not redirected; AXFR and IXFR refused and
-  logged with the task's uid; with the stub down every query fails,
-  nothing reaches a resolver and no process may start; while the stub runs
-  a task uid cannot bind its port.
+  upstream, responses unanswered, rate limit per uid, one shared bucket
+  for the unattributed, bucket map bounded, upstream down and fallback,
+  no upstream, start refusals, busy port, port held against UDP/wildcard/
+  TCP binds, held sockets: the port stays bound after a Stub stops and a
+  new Stub serves it, a killed listener reported, IPv6 optional, log rate
+  limit); `egressfw` (`TestRenderDNSRedirectNoStub6`,
+  `TestRenderDNSRateLimit`, `TestParseStateDNSRedirectPriority`,
+  `TestParseStateDNSRate`, `TestSourceOwnerDecision`,
+  `TestSourceOwnerSelf`); `server/taskdns_test.go` (port setting; audit:
+  no stub, resolvers rendered, port untouched; on: redirect and rate limit
+  rendered, port held; resolvers mode; restart: the port held while the
+  Stub is down, a new Stub answers, released when the server stops; busy
+  port: holder named, spawns refused, recovered); netns
+  (`ARTEX_NETNS_TEST=1 ... -test.run '^TestDNSStubNetns$'`, through
+  `startTaskDNS`): UDP and TCP queries of a task uid, a uid without a chain
+  and 10001 to a decoy of their own, Docker's 127.0.0.11, an any-port
+  pinned host and the upstream itself are all answered by the upstream
+  through the stub and no decoy sees one; IPv6 port 53 goes to the IPv6
+  stub (refused without one); the server is not redirected; AXFR and IXFR
+  refused and logged with the task's uid; a flood of 3000 datagrams as one
+  uid is cut by the kernel limit (2757 dropped, 200 reached the upstream
+  at a test cap of 200/s) while another uid still resolves; the serving
+  loop killed: a task uid cannot bind the port (UDP or TCP), queries reach
+  no resolver, no process may start, then the supervisor restarts the stub
+  and queries are answered; audit: no stub, no redirect, the task's own
+  resolver answers.
 
 Before `on` (checklist; `isolationEnforcementAvailable` stays false until
 every item is done):
@@ -1664,7 +1690,7 @@ flag; with layout `shared` and flag `off` nothing changes.
 | P0 | This document and the `egressfw` prototype | done |
 | P1 | (P1c done: release lifecycle draining → stop-and-join → reap → IPC and file cleanup → released, quarantine with reason and retry, writable-mount sweeper, Norma output ownership. P1b done: per-scope identity for Bash, custom tools, stdio MCP, the shared browser and the file tools; per-task layout, idempotent migration, `revert-layout`, reap on release, self-test extension. P1a done: flag, `exec_layout` and transition rules, `exec_identities` allocator with epochs, sweep interface defaulting to "not clean", allocation at task admission/chat/conversation start, `Manager.TaskIdentity` for the spawn sites.) Identity and filesystem foundation: `exec_identities` with epochs and monotonic allocation, identity in ctx for bash/custom tools/MCP/browser/file tools, per-task layout and migration, home/tmp/spill/scripts, umask, archive restore; release: reap + verification, best-effort IPC/shm/tmp cleanup, start-up writable-mount sweep; `exec_layout` state, flag transitions and `revert-layout`; self-test extension; root tests. Slice: `SocketOwner` logging (audit only) to validate attribution early. | 12-15 days |
 | P2 | (P2b done: go-mitmproxy dial hook (D5), per-task gate on CONNECT/plain HTTP/SOCKS5 TCP+UDP/transparent with exact-address dials, tunnel retarget refusal, per-connection upstream pools, D7, D8, recon sources (D6) with audit log, SOCKS5 UDP datagram owner check; enforced only in `on`, still refused. P2a done: sock_diag `SocketOwner`, uid→scope from active identities, attribution of the recording proxy, SOCKS5 and transparent listeners, scope columns in the traffic store, audit log with gate dry run, CDP proxy owner check.) Proxy attribution and per-task gating: sock_diag `SocketOwner`, uid→scope registry, MITM addon + go-mitmproxy dial hook (D5), SOCKS5/transparent scope in ctx, CDP proxy owner check, platform 403 codes, D7/D8, recon-sources list (D6) with audit log; per-scope connection registry and teardown on every trigger, tests per path. | 9-11 days |
-| P3 | (P3b done: DNS stub with every port-53 packet of the task uids redirected to it, IPv6 port 53 refused without an IPv6 stub, fail closed. P3a done: `egressfw` wired behind the flag, start-up install before any agent, pin feeder with per-uid atomic updates and reconciliation, own-address/subnet/DB deny, `RenderLocal` for the CDP port, generation watchdog, fail closed, compose `NET_ADMIN`.) Firewall and DNS: `egressfw` wired behind the flag, start-up ordering and fail-closed checks, pin/scope feeder and reconciliation, own-address/DB deny, ct mark + conntrack flush + `SOCK_DESTROY` on revocation, DNS stub, `RenderLocal` for the CDP port, watchdog, compose `NET_ADMIN`, docs. | 7-9 days |
+| P3 | (P3b done: DNS stub in `on` with every port-53 packet of the task uids redirected to it under a per-uid kernel rate limit, guardian sockets and restart, audit unchanged, fail closed. P3a done: `egressfw` wired behind the flag, start-up install before any agent, pin feeder with per-uid atomic updates and reconciliation, own-address/subnet/DB deny, `RenderLocal` for the CDP port, generation watchdog, fail closed, compose `NET_ADMIN`.) Firewall and DNS: `egressfw` wired behind the flag, start-up ordering and fail-closed checks, pin/scope feeder and reconciliation, own-address/DB deny, ct mark + conntrack flush + `SOCK_DESTROY` on revocation, DNS stub, `RenderLocal` for the CDP port, watchdog, compose `NET_ADMIN`, docs. | 7-9 days |
 | P4 | Rollout: real-tools matrix in the image (CI with a lab target), skill/tool wrapper updates (explicit proxy flags), audit-mode release and calibration, rollback drill (shared→on→off→on, `revert-layout`), flip the default. | 5-6 days |
 | P5 (optional) | Redirect unlisted TCP to the transparent listener (D4), allow-by-DNS-answer (D3), google/nftables netlink backend, IPv6 for the transparent listener. | 5-8 days |
 
