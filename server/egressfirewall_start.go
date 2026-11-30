@@ -75,6 +75,7 @@ func (m *Manager) firewallOptions(iso TaskIsolation, priv ExecPrivilege) firewal
 		// then its conntrack entries by mark.
 		Teardown:   directFlowTeardown,
 		Probe:      egressfw.ProbeTeardown,
+		Sweep:      sweepDirectFlows,
 		FailClosed: m.firewallFailClosed,
 	}
 }
@@ -150,6 +151,18 @@ func directFlowTeardown(_ context.Context, uid uint32, removed, keep []egressfw.
 	if socks > 0 || entries > 0 {
 		log.Printf("[isolation/firewall] uid %d: %d direct socket(s) destroyed, %d conntrack entr(ies) deleted", uid, socks, entries)
 	}
+	return errors.Join(serr, cerr)
+}
+
+// sweepDirectFlows is the start-up sweep: the sockets of policed uids to
+// destinations they do not keep are destroyed, then the conntrack entries
+// marked with a policed uid that are not kept are deleted. A socket opened
+// before any table existed has no marked entry; destroying it is enough (an
+// unmarked entry cannot carry a packet past the sets).
+func sweepDirectFlows(s egressfw.Sweep) error {
+	socks, serr := egressfw.SweepSockets(s)
+	entries, cerr := egressfw.SweepConntrack(s)
+	log.Printf("[isolation/firewall] start-up sweep: %d direct socket(s) destroyed, %d conntrack entr(ies) deleted", socks, entries)
 	return errors.Join(serr, cerr)
 }
 

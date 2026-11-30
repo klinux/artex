@@ -518,6 +518,94 @@ func TestFirewallTeardownProbe(t *testing.T) {
 	}
 }
 
+// TestFirewallStartupSweep: once, after the probe and before the firewall
+// is healthy, every policed uid's flows not kept are swept: a uid with a
+// chain keeps its pins and the local listeners and DNS, any other policed
+// uid only the latter. A failure keeps the firewall unhealthy and fails
+// every uid closed until the watchdog's render sweeps successfully; audit
+// skips it.
+func TestFirewallStartupSweep(t *testing.T) {
+	saved := firewallTeardownBackoff
+	firewallTeardownBackoff = []time.Duration{0, 0}
+	t.Cleanup(func() { firewallTeardownBackoff = saved })
+	ctx := context.Background()
+	fw, _, src, fc := testFirewall(t, true)
+	var order []string
+	fw.o.Probe = func() error { order = append(order, "probe"); return nil }
+	var sweepErr error
+	var got egressfw.Sweep
+	fw.o.Sweep = func(s egressfw.Sweep) error {
+		order = append(order, "sweep")
+		if fw.healthy {
+			t.Error("the sweep must run before the firewall is healthy")
+		}
+		got = s
+		return sweepErr
+	}
+	src.active = []firewallScope{{UID: 20001, Scope: fwTaskA}}
+	src.set(fwTaskA, pin("a.example", 0, "203.0.113.10"))
+	sweepErr = errors.New("ctnetlink: simulated failure")
+	if err := fw.reconcile(ctx, "start-up"); err == nil || !strings.Contains(err.Error(), "sweep") {
+		t.Fatalf("start-up with a failing sweep: %v", err)
+	}
+	if strings.Join(order, " ") != "probe sweep sweep sweep" {
+		t.Fatalf("probe once, then the sweep with two retries: %q", order)
+	}
+	if fw.spawnAllowed(20001) == nil || len(fc.got()) != 2 {
+		t.Fatalf("a failed sweep: no spawn, every uid fails closed: %v", fc.got())
+	}
+	sweepErr = nil
+	if _, err := fw.check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fw.spawnAllowed(20001) != nil {
+		t.Fatal("the watchdog's render swept and recovered")
+	}
+	keeps := func(uid uint32, dst string, proto uint8, port uint16) bool {
+		a := netip.MustParseAddr(dst)
+		for _, k := range got.Keep(uid) {
+			if k.Prefix.Contains(a) && (k.Port == 0 || k.Port == port && (k.Proto == egressfw.ProtoAny ||
+				k.Proto == egressfw.ProtoTCP && proto == 6 || k.Proto == egressfw.ProtoUDP && proto == 17)) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, c := range []struct {
+		uid   uint32
+		dst   string
+		proto uint8
+		port  uint16
+		want  bool
+	}{
+		{20001, "203.0.113.10", 6, 443, true}, // its pin
+		{20001, "127.0.0.1", 6, 8788, true},   // the proxy
+		{20001, "127.0.0.11", 17, 53, true},   // the resolver
+		{20001, "203.0.113.11", 6, 443, false},
+		{20002, "203.0.113.10", 6, 443, false}, // no chain: not A's pin
+		{20002, "127.0.0.1", 6, 8788, true},
+		{10001, "127.0.0.11", 6, 53, true},
+	} {
+		if k := keeps(c.uid, c.dst, c.proto, c.port); k != c.want {
+			t.Errorf("keep uid %d -> %s:%d: %v, want %v", c.uid, c.dst, c.port, k, c.want)
+		}
+	}
+	if !got.Policed(20002) || !got.Policed(10001) || got.Policed(0) {
+		t.Fatal("the sweep's policed set is the ruleset's")
+	}
+	n := len(order)
+	if err := fw.reconcile(ctx, "periodic reconciliation"); err != nil || len(order) != n {
+		t.Fatalf("the sweep runs once: %q, %v", order[n:], err)
+	}
+
+	audit, _, asrc, _ := testFirewall(t, false)
+	audit.o.Sweep = func(egressfw.Sweep) error { t.Error("audit must not sweep"); return nil }
+	asrc.active = []firewallScope{{UID: 20001, Scope: fwTaskA}}
+	if err := audit.reconcile(ctx, "start-up"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestFirewallTeardownUnsupported: a kernel without SOCK_DESTROY at run
 // time fails the uid closed in `on`, without retries.
 func TestFirewallTeardownUnsupported(t *testing.T) {

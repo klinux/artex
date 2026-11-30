@@ -150,6 +150,12 @@ type firewallOptions struct {
 	// unhealthy (no agent process starts) and is tried again by the
 	// watchdog. nil: no probe.
 	Probe func() error
+	// Sweep ends, once, after the probe and before the firewall is
+	// healthy, every direct flow of a policed uid that the current
+	// configuration does not keep (start-up: nothing tells what an earlier
+	// server process allowed). In `on` a failure is handled like a failed
+	// probe; audit only logs. nil: no sweep.
+	Sweep func(egressfw.Sweep) error
 	// FailClosed stops what a uid runs when the firewall cannot confine it:
 	// reap its processes, revoke its proxied flows. scope is nil for the
 	// untasked executor.
@@ -186,6 +192,8 @@ type taskFirewall struct {
 	deferred []firewallFailure
 	// probed: Probe has passed (or failed in audit, where it is only logged).
 	probed bool
+	// swept: the start-up sweep has run (or was skipped in audit).
+	swept bool
 }
 
 // firewallRelay is one relay binding; id tells a later association that got
@@ -483,8 +491,9 @@ func (fw *taskFirewall) reconcileLocked(ctx context.Context, why string) error {
 }
 
 // startupGateLocked runs, once, what must hold before the firewall is
-// healthy after its first render: the teardown probe. In `on` an error keeps
-// the firewall unhealthy; in audit it is logged. fw.mu held.
+// healthy after its first render: the teardown probe, then the start-up
+// sweep. In `on` an error keeps the firewall unhealthy; in audit it is
+// logged. fw.mu held.
 func (fw *taskFirewall) startupGateLocked(ctx context.Context) error {
 	if !fw.probed && fw.o.Probe != nil {
 		if err := fw.o.Probe(); err != nil {
@@ -497,7 +506,56 @@ func (fw *taskFirewall) startupGateLocked(ctx context.Context) error {
 		}
 		fw.probed = true
 	}
+	if !fw.swept && fw.o.Sweep != nil {
+		if !fw.o.Enforce {
+			log.Printf("[isolation/firewall] audit: the start-up sweep of direct flows is skipped (audit confines nothing)")
+			fw.swept = true
+			return nil
+		}
+		if err := fw.sweepLocked(ctx); err != nil {
+			return fmt.Errorf("the start-up sweep of direct flows failed: %w", err)
+		}
+		fw.swept = true
+	}
 	return nil
+}
+
+// sweepLocked ends every direct flow of a policed uid not kept by the
+// rendered state ("universe minus the kept list"): a uid with a chain keeps
+// its allow list, and every policed uid keeps what the ruleset lets it reach
+// anyway (local listeners, DNS or the DNS stub, the SOCKS5 UDP relays).
+// Retried like a teardown. fw.mu held.
+func (fw *taskFirewall) sweepLocked(ctx context.Context) error {
+	cfg := fw.cfg
+	reach := cfg.Reachable()
+	tasks := make(map[uint32][]egressfw.Allow, len(fw.tasks))
+	for uid, t := range fw.tasks {
+		tasks[uid] = append(append([]egressfw.Allow(nil), t.Allow...), reach...)
+	}
+	sw := egressfw.Sweep{
+		Policed: cfg.PolicesUID,
+		Keep: func(uid uint32) []egressfw.Allow {
+			if k, ok := tasks[uid]; ok {
+				return k
+			}
+			return reach
+		},
+	}
+	var err error
+	for i := 0; ; i++ {
+		if err = fw.o.Sweep(sw); err == nil {
+			return nil
+		}
+		log.Printf("[isolation/firewall] start-up sweep (try %d): %v", i+1, err)
+		if i == len(firewallTeardownBackoff) || errors.Is(err, egressfw.ErrDestroyUnsupported) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(err, ctx.Err())
+		case <-time.After(firewallTeardownBackoff[i]):
+		}
+	}
 }
 
 // failAllLocked fails every uid with a chain, and the untasked executor,
