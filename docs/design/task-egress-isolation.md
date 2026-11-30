@@ -1166,11 +1166,17 @@ enforcing ruleset runs in tests only.
   active uid not being released, with its pins; the policed ranges are the
   task range and the untasked executor (10001, no chain: proxies and DNS
   only). `audit` renders `Config.Audit` (log, count, accept); `on` enforces.
-  With the per-task layout and the flag `off`, a table left by an earlier
-  start is deleted.
-  Known gap (review of #30, before the P4 rollback drill): with the shared
-  layout `StartTaskFirewall` returns before that delete, so a table left by
-  an earlier per-task start survives a revert to the shared layout.
+  Whenever the firewall is not wanted (the flag `off`, or the shared layout
+  in any mode, including a deferred migration: every revert path of 5.11), a
+  table left by an earlier per-task start is deleted at start-up,
+  idempotently, and the log lists its chains and set elements. Every piece of
+  kernel state the firewall adds lives in that one table (filter chains, the
+  DNS redirect and its rate set, the relay bindings, the ct mark rule), so the
+  delete leaves nothing behind; conntrack entries keep a stale mark, which no
+  rule reads. A listing that fails for another reason still tries an
+  idempotent delete; if that fails too, an ALERT says the table may remain.
+  (Fixed in P4a: the shared layout used to return before the delete, review
+  of #30. Tests: `TestRemoveStaleFirewall`, `TestFirewallRevertNetns`.)
 - Lifecycle. `EnsureTaskIdentity` (every admission path) installs the uid's
   chain and sets (`RenderTaskUpdate`) before the uid's first process. The
   release closes the network first: `beginScopeRelease` removes the chain
