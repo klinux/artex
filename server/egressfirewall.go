@@ -602,9 +602,10 @@ func (fw *taskFirewall) failAllLocked(reason string) {
 		return false
 	})
 	if err != nil {
-		// Spawns stay refused (the firewall is unhealthy); a process of an
-		// inactive uid that could not be found is not reaped.
-		log.Printf("[isolation/firewall] ALERT: list the policed uids with live processes: %v", err)
+		// The uids found are reaped all the same; a process of an inactive
+		// uid that could not be read is not. Spawns stay refused (the
+		// firewall is unhealthy).
+		log.Printf("[isolation/firewall] ALERT: list the policed uids with live processes (%d found): %v", len(live), err)
 	}
 	for _, uid := range live {
 		add(uid, nil)

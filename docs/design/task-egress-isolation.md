@@ -1379,8 +1379,12 @@ ended before any agent process may start.
   would otherwise keep its sockets, and the firewall stops what it sends,
   not what it can still receive. The live uids come from `/proc`
   (`livePolicedUIDs`: real, effective or saved uid, zombies skipped, the
-  reap verification's parser and its fail-closed reading); a listing that
-  fails is an ALERT, with spawns still refused. Each uid is handled once.
+  reap verification's parser). It reads as much as it can: an unreadable or
+  malformed status, or a listing cut short, is collected and reported with
+  every uid found, which are reaped all the same (third review of #32); a
+  process that exited meanwhile is not an error. Any such error, including a
+  total failure to list `/proc`, is an ALERT, with spawns still refused.
+  Each uid is handled once.
 - When the revocation teardown runs. In `on`, after the ruleset change, on
   every narrowing: a narrowing update (keep = the new list), the fallback
   that removes the chain when that update fails, the release (`removeUID`,
@@ -1417,9 +1421,11 @@ ended before any agent process may start.
   (keep after an update and a full render, audit, retries, fail closed,
   release error, unsupported destroy not retried and failing closed, the
   probe gate in `on` and audit with the watchdog's recovery, a watchdog
-  failure reaping a live inactive uid once, the sweep's order, kept lists,
+  failure reaping a live inactive uid once, also when the enumeration fails
+  part way, the sweep's order, kept lists,
   failure, recovery, once only, audit); `server/tasklayout_proc_test.go`
-  (`livePolicedUIDs` on a fake `/proc`); netns
+  (`livePolicedUIDs` on a fake `/proc`, partial lists with the error);
+  netns
   (`ARTEX_NETNS_TEST=1 ... -test.run '^TestTeardownNetns$'`, task uids
   through setpriv): revoking A's pin on a shared address ends A's
   established flow there (ECONNABORTED) and deletes its conntrack entry;

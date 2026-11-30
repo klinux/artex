@@ -120,8 +120,31 @@ func TestLivePolicedUIDs(t *testing.T) {
 	if err != nil || fmt.Sprint(got) != "[20004 20006]" {
 		t.Fatalf("livePolicedUIDs = %v, %v; want [20004 20006]", got, err)
 	}
-	withProc(t, fakeProc{names: []string{"20"}, errs: map[string]error{"20": syscall.EIO}})
-	if _, err := livePolicedUIDs(policed); err == nil {
-		t.Fatal("an unreadable status must fail closed")
+	// An unreadable or malformed status is an error, but the uids found
+	// before and after it are still returned.
+	withProc(t, fakeProc{
+		names: []string{"10", "20", "21", "30"},
+		status: map[string]string{
+			"10": status(10, "S (sleeping)", "20004\t20004\t20004\t20004"),
+			"21": status(21, "S", "0\t0"), // malformed Uid line
+			"30": status(30, "S (sleeping)", "20008\t20008\t20008\t20008"),
+		},
+		errs: map[string]error{"20": syscall.EIO},
+	})
+	got, err = livePolicedUIDs(policed)
+	if err == nil || !errors.Is(err, syscall.EIO) || !strings.Contains(err.Error(), "pid 21") {
+		t.Fatalf("errors must be reported: %v", err)
+	}
+	if fmt.Sprint(got) != "[20004 20008]" {
+		t.Fatalf("partial list: %v, want [20004 20008]", got)
+	}
+	// A listing cut short keeps what was read.
+	withProc(t, fakeProc{
+		names:    []string{"10"},
+		namesErr: syscall.EIO,
+		status:   map[string]string{"10": status(10, "S (sleeping)", "20004\t20004\t20004\t20004")},
+	})
+	if got, err := livePolicedUIDs(policed); err == nil || fmt.Sprint(got) != "[20004]" {
+		t.Fatalf("partial listing: %v, %v", got, err)
 	}
 }

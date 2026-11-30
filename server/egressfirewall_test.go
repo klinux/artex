@@ -515,14 +515,25 @@ func TestFirewallTeardownProbe(t *testing.T) {
 	if got := fc.got()[n:]; fmt.Sprint(sortedU32(got)) != "[10001 20001 20007]" {
 		t.Fatalf("watchdog failure: every policed uid with a chain, the untasked executor and the live inactive one, once each: %v", got)
 	}
+	// An enumeration that fails part way still reaps the uids it found.
+	fw.o.LiveUIDs = func(func(uint32) bool) ([]uint32, error) {
+		return []uint32{20009}, errors.New("read the status of pid 77: input/output error")
+	}
+	n = len(fc.got())
+	if _, err := fw.check(ctx); err == nil {
+		t.Fatal("the watchdog's render fails with the probe")
+	}
+	if got := fc.got()[n:]; fmt.Sprint(sortedU32(got)) != "[10001 20001 20009]" {
+		t.Fatalf("a partial enumeration: the uid it found is reaped: %v", got)
+	}
 	probeErr = nil
 	if _, err := fw.check(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if probes != 3 || fw.spawnAllowed(20001) != nil {
+	if probes != 4 || fw.spawnAllowed(20001) != nil {
 		t.Fatalf("the watchdog's render runs the probe again and recovers: %d probes, spawn %v", probes, fw.spawnAllowed(20001))
 	}
-	if err := fw.reconcile(ctx, "periodic reconciliation"); err != nil || probes != 3 {
+	if err := fw.reconcile(ctx, "periodic reconciliation"); err != nil || probes != 4 {
 		t.Fatalf("a passed probe is not run again: %d, %v", probes, err)
 	}
 

@@ -1023,12 +1023,19 @@ func processesOfUID(uid uint32) ([]int, error) {
 // livePolicedUIDs lists the uids for which policed is true that run a live
 // process (as real, effective or saved uid), whether or not they are active
 // in the database: a process of a released uid can outlive its release (a
-// server crash) and must be reaped when the firewall fails closed. It fails
-// closed like processesOfUID.
+// server crash) and must be reaped when the firewall fails closed.
+//
+// It reads as much as it can: an error (a listing cut short, an unreadable
+// or malformed status) is collected and returned with every uid found, so
+// one bad pid does not hide the others from the reap; only a process that
+// exited meanwhile is not an error. With an error the list may be
+// incomplete.
 func livePolicedUIDs(policed func(uint32) bool) ([]uint32, error) {
+	var errs []error
 	names, err := procFS.Names()
 	if err != nil {
-		return nil, fmt.Errorf("no /proc to list the processes: %w", err)
+		// Readdirnames returns what it read before the error: keep it.
+		errs = append(errs, fmt.Errorf("list /proc: %w", err))
 	}
 	seen := map[uint32]bool{}
 	var out []uint32
@@ -1042,11 +1049,13 @@ func livePolicedUIDs(policed func(uint32) bool) ([]uint32, error) {
 			continue // gone meanwhile
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read the status of pid %d: %w", pid, err)
+			errs = append(errs, fmt.Errorf("read the status of pid %d: %w", pid, err))
+			continue
 		}
 		ids, live, err := procStatusIDs(data, pid)
 		if err != nil {
-			return nil, fmt.Errorf("status of pid %d: %w", pid, err)
+			errs = append(errs, fmt.Errorf("status of pid %d: %w", pid, err))
+			continue
 		}
 		if !live {
 			continue
@@ -1059,7 +1068,7 @@ func livePolicedUIDs(policed func(uint32) bool) ([]uint32, error) {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // procStatusUID reports whether the /proc/<pid>/status content data is a live
