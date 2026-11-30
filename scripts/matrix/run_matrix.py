@@ -459,12 +459,15 @@ def measure(c, r):
 
 
 def compare(want, got):
-    """The unmet expectations."""
+    """The unmet expectations. A non-null expectation without a measurement
+    fails: a path whose measurement the harness cannot take is not met."""
     fails = []
     for k, w in want.items():
-        if w is None or k not in got:
+        if w is None:
             continue
-        if not check(w, got[k]):
+        if k not in got:
+            fails.append("%s not measured, expected %s" % (k, w))
+        elif not check(w, got[k]):
             fails.append("%s=%s, expected %s" % (k, got[k], w))
     return fails
 

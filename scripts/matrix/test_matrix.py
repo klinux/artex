@@ -183,6 +183,16 @@ class Evaluate(unittest.TestCase):
             refused = run_result(obs={"direct:A": 2}, fw=2)
             self.assertFalse(matrix.evaluate(c, refused, mode)[0], mode)
 
+    def test_unmeasured_expectation_fails(self):
+        self.assertEqual(matrix.compare({"fw": "0", "x": None}, {"fw": 0}), [])
+        fails = matrix.compare({"fw": "0", "via": ">0"}, {"fw": 0})
+        self.assertEqual(len(fails), 1)
+        self.assertIn("not measured", fails[0])
+        # A DNS path that expects an answer from a cell that declares none.
+        dig = matrix.cell("g", "t", "-", "true", "dns-default")
+        ok, _, why = matrix.evaluate(dig, run_result("MATRIX-RC=0\n203.0.113.10"), "on")
+        self.assertFalse(ok, why)
+
     def test_no_result_fails(self):
         self.assertFalse(matrix.evaluate(self.proxy_cell("A"), run_result(output=None), "on")[0])
 
