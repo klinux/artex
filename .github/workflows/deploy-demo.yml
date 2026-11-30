@@ -8,7 +8,7 @@ name: deploy-demo
 #   secrets.DEMO_SSH_KEY          private key whose public half is a forced-command
 #                                 key on the host (deploy/demo/README.md)
 #   secrets.DEMO_SSH_KNOWN_HOSTS  the host's pinned SSH host key line
-#   vars.DEMO_HOST                host address
+#   secrets.DEMO_HOST             host address (a secret so the public logs mask it)
 
 on:
   workflow_dispatch:
@@ -74,14 +74,14 @@ jobs:
         env:
           SSH_KEY: ${{ secrets.DEMO_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.DEMO_SSH_KNOWN_HOSTS }}
-          HOST: ${{ vars.DEMO_HOST }}
+          HOST: ${{ secrets.DEMO_HOST }}
           TAG: ${{ needs.image.outputs.tag }}
           # Short-lived token (packages: read), passed on stdin to the forced
           # command, which logs in with a throwaway Docker config to pull.
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          [ -n "$HOST" ] || { echo "vars.DEMO_HOST is not set" >&2; exit 1; }
+          [ -n "$HOST" ] || { echo "secrets.DEMO_HOST is not set" >&2; exit 1; }
           dir="$(mktemp -d)"
           trap 'rm -rf "$dir"' EXIT
           printf '%s\n' "$SSH_KEY" > "$dir/key"
