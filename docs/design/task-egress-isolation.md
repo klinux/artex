@@ -1354,9 +1354,9 @@ ended before any agent process may start.
   the kernel configuration, also covers a missing module (inet_diag,
   tcp_diag, nf_conntrack_netlink), a missing `CAP_NET_ADMIN` and a seccomp or
   LSM refusal. In `on` a failure keeps the firewall unhealthy (no agent
-  process starts), fails every uid with a chain and the untasked executor
-  closed, and is tried again by the watchdog's next render; once passed it
-  is not run again. In audit it is logged once.
+  process starts), fails every uid closed (see "Fail all" below), and is
+  tried again by the watchdog's next render; once passed it is not run
+  again. In audit it is logged once.
 - Start-up sweep (`firewallOptions.Sweep`, owner decision, review of #32): a
   restarted server does not know what the previous process allowed, and
   agent processes can outlive a server crash (5.1: PID 1 relaunches the
@@ -1365,10 +1365,22 @@ ended before any agent process may start.
   with a chain keeps its allow list; every policed uid keeps what the
   ruleset lets it reach anyway, taken from the same configuration the
   ruleset is rendered from (`Config.Reachable`: the local listeners, the DNS
-  stub among them at whatever port P3b configures, DNS (the resolvers, or
-  port 53 of every address in redirect mode), the SOCKS5 UDP relays). It runs
-  once; a failure (after two retries) is handled like a failed probe. Audit
-  skips it and logs.
+  stub among them at whatever port P3b configures, DNS (the resolvers, or in
+  redirect mode port 53 of every address of each family translated to a
+  stub: IPv6 only with `Stub6`, since without it the ruleset refuses IPv6
+  DNS; second review of #32), the SOCKS5 UDP relays). It runs once; a failure
+  (after two retries) is handled like a failed probe. Audit skips it and
+  logs.
+- Fail all (second review of #32). When every uid fails closed (a failed
+  probe or sweep, or a table the watchdog cannot restore), the uids with a
+  chain, the untasked executor and every other policed uid that runs a live
+  process are failed closed (reaped, spawns refused until a reconciliation):
+  a process of a released uid that outlived its release (a server crash)
+  would otherwise keep its sockets, and the firewall stops what it sends,
+  not what it can still receive. The live uids come from `/proc`
+  (`livePolicedUIDs`: real, effective or saved uid, zombies skipped, the
+  reap verification's parser and its fail-closed reading); a listing that
+  fails is an ALERT, with spawns still refused. Each uid is handled once.
 - When the revocation teardown runs. In `on`, after the ruleset change, on
   every narrowing: a narrowing update (keep = the new list), the fallback
   that removes the chain when that update fails, the release (`removeUID`,
@@ -1393,7 +1405,8 @@ ended before any agent process may start.
   upstream ones). (3) What 5.10 first called "pause the task" is the operational quarantine
   above, not a paused task.
 - Tests: `egressfw/teardown_test.go` (filter, sweep selection, `Reachable`
-  in both DNS modes, ctnetlink and sock_diag encoding and decoding,
+  in both DNS modes and with and without `Stub6`, ctnetlink and sock_diag
+  encoding and decoding,
   selection, ACK/ENOENT, `NLM_F_DUMP_INTR`, malformed replies);
   `egressfw/teardown_netns_linux_test.go` (`TestNetnsTeardown`, kernel,
   namespace root: the probe passes; the revoked entry is deleted and a second
@@ -1403,8 +1416,10 @@ ended before any agent process may start.
   and state tests (mark rule, watchdog); `server/egressfirewall_test.go`
   (keep after an update and a full render, audit, retries, fail closed,
   release error, unsupported destroy not retried and failing closed, the
-  probe gate in `on` and audit with the watchdog's recovery, the sweep's
-  order, kept lists, failure, recovery, once only, audit); netns
+  probe gate in `on` and audit with the watchdog's recovery, a watchdog
+  failure reaping a live inactive uid once, the sweep's order, kept lists,
+  failure, recovery, once only, audit); `server/tasklayout_proc_test.go`
+  (`livePolicedUIDs` on a fake `/proc`); netns
   (`ARTEX_NETNS_TEST=1 ... -test.run '^TestTeardownNetns$'`, task uids
   through setpriv): revoking A's pin on a shared address ends A's
   established flow there (ECONNABORTED) and deletes its conntrack entry;
@@ -1415,8 +1430,10 @@ ended before any agent process may start.
   released while the server was down; one to an address whose pin was
   revoked meanwhile) are ended by the start-up sweep, with the marked entry
   deleted; a flow to a kept pin, one to a local listener and another uid's
-  flow survive with their entries; conntrack(8), when installed, checks the
-  entries.
+  flow survive with their entries; with a failing probe, then a failing
+  sweep, an inactive policed uid's live process is reaped through the real
+  reap shim (and so is a leftover helper of a released uid) and no process
+  may start; conntrack(8), when installed, checks the entries.
 
 Before `on` (checklist; `isolationEnforcementAvailable` stays false until
 every item is done):
