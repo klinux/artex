@@ -48,7 +48,10 @@ class FakeLLM(unittest.TestCase):
             with urllib.request.urlopen(req) as r:
                 return r.status, r.read().decode()
         except urllib.error.HTTPError as e:
-            return e.code, e.read().decode()
+            try:
+                return e.code, e.read().decode()
+            finally:
+                e.close()
 
     def test_cell_round_trip(self):
         self.call("PUT", "/cells/c1", {"command": "echo hi", "timeout_ms": 5000})
