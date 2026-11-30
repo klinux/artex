@@ -65,12 +65,16 @@ type State struct {
 	Sets map[string]int
 	// Dispatch maps a uid to the chain its dispatch entry jumps to.
 	Dispatch map[uint32]string
-	// DNSRedirect: the nat chain dns_redirect exists.
+	// DNSRedirect: the nat chain dns_redirect exists on the output hook at
+	// priority -101.
 	DNSRedirect bool
 	// CTMark: the output chain has the rule that sets the conntrack mark of
 	// a new flow to its socket's uid (Config.markRule), which the direct-flow
 	// teardown relies on.
 	CTMark bool
+	// DNSRate: the dynamic set of the per-uid DNS rate limit exists (its
+	// element count is not compared: it follows the traffic).
+	DNSRate bool
 }
 
 // Expect returns the State that Render(c, tasks) followed by
@@ -110,6 +114,7 @@ func Expect(c Config, tasks []Task, gen uint32) State {
 		}
 		s.Chains["dns_redirect"] = n
 		s.DNSRedirect = true
+		s.DNSRate = true
 	}
 	return s
 }
@@ -132,6 +137,9 @@ func (s State) Diff(got State) []string {
 	}
 	if got.DNSRedirect != s.DNSRedirect {
 		d = append(d, fmt.Sprintf("dns_redirect present=%t, expected %t", got.DNSRedirect, s.DNSRedirect))
+	}
+	if got.DNSRate != s.DNSRate {
+		d = append(d, fmt.Sprintf("set %s present=%t, expected %t", dnsRateSet, got.DNSRate, s.DNSRate))
 	}
 	d = append(d, diffCounts("chain", "rules", s.Chains, got.Chains)...)
 	d = append(d, diffCounts("set", "elements", s.Sets, got.Sets)...)
@@ -237,6 +245,7 @@ func ParseState(raw []byte, table string) (State, error) {
 			case "chain":
 				var c struct {
 					Name, Table, Hook, Type string
+					Prio                    *int
 				}
 				if err := json.Unmarshal(body, &c); err != nil {
 					return State{}, fmt.Errorf("parse chain: %w", err)
@@ -251,7 +260,9 @@ func ParseState(raw []byte, table string) (State, error) {
 					s.OutputHooked = c.Hook == "output" && c.Type == "filter"
 				}
 				if c.Name == "dns_redirect" {
-					s.DNSRedirect = c.Hook == "output" && c.Type == "nat"
+					// At dstnat - 1 only: a later priority lets Docker's own
+					// NAT for 127.0.0.11 translate first, past the stub.
+					s.DNSRedirect = c.Hook == "output" && c.Type == "nat" && c.Prio != nil && *c.Prio == dnsRedirectPrio
 				}
 			case "rule":
 				var r struct {
@@ -281,6 +292,10 @@ func ParseState(raw []byte, table string) (State, error) {
 				elems, err := elemList(st.Elem)
 				if err != nil {
 					return State{}, fmt.Errorf("parse set %s: %w", st.Name, err)
+				}
+				if st.Name == dnsRateSet {
+					s.DNSRate = true
+					continue
 				}
 				if st.Name == generationSet {
 					if len(elems) == 1 {

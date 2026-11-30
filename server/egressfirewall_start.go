@@ -34,7 +34,9 @@ func StartTaskFirewall(ctx context.Context, m *Manager, priv ExecPrivilege) {
 		removeStaleFirewall(ctx)
 		return
 	}
-	fw := newTaskFirewall(m.firewallOptions(iso, priv))
+	opts := m.firewallOptions(iso, priv)
+	startTaskDNS(ctx, &opts) // before the table: the redirect needs the stub (5.10)
+	fw := newTaskFirewall(opts)
 	m.firewall = fw
 	// SOCKS5 UDP relay ports bound to their owner at send time, in audit and
 	// on (an ownership protection). Installed before the first render: an

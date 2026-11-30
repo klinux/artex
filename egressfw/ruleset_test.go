@@ -155,6 +155,44 @@ func TestRenderDNSRedirect(t *testing.T) {
 	if strings.Contains(rs, "@dns4") {
 		t.Fatal("redirect mode must not accept resolvers directly")
 	}
+	if strings.Contains(rs, "th dport 53 counter") {
+		t.Fatal("with an IPv6 stub, IPv6 port 53 is redirected, not refused")
+	}
+}
+
+// TestRenderDNSRedirectNoStub6: without an IPv6 stub, IPv6 port 53 is
+// refused in policed before the task chains (a pinned IPv6 host is no
+// resolver), and audit only logs it.
+func TestRenderDNSRedirectNoStub6(t *testing.T) {
+	c := baseConfig()
+	c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:5353")}
+	rs, err := Render(c, []Task{{UID: 20001, Allow: []Allow{{Prefix: pfx("2001:db8::53/128")}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(chainBody(t, rs, "dns_redirect"), "\n"), "ip6") {
+		t.Fatal("no IPv6 stub: no IPv6 translation")
+	}
+	pol := chainBody(t, rs, "policed")
+	refuse, dispatch := -1, -1
+	for i, r := range pol {
+		switch r {
+		case "meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 counter reject with icmpx admin-prohibited":
+			refuse = i
+		case "meta skuid vmap @dispatch":
+			dispatch = i
+		}
+	}
+	if refuse < 0 || dispatch < 0 || refuse > dispatch {
+		t.Fatalf("IPv6 port 53 must be refused before the dispatch:\n%q", pol)
+	}
+	if s := Expect(c, nil, 1); s.Chains["policed"] != len(c.policedRules()) {
+		t.Fatalf("expectation %d rules", s.Chains["policed"])
+	}
+	c.Audit, c.LogPrefix = true, "artex-egress "
+	if rs, _ := Render(c, nil); !strings.Contains(rs, "meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 counter accept") {
+		t.Fatalf("audit renders the accepting verdict:\n%s", rs)
+	}
 }
 
 func TestTaskElemsNormalised(t *testing.T) {
@@ -397,5 +435,42 @@ func TestRelayEnforcedInAudit(t *testing.T) {
 	}
 	if out[7] != "meta skuid { 20000-29999 } counter accept" {
 		t.Fatalf("audit must still accept the rest: %q", out)
+	}
+}
+
+// TestRenderDNSRateLimit: in redirect mode every packet to the stub counts
+// against its uid's bucket (a dynamic set keyed by meta skuid) before the
+// local listeners accept it; the watchdog expects the set.
+func TestRenderDNSRateLimit(t *testing.T) {
+	c := baseConfig()
+	c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:15353"), Stub6: ap("[::1]:15353")}
+	rs, err := Render(c, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(rs, "set dns_rate {\n\t\ttype uid\n\t\tsize 65535\n\t\tflags dynamic,timeout\n\t\ttimeout 1m\n\t}") {
+		t.Fatalf("no dynamic rate set:\n%s", rs)
+	}
+	pol := chainBody(t, rs, "policed")
+	want := []string{
+		"meta l4proto { tcp, udp } ip daddr 127.0.0.1 th dport 15353 update @dns_rate { meta skuid limit rate over 500/second burst 1000 packets } counter reject with icmpx admin-prohibited",
+		"meta l4proto { tcp, udp } ip6 daddr ::1 th dport 15353 update @dns_rate { meta skuid limit rate over 500/second burst 1000 packets } counter reject with icmpx admin-prohibited",
+	}
+	if len(pol) < 3 || pol[0] != want[0] || pol[1] != want[1] || !strings.Contains(pol[2], "@local_tcp4 accept") {
+		t.Fatalf("the limit must come first in policed:\n%q", pol)
+	}
+	if s := Expect(c, nil, 1); !s.DNSRate || s.Chains["policed"] != len(pol) {
+		t.Fatalf("expectation %+v", s)
+	}
+	c.DNS.Rate, c.DNS.Burst = 50, 20
+	if rs, _ := Render(c, nil); !strings.Contains(rs, "limit rate over 50/second burst 20 packets") {
+		t.Fatal("configured rate not rendered")
+	}
+	c.DNS = DNS{Mode: DNSResolvers}
+	if rs, _ := Render(c, nil); strings.Contains(rs, "dns_rate") {
+		t.Fatal("resolvers mode has no stub rate limit")
+	}
+	if Expect(c, nil, 1).DNSRate {
+		t.Fatal("resolvers mode expects no rate set")
 	}
 }

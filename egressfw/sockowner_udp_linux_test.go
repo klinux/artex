@@ -451,3 +451,36 @@ func TestUDPSocketOwnerSharedPortCrossUIDRoot(t *testing.T) {
 		t.Errorf("two sockets of the owner: %d %v", uid, err)
 	}
 }
+
+// TestSourceOwnerSelf: the kernel attributes this process's own sockets by
+// their source port, whatever they are connected to (UDP and TCP).
+func TestSourceOwnerSelf(t *testing.T) {
+	skipNoUDPDiag(t)
+	me := uint32(os.Geteuid())
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Skip(err)
+	}
+	defer peer.Close()
+	u, err := net.DialUDP("udp4", nil, peer.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	if uid, err := SourceOwner("udp", udpAP(u)); err != nil || uid != me {
+		t.Fatalf("udp: %d %v", uid, err)
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer ln.Close()
+	c, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if uid, err := SourceOwner("tcp", c.LocalAddr().(*net.TCPAddr).AddrPort()); err != nil || uid != me {
+		t.Fatalf("tcp: %d %v", uid, err)
+	}
+}

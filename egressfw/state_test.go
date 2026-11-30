@@ -191,3 +191,95 @@ func TestExpectDNSRedirect(t *testing.T) {
 		t.Fatal("redirect mode has no resolver sets")
 	}
 }
+
+// TestParseStateDNSRedirectPriority: the nat chain counts as the redirect
+// only on the output hook at priority -101 (before Docker's own NAT).
+func TestParseStateDNSRedirectPriority(t *testing.T) {
+	doc := func(chain string) []byte {
+		return []byte(`{"nftables": [{"table": {"family": "inet", "name": "artex_egress"}}, ` + chain + `]}`)
+	}
+	for prio, want := range map[string]bool{`"prio": -101,`: true, `"prio": -100,`: false, `"prio": 0,`: false, ``: false} {
+		s, err := ParseState(doc(`{"chain": {"family": "inet", "table": "artex_egress", "name": "dns_redirect", "type": "nat", "hook": "output", `+prio+` "policy": "accept"}}`), "artex_egress")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.DNSRedirect != want {
+			t.Errorf("%q: DNSRedirect %v, want %v", prio, s.DNSRedirect, want)
+		}
+	}
+	c := baseConfig()
+	c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:5353")}
+	moved, _ := ParseState(doc(`{"chain": {"family": "inet", "table": "artex_egress", "name": "dns_redirect", "type": "nat", "hook": "output", "prio": 100}}`), "artex_egress")
+	if d := strings.Join(Expect(c, nil, 1).Diff(moved), "; "); !strings.Contains(d, "dns_redirect present=false, expected true") {
+		t.Fatalf("a moved redirect chain must be drift: %q", d)
+	}
+}
+
+// TestParseStateDNSRate: the dynamic rate set is seen by presence, its
+// elements (one per uid that queried) are not compared.
+func TestParseStateDNSRate(t *testing.T) {
+	doc := `{"nftables": [{"table": {"family": "inet", "name": "artex_egress"}},
+{"set": {"family": "inet", "name": "dns_rate", "table": "artex_egress", "type": "uid", "flags": ["timeout", "dynamic"], "elem": [20001, 20002]}}]}`
+	s, err := ParseState([]byte(doc), "artex_egress")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.DNSRate {
+		t.Fatal("rate set not seen")
+	}
+	if _, counted := s.Sets["dns_rate"]; counted {
+		t.Fatal("the rate set's elements must not be compared")
+	}
+	c := baseConfig()
+	c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:15353")}
+	got := Expect(c, nil, 1)
+	got.DNSRate = false
+	if d := strings.Join(Expect(c, nil, 1).Diff(got), "; "); !strings.Contains(d, "set dns_rate present=false, expected true") {
+		t.Fatalf("a missing rate set must be drift: %q", d)
+	}
+}
+
+// TestExpectRuleCountsMatchRender: the watchdog's rule count per chain is
+// the rendered one, with the P3c ct mark rule in output and the P3b rate
+// limit and IPv6 refusal in policed, in every DNS mode and with audit.
+func TestExpectRuleCountsMatchRender(t *testing.T) {
+	tasks := []Task{{UID: 20001, Allow: []Allow{{Prefix: pfx("203.0.113.0/24")}}}}
+	for name, mut := range map[string]func(*Config){
+		"resolvers":   func(*Config) {},
+		"redirect v4": func(c *Config) { c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:15353")} },
+		"redirect v4+v6": func(c *Config) {
+			c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:15353"), Stub6: ap("[::1]:15353")}
+		},
+		"redirect audit": func(c *Config) {
+			c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:15353")}
+			c.Audit, c.LogPrefix = true, "artex-egress "
+		},
+		"resolvers relay": func(c *Config) { c.RelayUDP = []Relay{{Addr: ap("127.0.0.1:40000"), UID: 20001}} },
+	} {
+		c := baseConfig()
+		mut(&c)
+		rs, err := Render(c, tasks)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		want := Expect(c, tasks, 1)
+		for chain, n := range want.Chains {
+			got := 0
+			for _, l := range chainBody(t, rs, chain) {
+				if !strings.HasPrefix(l, "type ") {
+					got++
+				}
+			}
+			if got != n {
+				t.Errorf("%s: chain %s renders %d rules, the watchdog expects %d", name, chain, got, n)
+			}
+		}
+		out := strings.Join(chainBody(t, rs, "output"), "\n")
+		if !strings.Contains(out, "ct mark set meta skuid") {
+			t.Errorf("%s: no ct mark rule in output", name)
+		}
+		if c.DNS.Mode == DNSRedirect && !strings.Contains(strings.Join(chainBody(t, rs, "policed"), "\n"), "@dns_rate") {
+			t.Errorf("%s: no rate limit in policed", name)
+		}
+	}
+}
