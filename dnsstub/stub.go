@@ -17,15 +17,18 @@
 //     does not relay), opcodes other than QUERY (NOTIMP), a message with
 //     other than one question (FORMERR), responses sent to it (dropped),
 //     and a client over its rate (REFUSED).
-//   - Rate limit per client: the executor uid when the kernel attributes the
-//     source socket (egressfw.SourceOwner), else the source address. A
-//     token bucket, generous enough for bbot's volume.
+//   - Rate limit: first in the kernel, per uid, before the stub (the
+//     ruleset's dynamic set, egressfw DNS.Rate); then here, a token bucket
+//     per executor uid when the kernel attributes the source socket
+//     (egressfw.SourceOwner), one shared bucket for the unattributed. The
+//     bucket map is bounded (least recently used evicted).
 //   - Log (uid when known, qname, qtype, rcode, answers), rate limited, with
 //     a count of the lines left out.
 //
 // Attribution is for logging and rate limiting only: nothing is decided on
-// it. The stub keeps its sockets for the life of the process and binds them
-// without SO_REUSEADDR, so no task uid can bind its port while it runs.
+// it. The sockets are bound without SO_REUSEADDR (Bind); a caller that keeps
+// a duplicate (Sockets.Dup) holds the port while a Stub stops and restarts,
+// so no task uid can bind it in between.
 package dnsstub
 
 import (
@@ -62,6 +65,12 @@ type Config struct {
 	// cannot be bound (no IPv6 in the container) the stub serves IPv4 only
 	// and Addr6 is invalid.
 	Listen6 netip.AddrPort
+	// Sockets4 and Sockets6, when set, are served instead of binding Listen4
+	// and Listen6: the caller keeps its own duplicate of the sockets (Dup)
+	// so the port stays bound when this Stub stops (design: the server's
+	// guardian sockets).
+	Sockets4 *Sockets
+	Sockets6 *Sockets
 	// Upstreams are the resolvers queries are forwarded to, tried in order.
 	// The stub's own addresses are left out (no loop).
 	Upstreams []netip.AddrPort
@@ -123,6 +132,12 @@ func Start(cfg Config) (*Stub, error) {
 	if cfg.Logf == nil {
 		cfg.Logf = log.Printf
 	}
+	if cfg.Sockets4 != nil {
+		cfg.Listen4 = cfg.Sockets4.Addr
+	}
+	if cfg.Sockets6 != nil {
+		cfg.Listen6 = cfg.Sockets6.Addr
+	}
 	if a := cfg.Listen4.Addr(); !cfg.Listen4.IsValid() || !a.Is4() || !a.IsLoopback() {
 		return nil, fmt.Errorf("dns stub: %s is not an IPv4 loopback address", cfg.Listen4)
 	}
@@ -141,44 +156,113 @@ func Start(cfg Config) (*Stub, error) {
 		// Closed, not broken: every query gets SERVFAIL.
 		cfg.Logf("[dns-stub] no upstream resolver (check /etc/resolv.conf): the tasks get no DNS")
 	}
-	var err error
-	if s.addr4, err = s.listen(cfg.Listen4); err != nil {
+	socks4 := cfg.Sockets4
+	if socks4 == nil {
+		b, err := Bind(cfg.Listen4)
+		if err != nil {
+			return nil, err
+		}
+		socks4 = b
+	}
+	if err := s.serveSockets(socks4); err != nil {
 		s.Close()
 		return nil, err
 	}
-	if cfg.Listen6.IsValid() {
-		if s.addr6, err = s.listen(cfg.Listen6); err != nil {
+	s.addr4 = socks4.Addr
+	socks6 := cfg.Sockets6
+	if socks6 == nil && cfg.Listen6.IsValid() {
+		b, err := Bind(cfg.Listen6)
+		if err != nil {
 			cfg.Logf("[dns-stub] %v; IPv6 DNS is refused to the tasks", err)
-			s.addr6 = netip.AddrPort{}
 		}
+		socks6 = b
+	}
+	if socks6 != nil {
+		if err := s.serveSockets(socks6); err != nil {
+			s.Close()
+			return nil, err
+		}
+		s.addr6 = socks6.Addr
 	}
 	return s, nil
 }
 
-// listen binds UDP then TCP on the same port and serves both.
-func (s *Stub) listen(ap netip.AddrPort) (netip.AddrPort, error) {
-	var (
-		pc    *net.UDPConn
-		ln    *net.TCPListener
-		bound netip.AddrPort
-		err   error
-	)
-	// Port 0 (tests): the UDP port the kernel picks may be busy in TCP; try
-	// another.
+// Sockets are the UDP socket and TCP listener of one stub address (one
+// port for both).
+type Sockets struct {
+	Addr netip.AddrPort
+	UDP  *net.UDPConn
+	TCP  *net.TCPListener
+}
+
+// Bind binds UDP then TCP on the same loopback port, without
+// SO_REUSEADDR on the UDP socket: no other socket, of any uid, can bind the
+// port while these are open. Port 0 (tests) picks a port free in both.
+func Bind(ap netip.AddrPort) (*Sockets, error) {
+	if !ap.IsValid() || !ap.Addr().IsLoopback() {
+		return nil, fmt.Errorf("dns stub: %s is not a loopback address", ap)
+	}
 	for try := 0; ; try++ {
-		if pc, err = net.ListenUDP("udp", net.UDPAddrFromAddrPort(ap)); err != nil {
-			return netip.AddrPort{}, fmt.Errorf("dns stub: bind udp %s: %w", ap, err)
+		pc, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(ap))
+		if err != nil {
+			return nil, fmt.Errorf("dns stub: bind udp %s: %w", ap, err)
 		}
-		bound = pc.LocalAddr().(*net.UDPAddr).AddrPort()
+		bound := pc.LocalAddr().(*net.UDPAddr).AddrPort()
 		bound = netip.AddrPortFrom(bound.Addr().Unmap(), bound.Port())
-		if ln, err = net.ListenTCP("tcp", net.TCPAddrFromAddrPort(bound)); err == nil {
-			break
+		ln, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(bound))
+		if err == nil {
+			return &Sockets{Addr: bound, UDP: pc, TCP: ln}, nil
 		}
 		pc.Close()
 		if ap.Port() != 0 || try == 9 {
-			return netip.AddrPort{}, fmt.Errorf("dns stub: bind tcp %s: %w", bound, err)
+			return nil, fmt.Errorf("dns stub: bind tcp %s: %w", bound, err)
 		}
 	}
+}
+
+// Dup returns new descriptors of the same sockets (dup(2)): closing either
+// set leaves the other bound and listening.
+func (k *Sockets) Dup() (*Sockets, error) {
+	uf, err := k.UDP.File()
+	if err != nil {
+		return nil, err
+	}
+	defer uf.Close()
+	tf, err := k.TCP.File()
+	if err != nil {
+		return nil, err
+	}
+	defer tf.Close()
+	pc, err := net.FilePacketConn(uf)
+	if err != nil {
+		return nil, err
+	}
+	ln, err := net.FileListener(tf)
+	if err != nil {
+		pc.Close()
+		return nil, err
+	}
+	u, ok1 := pc.(*net.UDPConn)
+	t, ok2 := ln.(*net.TCPListener)
+	if !ok1 || !ok2 {
+		pc.Close()
+		ln.Close()
+		return nil, errors.New("dns stub: duplicated sockets are not UDP and TCP")
+	}
+	return &Sockets{Addr: k.Addr, UDP: u, TCP: t}, nil
+}
+
+// Close closes these descriptors.
+func (k *Sockets) Close() error {
+	if k == nil {
+		return nil
+	}
+	return errors.Join(k.UDP.Close(), k.TCP.Close())
+}
+
+// serveSockets serves UDP and TCP on k.
+func (s *Stub) serveSockets(k *Sockets) error {
+	pc, ln, bound := k.UDP, k.TCP, k.Addr
 	h := dns.HandlerFunc(s.serve)
 	udp := &dns.Server{PacketConn: pc, Handler: h}
 	tcp := &dns.Server{Listener: ln, Handler: h, ReadTimeout: 2 * time.Second, WriteTimeout: 2 * time.Second,
@@ -200,10 +284,10 @@ func (s *Stub) listen(ap netip.AddrPort) (netip.AddrPort, error) {
 		select {
 		case <-started:
 		case <-time.After(5 * time.Second):
-			return netip.AddrPort{}, fmt.Errorf("dns stub: %s did not start", bound)
+			return fmt.Errorf("dns stub: %s did not start", bound)
 		}
 	}
-	return bound, nil
+	return nil
 }
 
 // Addr4 is the bound IPv4 address.
@@ -252,7 +336,11 @@ func (s *Stub) serve(w dns.ResponseWriter, r *dns.Msg) {
 		return // not a query: no answer, no amplification
 	}
 	client = netip.AddrPortFrom(client.Addr().Unmap(), client.Port())
-	who, key := "uid=?", "src "+client.Addr().String()
+	// Unattributed queries share one bucket: keyed by address, a client
+	// that sends and closes from varied loopback addresses would get a
+	// fresh burst each time. The kernel limits every uid anyway (egressfw
+	// DNS.Rate); this bucket is the second line.
+	who, key := "uid=?", "unattributed"
 	if s.cfg.Owner != nil {
 		if uid, err := s.cfg.Owner(network, client); err == nil {
 			who, key = fmt.Sprintf("uid=%d", uid), fmt.Sprintf("uid %d", uid)
@@ -312,6 +400,17 @@ func (s *Stub) allow(key string) bool {
 					delete(s.buckets, k)
 				}
 			}
+		}
+		// Still full: evict the least recently used, so the map never holds
+		// more than maxBuckets.
+		for len(s.buckets) >= maxBuckets {
+			oldest, at := "", now
+			for k, o := range s.buckets {
+				if !o.last.After(at) {
+					oldest, at = k, o.last
+				}
+			}
+			delete(s.buckets, oldest)
 		}
 		b = &bucket{tokens: float64(s.cfg.Burst), last: now}
 		s.buckets[key] = b

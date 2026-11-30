@@ -224,7 +224,9 @@ func TestRateLimitPerOwner(t *testing.T) {
 	}
 }
 
-func TestUnattributedKeyedBySource(t *testing.T) {
+// TestUnattributedShareABucket: unattributed queries share one bucket, so
+// varied source ports or addresses earn no fresh burst.
+func TestUnattributedShareABucket(t *testing.T) {
 	up := startUpstream(t)
 	s, l := startStub(t, Config{Upstreams: []netip.AddrPort{up.addr}, Rate: 0.001, Burst: 1,
 		Owner: func(string, netip.AddrPort) (uint32, error) { return 0, errors.New("unknown") }})
@@ -348,5 +350,100 @@ func TestLogRateLimited(t *testing.T) {
 	l.mu.Unlock()
 	if n > 4 { // two per second, the loop may straddle a second
 		t.Fatalf("%d query lines logged with LogRate 2", n)
+	}
+}
+
+// TestBucketsBounded: the bucket map never holds more than maxBuckets,
+// even when every bucket is recent.
+func TestBucketsBounded(t *testing.T) {
+	up := startUpstream(t)
+	s, _ := startStub(t, Config{Upstreams: []netip.AddrPort{up.addr}})
+	for i := 0; i < maxBuckets*2+7; i++ {
+		s.allow(fmt.Sprintf("uid %d", 20000+i))
+		s.mu.Lock()
+		n := len(s.buckets)
+		s.mu.Unlock()
+		if n > maxBuckets {
+			t.Fatalf("%d buckets after %d keys", n, i+1)
+		}
+	}
+	// The most recent key survived the evictions.
+	s.mu.Lock()
+	_, ok := s.buckets[fmt.Sprintf("uid %d", 20000+maxBuckets*2+6)]
+	s.mu.Unlock()
+	if !ok {
+		t.Fatal("the latest bucket was evicted")
+	}
+}
+
+// TestGuardianHoldsPort: a caller keeping a duplicate of the sockets holds
+// the port while a Stub stops, and a new Stub serves the same port.
+func TestGuardianHoldsPort(t *testing.T) {
+	up := startUpstream(t)
+	guard, err := Bind(netip.MustParseAddrPort("127.0.0.1:0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	start := func() *Stub {
+		k, err := guard.Dup()
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := Start(Config{Sockets4: k, Upstreams: []netip.AddrPort{up.addr}, Logf: func(string, ...any) {}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := start()
+	if s.Addr4() != guard.Addr {
+		t.Fatalf("addr %s, guard %s", s.Addr4(), guard.Addr)
+	}
+	if r := query(t, "udp", s.Addr4(), aQuery("a.example")); r.Rcode != dns.RcodeSuccess {
+		t.Fatal(dns.RcodeToString[r.Rcode])
+	}
+	s.Close()
+	if pc, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(guard.Addr)); err == nil {
+		pc.Close()
+		t.Fatal("UDP port free after the stub stopped")
+	}
+	if ln, err := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(guard.Addr)); err == nil {
+		ln.Close()
+		t.Fatal("TCP port free after the stub stopped")
+	}
+	s2 := start()
+	defer s2.Close()
+	for _, network := range []string{"udp", "tcp"} {
+		if r := query(t, network, guard.Addr, aQuery("a.example")); r.Rcode != dns.RcodeSuccess {
+			t.Fatalf("restarted %s: %s", network, dns.RcodeToString[r.Rcode])
+		}
+	}
+}
+
+// TestListenerFailureReported: sockets closed under a running Stub (its
+// serving loop dies) make Healthy report the failure.
+func TestListenerFailureReported(t *testing.T) {
+	up := startUpstream(t)
+	k, err := Bind(netip.MustParseAddrPort("127.0.0.1:0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &logs{}
+	s, err := Start(Config{Sockets4: k, Upstreams: []netip.AddrPort{up.addr}, Logf: l.logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	k.UDP.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for s.Healthy() == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("a dead listener is reported healthy")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !l.has("ALERT: listener") {
+		t.Fatalf("log: %q", l.lines)
 	}
 }
