@@ -548,7 +548,7 @@ leave their directories (`root:T 0750`, files `T:T`) unreadable to the agents.
 | shared | off | uid 10001 (today) | no (today) | none |
 | per-task | off | per-task uids | no (today's gate) | table removed |
 | per-task | audit | per-task uids | log "would block" | `Config.Audit` (log, accept) |
-| per-task | on | per-task uids | enforced (P2b; `on` refused until P2c and P3) | enforced |
+| per-task | on | per-task uids | enforced (P2b; `on` accepted from P4a) | enforced |
 
 | Transition | Allowed | What happens |
 |---|---|---|
@@ -563,7 +563,8 @@ explicit "older binary" refusal works from the first binary that reads
 `exec_layout` (P1a) onwards: binaries from before it ignore the setting, which is
 why `revert-layout` must run before such a downgrade.
 
-Interim state while P1 is split (P1a): the build cannot migrate the layout and
+Interim state while P1 is split (P1a; historical, from P4a the build migrates
+and an explicit `on` is accepted): the build cannot migrate the layout and
 cannot enforce, so `on` is refused, and `shared` + `audit` allocates and records
 per-task uids while the layout stays `shared` and nothing is re-owned or run
 under them (logged as `layout_migration=deferred`). The first build that can
@@ -911,14 +912,15 @@ agent traffic is refused on it yet, except at the CDP proxy.
 P2b status (implemented; `third_party/go-mitmproxy`, `traffic/gate.go`,
 `intercept/target_task.go`, `server/trafficgate.go`,
 `server/recon_sources.go`, `egressfw/sockowner*.go`, migration `0022`).
-Per-task gating of every agent-facing path, enforced only in `on`, which
-start-up still refuses.
+Per-task gating of every agent-facing path, enforced only in `on` (accepted
+at start-up from P4a, still an explicit opt-in).
 
 - Enforcement semantics. The flag table above holds: `audit` logs ("would
-  allow/block") and refuses nothing, `on` enforces. `on` stays refused at
+  allow/block") and refuses nothing, `on` enforces. `on` stayed refused at
   start-up (`isolationEnforcementAvailable = false`) until P2c (connection
   registry and teardown: without it an admitted flow outlives a revocation)
-  and P3 (firewall: without it a process bypasses the proxies) land. There
+  and P3 (firewall: without it a process bypasses the proxies) landed; P4a
+  accepts an explicit `on`. There
   is no separate switch that enables proxy gating on its own; the enforcing
   code is installed by `StartTrafficAttribution` in `on` only and exercised
   by tests, which install the gate directly. Two checks are on whenever
@@ -1157,8 +1159,8 @@ fine-grained triggers of 5.7.1.
 
 P3a status (implemented; `server/egressfirewall*.go`, `egressfw/state.go`,
 compose files, Dockerfile). The per-uid firewall wired into the server; DNS
-stays as today and direct-flow teardown is a seam. `on` stays refused: the
-enforcing ruleset runs in tests only.
+stays as today and direct-flow teardown is a seam. `on` stayed refused at
+that point (the enforcing ruleset ran in tests only); accepted from P4a.
 
 - Install. `StartTaskFirewall` (after the layout and the self-test, before
   `server.New` restores any task) renders the whole table in the container's
@@ -1166,11 +1168,20 @@ enforcing ruleset runs in tests only.
   active uid not being released, with its pins; the policed ranges are the
   task range and the untasked executor (10001, no chain: proxies and DNS
   only). `audit` renders `Config.Audit` (log, count, accept); `on` enforces.
-  With the per-task layout and the flag `off`, a table left by an earlier
-  start is deleted.
-  Known gap (review of #30, before the P4 rollback drill): with the shared
-  layout `StartTaskFirewall` returns before that delete, so a table left by
-  an earlier per-task start survives a revert to the shared layout.
+  Whenever the firewall is not wanted (the flag `off`, or the shared layout
+  in any mode, including a deferred migration: every revert path of 5.11), a
+  table left by an earlier per-task start is deleted at start-up,
+  idempotently, and the log lists its chains and set elements. Every piece of
+  kernel state the firewall adds lives in that one table (filter chains, the
+  DNS redirect and its rate set, the relay bindings, the ct mark rule), so the
+  delete leaves nothing behind; conntrack entries keep a stale mark, which no
+  rule reads. A listing that fails for another reason still tries an
+  idempotent delete; if that fails too, an ALERT says the table may remain,
+  except in the expected case of the flag `off` without NET_ADMIN (an older
+  compose: CapEff lacks CAP_NET_ADMIN, or, CapEff unreadable, nft answers
+  EPERM), which is a plain notice.
+  (Fixed in P4a: the shared layout used to return before the delete, review
+  of #30. Tests: `TestRemoveStaleFirewall`, `TestFirewallRevertNetns`.)
 - Lifecycle. `EnsureTaskIdentity` (every admission path) installs the uid's
   chain and sets (`RenderTaskUpdate`) before the uid's first process. The
   release closes the network first: `beginScopeRelease` removes the chain
@@ -1547,8 +1558,21 @@ policed uid reaches the stub only, within a per-uid kernel rate limit.
   and queries are answered; audit: no stub, no redirect, the task's own
   resolver answers.
 
-Before `on` (checklist; `isolationEnforcementAvailable` stays false until
-every item is done):
+P4a status (implemented; `server/egressfirewall_start.go`,
+`server/taskidentity.go`).
+
+- Revert paths leave no kernel state: whenever the firewall is not wanted
+  (the flag `off`, or the shared layout in any mode) a table left by an
+  earlier per-task start is deleted at start-up (see "P3a status", Install).
+- `isolationEnforcementAvailable = true`: an explicit
+  `ARTEX_TASK_ISOLATION=on` is accepted. The default stays `off`
+  (`execid.ParseMode`; `TestTaskIsolationBuildAllowsOnDefaultOff`), and the
+  compose files set no value. Flipping the default is the last P4 step,
+  after the real-tools matrix, the `audit` calibration and the rollback
+  drill.
+
+Before `on` (checklist; `isolationEnforcementAvailable` stayed false until
+every item was done, flipped in P4a):
 
 - [x] P2c connection registry and teardown on every trigger of 5.7.1,
   covering pending admissions: the registry entry or a revocable generation

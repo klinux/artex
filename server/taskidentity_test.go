@@ -76,6 +76,30 @@ func TestResolveTaskIsolationOffIsInert(t *testing.T) {
 	}
 }
 
+// TestTaskIsolationBuildAllowsOnDefaultOff: this build accepts an explicit
+// `on` (the pre-`on` checklist is complete) but the default stays off.
+func TestTaskIsolationBuildAllowsOnDefaultOff(t *testing.T) {
+	if !isolationEnforcementAvailable {
+		t.Fatal("the build must accept an explicit ARTEX_TASK_ISOLATION=on")
+	}
+	if m, err := execid.ParseMode(""); err != nil || m != execid.ModeOff {
+		t.Fatalf("the default mode must stay off: %q %v", m, err)
+	}
+}
+
+// TestResolveTaskIsolationOnAccepted: an explicit `on` resolves to the
+// per-task layout with identities (a shared layout is migrated).
+func TestResolveTaskIsolationOnAccepted(t *testing.T) {
+	m := isolationTestManager(t)
+	iso, err := ResolveTaskIsolation(context.Background(), m.pg, TaskIsolationOptions{Mode: "on", Priv: testExecPriv, Epoch: "test-epoch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if iso.Mode != execid.ModeOn || iso.Layout != execid.LayoutPerTask || !iso.Identities || !iso.Migrate {
+		t.Fatalf("on: %+v", iso)
+	}
+}
+
 func TestResolveTaskIsolationRefusals(t *testing.T) {
 	m := isolationTestManager(t)
 	ctx := context.Background()
@@ -87,7 +111,6 @@ func TestResolveTaskIsolationRefusals(t *testing.T) {
 		msg string
 	}{
 		"typo":               {opts("enforce", ""), "want off, audit or on"},
-		"on in P1a":          {opts("on", ""), "cannot enforce"},
 		"audit without drop": {TaskIsolationOptions{Mode: "audit", Epoch: "e"}, "privilege drop"},
 		"bad range":          {opts("audit", "20000"), "LOW-HIGH"},
 		"range over 16 bits": {opts("audit", "60000-70000"), "below 65534"},

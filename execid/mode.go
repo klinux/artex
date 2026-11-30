@@ -175,7 +175,7 @@ func PlanStartup(in StartupInput) (StartupPlan, error) {
 		return StartupPlan{}, refuse("%s=%s needs the executor privilege drop, which is off (the server is not root, the platform has no support, or -exec-uid is negative)", EnvMode, in.Mode)
 	}
 	if in.Mode == ModeOn && !in.EnforcementAvailable {
-		return StartupPlan{}, refuse("%s=on: this build cannot enforce per-task isolation yet (no per-task process identity, proxy gate or firewall); use audit, which records identities without enforcing them", EnvMode)
+		return StartupPlan{}, refuse("%s=on: this build cannot enforce per-task isolation; use audit, which records identities without enforcing them", EnvMode)
 	}
 	plan := StartupPlan{Mode: in.Mode, Layout: layout}
 	if layout == LayoutShared && in.Mode != ModeOff {

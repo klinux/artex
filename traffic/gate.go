@@ -54,9 +54,9 @@ import (
 // The policy (which owner gets what) is the Gate's: the server's refuses
 // every owner that is not an attributed task (fail closed) and applies the
 // scope's target gate to the others. The server installs a Gate only when
-// isolation enforces (ARTEX_TASK_ISOLATION=on, still refused at start-up
-// until the connection registry and the firewall exist); in audit mode
-// nothing is installed and the listeners only observe (attribution.go).
+// isolation enforces (ARTEX_TASK_ISOLATION=on, an explicit opt-in); in
+// audit mode nothing is installed and the listeners only observe
+// (attribution.go).
 
 // Gate decides the connections of attributed owners.
 type Gate interface {
