@@ -1178,10 +1178,38 @@ enforcing ruleset runs in tests only.
   wildcard bind is listed as 127.0.0.1, plus ::1 for `[::]`; a non-loopback
   bind is refused and logged), plus run-time ones: the CDP proxy registers its
   port (`firewallLocalListener`, `RenderLocal`) before it hands out an
-  endpoint and removes it on close. Gap: the SOCKS5 UDP relay sockets (one
-  ephemeral loopback port per association) are not listed, so through the
-  firewall in `on` a SOCKS5 UDP association gets no datagrams through (fail
-  closed); listing them belongs with the P3d owner fix.
+  endpoint and removes it on close. The SOCKS5 UDP relay sockets are not
+  local listeners: each is bound to its owner (next item).
+- SOCKS5 UDP relay binding (owner review of #29: the `udp_diag` lookup after
+  the read sees the socket table at lookup time, so a uid sharing the
+  owner's source port with `SO_REUSEADDR` that sends and closes at once is
+  attributed to the owner). The owner is checked when the datagram is sent:
+  `traffic.RelayGuard` (`RelayPortOpened(uid, relay) (release, error)`,
+  installed by `StartTaskFirewall` on Traffic; traffic imports nothing of
+  the server) binds each association's relay `addr:port` to the uid of its
+  control connection before the UDP ASSOCIATE reply; an error, an unknown
+  owner or attribution off refuses the association (general failure, no
+  relay port handed out). The release closes the relay socket first, then
+  removes only its own binding (a later association may get the port back).
+  Ruleset (`egressfw.Config.RelayUDP`, `RenderRelays`): two sets,
+  `relay_own4/6` (addr . port . uid) and `relay_port4/6` (addr . port), and
+  four rules at the head of `output`, for every uid (policed or not, root
+  included): `ip daddr . udp dport . meta skuid @relay_own4 accept`, then
+  `ip daddr . udp dport @relay_port4 counter drop` (and IPv6). Two sets,
+  not one map: nft cannot compare a packet field with a map lookup's value
+  (verified, nft 1.1.7), and per-port rules would churn the chain and the
+  watchdog's rule counts; every change rewrites both sets in full in one
+  transaction, so neither exists without the other. Removed with the uid
+  (in the same transaction as its chain: release, or a narrowing update
+  that closes it); every full render (start-up, reconciliation, watchdog)
+  writes the live bindings; the watchdog counts their elements. A failed
+  removal stays in the kernel (owner only, socket closed) until the
+  reconciliation it triggers. Audit: explicit exception, like the CDP and
+  datagram owner checks: the drop is literal, not `Config.Audit`'s verdict,
+  so the binding enforces whenever the table is installed (audit and on).
+  This also lets SOCKS5 UDP work under `on` (the owner's datagrams are
+  accepted before the policed chain). The `udp_diag` per-datagram check
+  stays (defence in depth; P3d enumerates the candidate sockets).
 - Sets (5.5, D3). From the scope's active pins, always the full list (never
   a delta): `pinned_ips` on port 0 = whole host, port p = TCP and UDP p, a CIDR
   pin an interval. Left out: name-only pins, every pin while the global egress
@@ -1248,6 +1276,23 @@ enforcing ruleset runs in tests only.
   fails fails every policed uid closed and refuses spawns until restored;
   audit logs and counts but accepts; a task uid (plain and through the shim)
   cannot alter the table.
+- Relay binding tests: `egressfw/ruleset_test.go` (`RenderRelays`, the
+  sets in the full render and `Expect`, invalid relays refused, the drop
+  literal in audit); `server/egressfirewall_relay_test.go` (one transaction
+  per open and close, full list, kept by reconcile, a stale release leaves
+  a reused port alone, removed with the uid, install failure refused in
+  audit and on, failed removal reconciled); `traffic/relayguard_test.go`
+  (bound before the reply to the replied port, released once after the
+  relay socket closed, install failure / unknown owner / attribution off
+  refuse the association); netns
+  (`ARTEX_NETNS_TEST=1 ... -test.run '^TestRelayOwnerNetns$'`, in `on` and
+  `audit`): the owner's datagrams reach the relay; send-then-close: another
+  uid binds the owner's source port with `SO_REUSEADDR` (owner's socket
+  too), sends and closes at once, three times: the send fails with EPERM,
+  the relay receives nothing, the drop counter rises by 3, the owner still
+  passes; another task, 10001 and root from their own ports are dropped;
+  relay sets flushed from outside are rendered again by the watchdog; close
+  empties the sets; with the table gone the binding is refused.
 
 Before `on` (checklist; `isolationEnforcementAvailable` stays false until
 every item is done):
@@ -1264,19 +1309,18 @@ every item is done):
   every candidate socket bound to the datagram's source address and port
   and fail closed when there is more than one (or when their owners
   differ), with a real test of simultaneous sockets of two uids sharing a
-  port (`SO_REUSEADDR`/`SO_REUSEPORT`, as root in a user namespace). P3d
-  (intermediate hardening): simultaneous overlap is refused whenever the
-  candidates are of more than one uid (see "P3d status"). **Still open:** the
-  lookup runs after the datagram is read and sees the socket table at that
-  moment, not the socket that sent the packet. A second uid that shares the
-  port, sends and closes before the lookup is attributed to the legitimate
-  owner (review of #29). To close the item, bind the sender's uid at send
-  time: a dynamic `meta skuid` rule per relay port, installed before the
-  `UDP ASSOCIATE` reply (P3a firewall), with a real send-then-close test.
+  port (`SO_REUSEADDR`/`SO_REUSEPORT`, as root in a user namespace). Two
+  parts, both needed. P3d (#29, on main, intermediate hardening): the
+  enumeration refuses simultaneous overlap whenever the candidates are of
+  more than one uid (see "P3d status"); it cannot see a second uid that
+  shares the port, sends and closes before the lookup. P3a (#30): the
+  send-time binding of each relay port to its owner (`meta skuid`), installed
+  before the `UDP ASSOCIATE` reply, with the real send-then-close test, closes
+  that race. Mark done once #30 is on main.
 - [ ] P3 firewall (nft ruleset and DNS stub), so a process cannot bypass the
   proxies. P3a done (ruleset wired, sets fed by pins, watchdog, fail closed,
-  NET_ADMIN); left: the DNS stub (P3b), direct-flow teardown (P3c), the
-  SOCKS5 UDP relay ports in the local set.
+  NET_ADMIN, SOCKS5 UDP relay ports bound to their owner); left: the DNS
+  stub (P3b), direct-flow teardown (P3c).
 - [x] uid 10001 refused by the proxies in `on` (decided: no allowance).
 - [x] SOCKS5 UDP owner check enforced in `audit` too (decided: explicit
   exception, like the CDP owner check).
