@@ -161,18 +161,17 @@ whichever is longer:
     the proxy or direct, the proxy and firewall counters, the audit
     `would=block` lines, and no hit on a refused target. Its self-test (a
     tool past its wrapper) must be flagged. See `scripts/matrix/README.md`;
-  - the P4d part of the matrix has landed and passes: SSH/sshpass as task
+  - the matrix includes its P4d cells and they pass: SSH/sshpass as task
     uids against a lab sshd, the shared browser and Playwright MCP driven
     through the server, SOCKS5 with a real tool (TCP, and UDP ASSOCIATE),
-    and IPv6 targets (approved and not, proxied and direct). This coverage
-    is not in #40's matrix at all; until P4d lands the gate is not complete;
+    and IPv6 targets (approved and not, proxied and direct);
   - the live-flow revocation test passes: `TestTeardownNetns`
     (`ARTEX_NETNS_TEST=1`, server package; design "P3c status"), run
     locally as root in a network namespace, since CI cannot run it. An
     established direct flow ends on revocation, its conntrack entry is
     deleted, and other uids' flows stay.
-  `on` is authorized only after #40 + P4d, a green `TestTeardownNetns`, and
-  a successful deploy of the combined main. The default stays `off`.
+  `on` stays unauthorized until P4d is merged, `TestTeardownNetns` is green,
+  and a deploy of the combined main succeeds. The default stays `off`.
 
 Known differences between `audit` and `on` that the window does not
 exercise:

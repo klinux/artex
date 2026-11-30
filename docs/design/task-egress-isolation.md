@@ -1671,10 +1671,7 @@ for the recon tools (D8) and the audit procedure; the full gated matrix
   could run the check before the push.
 P4c status (implemented; `scripts/matrix/`, job `matrix` of
 `.github/workflows/deploy-demo.yml`). The real-tools matrix of section 7,
-run on the deployed image: one part of the gate before `on`. **The gate is
-not complete: `on` is authorized only after #40 + P4d, a green
-`TestTeardownNetns`, and a successful deploy of the combined main. The
-default stays `off`.**
+run on the deployed image: one part of the gate before `on`. **`on` stays unauthorized until P4d is merged, `TestTeardownNetns` is green, and a deploy of the combined main succeeds. The default stays `off`.**
 
 - How. `scripts/matrix/run_matrix.py` (README beside it) runs the image in
   a compose lab with `ARTEX_TASK_ISOLATION=audit`, then `on`. A conversation
@@ -1709,14 +1706,51 @@ default stays `off`.**
   image's nft 1.0.6 refused two rules, so the firewall never installed;
   `ping`/`fping` file capabilities), #39 (every approval under isolation
   was name-only, so no approved address reached the firewall).
-- Not in this matrix (P4d, which extends it): SSH and sshpass as task uids
-  against a lab sshd (task uids and 10001 have no passwd entry today, so
-  the OpenSSH client refuses to start), the shared browser and Playwright
-  MCP driven through the server, SOCKS5 with a real tool (TCP and UDP
-  ASSOCIATE), and IPv6 targets (approved and not, proxied and direct).
+- P4d extends this matrix with SSH, SOCKS5, the shared browser through
+  MCP and IPv6 (see "P4d status").
 - Live-flow revocation stays in the netns tests: `TestTeardownNetns`
   (`ARTEX_NETNS_TEST=1`, see "P3c status") is a gate requirement, run
   locally before `on` (CI cannot run it).
+
+P4d status (implemented; `Dockerfile`, `scripts/matrix/`). The rest of the
+gate's coverage, in the same matrix. **`on` stays unauthorized until P4d is merged, `TestTeardownNetns` is green, and a deploy of the combined main succeeds. The default stays `off`.**
+
+- SSH identity. The image carries real passwd and group entries for the
+  untasked executor (10001, `artex-exec`) and the default task range
+  20000-29999 (`artex-t<uid>`), generated at build time; the build fails if
+  a uid of the range already exists. Chosen over nss_wrapper (owner
+  decision): every tool's lookups work, with no LD_PRELOAD and no runtime
+  file. The uids and the range are fixed (allocation is monotonic, a uid is
+  never reused within an epoch, and an entry names no task, so a stale
+  entry is harmless). The home field is the HOME the executor sets
+  (`/app/data/exec-home`, `/app/data/exec-homes/<uid>`): the OpenSSH client
+  reads `~/.ssh` from the passwd home, not from `$HOME`, so the two must
+  match. No shell (`/usr/sbin/nologin`), no password. A custom `-data`
+  directory or uid range needs matching entries (a derived image).
+- Cells added (README "P4d cells"), each asserting its declared path in
+  `audit` and `on`:
+  - ssh and sshpass against a lab sshd on an approved and an unapproved
+    target. The sshpass login must succeed and leave `known_hosts` in the
+    passwd home, which is `$HOME`; ssh with keys only must reach the server
+    and be refused;
+  - SOCKS5 with curl `--socks5-hostname` (CONNECT), and UDP ASSOCIATE with
+    a stdlib client, because no tool in the image speaks SOCKS5 UDP. The
+    path `socks` asserts the listener traffic, the server dialling the
+    target, no direct packet and no use of the HTTP proxy;
+  - the seeded browser MCP (playwright-mcp), enabled and shown to the agent
+    through the operator API, driving the shared browser over CDP (D10),
+    called as a model calls it: A directly, B only as a subresource of a page
+    on A, so the call names no B address. The MCP is enabled only before
+    these cells, which run last: once it is visible, every turn prepares the
+    shared browser for the uid, which then keeps requesting through the proxy
+    as that uid in the background;
+  - IPv6: an approved (2001:db8:113::10) and an unapproved (::20) target,
+    proxied (curl) and direct (curl, nc).
+- Harness details found on the way: the SOCKS5 listener is not exempt from
+  the agent-side gate, so a command must not write `127.0.0.1:1080` (it
+  would wait for an approval); the cells build the address from parts.
+  Debian hashes `known_hosts`, so the HOME check uses `ssh-keygen -F`. Lab
+  hits are selected by time, because they come from two files.
 
 Before `on` (checklist; `isolationEnforcementAvailable` stayed false until
 every item was done, flipped in P4a):
