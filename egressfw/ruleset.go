@@ -97,6 +97,35 @@ type DNS struct {
 	// DNS stub for DNSRedirect.
 	Stub4 netip.AddrPort
 	Stub6 netip.AddrPort
+	// Rate and Burst cap, per policed uid, the packets that reach the stub
+	// in DNSRedirect (a dynamic set keyed by meta skuid, enforced by the
+	// kernel before the stub sees anything): defaults DefaultDNSRate per
+	// second, burst DefaultDNSBurst. Over the cap a packet gets the
+	// configuration's verdict.
+	Rate  uint32
+	Burst uint32
+}
+
+// Defaults of DNS.Rate and DNS.Burst.
+const (
+	DefaultDNSRate  = 500
+	DefaultDNSBurst = 1000
+)
+
+// dnsRateSet is the dynamic set of the per-uid DNS rate limit. Its
+// elements come and go with the traffic: the watchdog checks its presence,
+// not its element count.
+const dnsRateSet = "dns_rate"
+
+func (d DNS) rate() (rate, burst uint32) {
+	rate, burst = d.Rate, d.Burst
+	if rate == 0 {
+		rate = DefaultDNSRate
+	}
+	if burst == 0 {
+		burst = DefaultDNSBurst
+	}
+	return rate, burst
 }
 
 // Config is the part of the ruleset that is not per task.
@@ -308,6 +337,9 @@ func Render(c Config, tasks []Task) (string, error) {
 		d4, d6 := splitAddrPorts(c.DNS.Resolvers)
 		writeSet(&b, "dns4", "ipv4_addr . inet_service", false, addrPortElems(d4))
 		writeSet(&b, "dns6", "ipv6_addr . inet_service", false, addrPortElems(d6))
+	}
+	if c.DNS.Mode == DNSRedirect {
+		fmt.Fprintf(&b, "\tset %s {\n\t\ttype uid\n\t\tsize 65535\n\t\tflags dynamic,timeout\n\t\ttimeout 1m\n\t}\n", dnsRateSet)
 	}
 	deny4, deny6 := splitPrefixes(c.deny())
 	writeSet(&b, "deny4", "ipv4_addr", true, prefixElems(normalizePrefixes(deny4)))
@@ -565,12 +597,24 @@ func appendValid(out []netip.AddrPort, aps ...netip.AddrPort) []netip.AddrPort {
 }
 
 func (c Config) policedRules() []string {
-	rules := []string{
+	var rules []string
+	if c.DNS.Mode == DNSRedirect {
+		// First: every packet to the stub (redirected, or sent to it
+		// directly) counts against its uid's bucket before the local
+		// listeners accept it.
+		rate, burst := c.DNS.rate()
+		limit := fmt.Sprintf("update @%s { meta skuid limit rate over %d/second burst %d packets } counter %s", dnsRateSet, rate, burst, c.verdict())
+		rules = append(rules, fmt.Sprintf("meta l4proto { tcp, udp } ip daddr %s th dport %d %s", c.DNS.Stub4.Addr(), c.DNS.Stub4.Port(), limit))
+		if s6 := c.DNS.Stub6; s6.IsValid() {
+			rules = append(rules, fmt.Sprintf("meta l4proto { tcp, udp } ip6 daddr %s th dport %d %s", s6.Addr(), s6.Port(), limit))
+		}
+	}
+	rules = append(rules,
 		"meta l4proto tcp ip daddr . tcp dport @local_tcp4 accept",
 		"meta l4proto tcp ip6 daddr . tcp dport @local_tcp6 accept",
 		"meta l4proto udp ip daddr . udp dport @local_udp4 accept",
 		"meta l4proto udp ip6 daddr . udp dport @local_udp6 accept",
-	}
+	)
 	if c.DNS.Mode == DNSResolvers {
 		rules = append(rules,
 			"meta nfproto ipv4 meta l4proto { tcp, udp } ct original ip daddr . ct original proto-dst @dns4 accept",

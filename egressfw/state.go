@@ -72,6 +72,9 @@ type State struct {
 	// a new flow to its socket's uid (Config.markRule), which the direct-flow
 	// teardown relies on.
 	CTMark bool
+	// DNSRate: the dynamic set of the per-uid DNS rate limit exists (its
+	// element count is not compared: it follows the traffic).
+	DNSRate bool
 }
 
 // Expect returns the State that Render(c, tasks) followed by
@@ -111,6 +114,7 @@ func Expect(c Config, tasks []Task, gen uint32) State {
 		}
 		s.Chains["dns_redirect"] = n
 		s.DNSRedirect = true
+		s.DNSRate = true
 	}
 	return s
 }
@@ -133,6 +137,9 @@ func (s State) Diff(got State) []string {
 	}
 	if got.DNSRedirect != s.DNSRedirect {
 		d = append(d, fmt.Sprintf("dns_redirect present=%t, expected %t", got.DNSRedirect, s.DNSRedirect))
+	}
+	if got.DNSRate != s.DNSRate {
+		d = append(d, fmt.Sprintf("set %s present=%t, expected %t", dnsRateSet, got.DNSRate, s.DNSRate))
 	}
 	d = append(d, diffCounts("chain", "rules", s.Chains, got.Chains)...)
 	d = append(d, diffCounts("set", "elements", s.Sets, got.Sets)...)
@@ -285,6 +292,10 @@ func ParseState(raw []byte, table string) (State, error) {
 				elems, err := elemList(st.Elem)
 				if err != nil {
 					return State{}, fmt.Errorf("parse set %s: %w", st.Name, err)
+				}
+				if st.Name == dnsRateSet {
+					s.DNSRate = true
+					continue
 				}
 				if st.Name == generationSet {
 					if len(elems) == 1 {

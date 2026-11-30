@@ -214,3 +214,27 @@ func TestParseStateDNSRedirectPriority(t *testing.T) {
 		t.Fatalf("a moved redirect chain must be drift: %q", d)
 	}
 }
+
+// TestParseStateDNSRate: the dynamic rate set is seen by presence, its
+// elements (one per uid that queried) are not compared.
+func TestParseStateDNSRate(t *testing.T) {
+	doc := `{"nftables": [{"table": {"family": "inet", "name": "artex_egress"}},
+{"set": {"family": "inet", "name": "dns_rate", "table": "artex_egress", "type": "uid", "flags": ["timeout", "dynamic"], "elem": [20001, 20002]}}]}`
+	s, err := ParseState([]byte(doc), "artex_egress")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.DNSRate {
+		t.Fatal("rate set not seen")
+	}
+	if _, counted := s.Sets["dns_rate"]; counted {
+		t.Fatal("the rate set's elements must not be compared")
+	}
+	c := baseConfig()
+	c.DNS = DNS{Mode: DNSRedirect, Stub4: ap("127.0.0.1:15353")}
+	got := Expect(c, nil, 1)
+	got.DNSRate = false
+	if d := strings.Join(Expect(c, nil, 1).Diff(got), "; "); !strings.Contains(d, "set dns_rate present=false, expected true") {
+		t.Fatalf("a missing rate set must be drift: %q", d)
+	}
+}
