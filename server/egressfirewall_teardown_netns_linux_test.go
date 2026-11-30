@@ -20,6 +20,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -46,6 +47,7 @@ const (
 	tdnsPort      = 9200
 	tdnsProxy     = "127.0.0.1:18788" // a local listener every policed uid keeps
 	tdnsUIDC      = 20003             // a chain before the crash, released while the server is down
+	tdnsUIDD      = 20004             // never active: a leftover process
 )
 
 // TestTeardownNetnsHelper holds one TCP connection as a task uid: it
@@ -393,5 +395,80 @@ func tdnsRestart(t *testing.T) {
 	tdnsWantCT(t, fwnsUIDB, tdnsShared, 1)
 	if got := fc.got(); len(got) != 0 {
 		t.Fatalf("nothing may fail closed: %v", got)
+	}
+
+	// A failed probe or sweep fails every uid closed: an inactive policed
+	// uid with a live process (a released task's process that outlived its
+	// release) is reaped too, through the real reap shim and /proc.
+	for _, failing := range []string{"probe", "sweep"} {
+		t.Logf("== the %s fails at start-up: inactive uid D's live process is reaped", failing)
+		dProc := tdnsSleeper(t, tdnsUIDD)
+		fc := &failClosedLog{}
+		o := opts
+		o.LiveUIDs = livePolicedUIDs
+		o.FailClosed = func(uid uint32, scope *pgdb.TargetScopeRef, why string) {
+			fc.hook(uid, scope, why)
+			if err := reapExecUID(uid); err != nil {
+				t.Errorf("FAIL reap uid %d: %v", uid, err)
+			}
+		}
+		o.Probe, o.Sweep = egressfw.ProbeTeardown, sweepDirectFlows
+		if failing == "probe" {
+			o.Probe = func() error { return errors.New("simulated probe failure") }
+		} else {
+			o.Sweep = func(egressfw.Sweep) error { return errors.New("simulated sweep failure") }
+		}
+		saved := firewallTeardownBackoff
+		firewallTeardownBackoff = []time.Duration{0, 0}
+		f := newTaskFirewall(o)
+		err := f.reconcile(ctx, "start-up")
+		firewallTeardownBackoff = saved
+		if err == nil || !strings.Contains(err.Error(), failing) {
+			t.Fatalf("start-up with a failing %s: %v", failing, err)
+		}
+		if f.spawnAllowed(fwnsUIDA) == nil {
+			t.Errorf("FAIL no process may start after a failed %s", failing)
+		}
+		got := fc.got()
+		reaped := false
+		for _, uid := range got {
+			reaped = reaped || uid == tdnsUIDD
+		}
+		if !reaped {
+			t.Errorf("FAIL inactive uid %d not failed closed: %v", tdnsUIDD, got)
+		}
+		select {
+		case <-dProc:
+			t.Logf("ok   uid %d's process reaped (failed closed: %v)", tdnsUIDD, got)
+		case <-time.After(3 * time.Second):
+			t.Errorf("FAIL uid %d's process survived the failed %s", tdnsUIDD, failing)
+		}
+		if left, err := processesOfUID(tdnsUIDD); err != nil || len(left) != 0 {
+			t.Errorf("FAIL processes of uid %d left: %v %v", tdnsUIDD, left, err)
+		}
+	}
+}
+
+// tdnsSleeper starts a long-lived process as uid; the channel is closed
+// when it exits.
+func tdnsSleeper(t *testing.T, uid int) <-chan struct{} {
+	t.Helper()
+	id := strconv.Itoa(uid)
+	cmd := exec.Command("setpriv", "--reuid", id, "--regid", id, "--clear-groups", "--", "sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if left, _ := processesOfUID(uint32(uid)); len(left) > 0 {
+			return done
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the process of uid %d did not start", uid)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
