@@ -44,6 +44,8 @@ const (
 	tdnsShared    = "10.230.0.1" // pinned by A (then revoked) and by B
 	tdnsKept      = "10.230.0.3" // pinned by A, kept
 	tdnsPort      = 9200
+	tdnsProxy     = "127.0.0.1:18788" // a local listener every policed uid keeps
+	tdnsUIDC      = 20003             // a chain before the crash, released while the server is down
 )
 
 // TestTeardownNetnsHelper holds one TCP connection as a task uid: it
@@ -224,7 +226,7 @@ func tdnsEcho(t *testing.T, addr string) {
 	}()
 }
 
-// tdnsCT counts the conntrack entries with mark uid to dst (conntrack(8));
+// tdnsCT counts the established conntrack entries with mark uid to dst (conntrack(8));
 // -1 when the tool is missing.
 func tdnsCT(t *testing.T, uid int, dst string) int {
 	t.Helper()
@@ -237,7 +239,8 @@ func tdnsCT(t *testing.T, uid int, dst string) int {
 	}
 	n := 0
 	for _, l := range strings.Split(string(out), "\n") {
-		if strings.Contains(l, "dst="+dst+" ") && strings.Contains(l, "mark="+strconv.Itoa(uid)) {
+		// Established only: a closed connection's entry lingers (TIME_WAIT).
+		if strings.Contains(l, "ESTABLISHED") && strings.Contains(l, "dst="+dst+" ") && strings.Contains(l, "mark="+strconv.Itoa(uid)) {
 			n++
 		}
 	}
@@ -317,6 +320,76 @@ func tdnsInner(t *testing.T) {
 	aKept.dead(t)
 	bShared.alive(t)
 	tdnsWantCT(t, fwnsUIDA, tdnsKept, 0)
+	tdnsWantCT(t, fwnsUIDB, tdnsShared, 1)
+	if got := fc.got(); len(got) != 0 {
+		t.Fatalf("nothing may fail closed: %v", got)
+	}
+	bShared.in.Close()
+
+	tdnsRestart(t)
+}
+
+// tdnsRestart: direct flows that exist when the server starts (agent
+// processes that outlived a crash) and that the configuration does not keep
+// are ended by the start-up sweep, before the firewall is healthy; kept
+// flows survive.
+func tdnsRestart(t *testing.T) {
+	ctx := context.Background()
+	t.Log("== restart: no table yet; uid C opens a flow (unmarked: no ruleset yet)")
+	fwnsRun(t, "nft", "delete", "table", "inet", fwnsTable)
+	tdnsEcho(t, tdnsProxy)
+	target := func(ip string) string { return net.JoinHostPort(ip, strconv.Itoa(tdnsPort)) }
+	cKept := tdnsHold(t, "C -> kept (before any table)", tdnsUIDC, target(tdnsKept))
+
+	t.Log("== the previous server process: A pinned to both addresses, B to the shared one, C to the kept one")
+	src := &fakePins{pins: map[pgdb.TargetScopeRef][]*pgdb.TargetPin{}}
+	locals := func() (tcp, udp []netip.AddrPort) { return []netip.AddrPort{netip.MustParseAddrPort(tdnsProxy)}, nil }
+	opts := firewallOptions{
+		Enforce:  true,
+		Policed:  []egressfw.UIDRange{{First: 20000, Last: 29999}},
+		Locals:   locals,
+		Source:   src.source(),
+		Backend:  nftBackend(),
+		Teardown: directFlowTeardown,
+	}
+	fwTaskC := pgdb.TargetScopeRef{TaskID: 3}
+	src.active = []firewallScope{{UID: fwnsUIDA, Scope: fwTaskA}, {UID: fwnsUIDB, Scope: fwTaskB}, {UID: tdnsUIDC, Scope: fwTaskC}}
+	src.set(fwTaskA, pin("shared.example", 0, tdnsShared), pin("kept.example", 0, tdnsKept))
+	src.set(fwTaskB, pin("shared.example", 0, tdnsShared))
+	src.set(fwTaskC, pin("kept.example", 0, tdnsKept))
+	old := newTaskFirewall(opts)
+	if err := old.reconcile(ctx, "start-up"); err != nil {
+		t.Fatal(err)
+	}
+	aShared := tdnsHold(t, "A -> shared", fwnsUIDA, target(tdnsShared))
+	aKept := tdnsHold(t, "A -> kept", fwnsUIDA, target(tdnsKept))
+	aProxy := tdnsHold(t, "A -> proxy", fwnsUIDA, tdnsProxy)
+	bShared := tdnsHold(t, "B -> shared", fwnsUIDB, target(tdnsShared))
+	for _, c := range []*tdnsConn{cKept, aShared, aKept, aProxy, bShared} {
+		c.alive(t)
+	}
+	tdnsWantCT(t, fwnsUIDA, tdnsShared, 1)
+
+	t.Log("== crash; while the server is down A's pin on the shared address is revoked and C's task released; a new server process starts")
+	src.set(fwTaskA, pin("kept.example", 0, tdnsKept))
+	src.active = src.active[:2]
+	fc := &failClosedLog{}
+	opts.Probe, opts.Sweep, opts.FailClosed = egressfw.ProbeTeardown, sweepDirectFlows, fc.hook
+	fw := newTaskFirewall(opts)
+	if err := fw.reconcile(ctx, "start-up"); err != nil {
+		t.Fatal(err)
+	}
+	if !fw.swept || !fw.probed || fw.spawnAllowed(fwnsUIDA) != nil {
+		t.Fatalf("probed %v, swept %v, spawn %v", fw.probed, fw.swept, fw.spawnAllowed(fwnsUIDA))
+	}
+	fwnsNoDrift(t, fw)
+	aShared.dead(t) // not in A's allow list any more
+	cKept.dead(t)   // C is no longer active: only the local listeners and DNS are kept
+	aKept.alive(t)  // A's pin
+	aProxy.alive(t) // a local listener
+	bShared.alive(t)
+	tdnsWantCT(t, fwnsUIDA, tdnsShared, 0)
+	tdnsWantCT(t, fwnsUIDA, tdnsKept, 1)
 	tdnsWantCT(t, fwnsUIDB, tdnsShared, 1)
 	if got := fc.got(); len(got) != 0 {
 		t.Fatalf("nothing may fail closed: %v", got)
