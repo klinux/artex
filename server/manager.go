@@ -266,6 +266,11 @@ type Manager struct {
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 	identities  *taskIdentities        // per-task executor uids (taskidentity.go); nil = off
+	firewall    *taskFirewall          // per-uid egress firewall (egressfirewall.go); nil = none
+	// fwLocal counts the extra loopback listeners agents may reach (the CDP
+	// proxy), by address.
+	fwLocalMu sync.Mutex
+	fwLocal   map[string]int
 
 	taskUserAgents config.TaskUserAgents // existing tasks verified at startup
 
@@ -1012,6 +1017,8 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 	}
 	// Keep the browser MCP's egress in sync with the new global proxy too.
 	m.syncBrowserMCPProxy()
+	// Behind the global proxy every pin is name-only: the direct sets follow.
+	m.firewallRefreshAll("global egress proxy changed")
 	return nil
 }
 

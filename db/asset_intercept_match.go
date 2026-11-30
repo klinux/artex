@@ -3,6 +3,7 @@ package db
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 )
@@ -122,6 +123,95 @@ func MatchAssetInterceptRules(rules []AssetInterceptRule, domains, ips, urls []s
 		}
 	}
 	return AssetInterceptRule{}, "", false
+}
+
+// fuzzyRangeLimit is the largest range whose addresses
+// MatchAssetInterceptRulesPrefix spells out to test a fuzzy_ip rule; a larger
+// range counts as hit.
+const fuzzyRangeLimit = 256
+
+// MatchAssetInterceptRulesPrefix returns the first enabled IP rule that
+// matches any address of p, plus the rule's matched value. It compares ranges,
+// not the text of p: a cidr rule hits when its network overlaps p, an exact_ip
+// rule when p holds its address, and a fuzzy_ip rule when the text of an
+// address of p contains the pattern. A fuzzy_ip rule cannot be weighed over a
+// range larger than fuzzyRangeLimit addresses, so it hits such a range (fail
+// closed). Domain and URL rules never match an address range.
+func MatchAssetInterceptRulesPrefix(rules []AssetInterceptRule, p netip.Prefix) (AssetInterceptRule, string, bool) {
+	if !p.IsValid() {
+		return AssetInterceptRule{}, "", false
+	}
+	p = unmapPrefix(p).Masked()
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		if v, ok := matchPrefix(r, p); ok {
+			return r, v, true
+		}
+	}
+	return AssetInterceptRule{}, "", false
+}
+
+func matchPrefix(r AssetInterceptRule, p netip.Prefix) (string, bool) {
+	pat := strings.TrimSpace(r.Pattern)
+	if pat == "" {
+		return "", false
+	}
+	switch r.Kind {
+	case "exact_ip":
+		a, err := netip.ParseAddr(pat)
+		if err != nil || a.Zone() != "" {
+			return "", false
+		}
+		if a = a.Unmap(); p.Contains(a) {
+			return a.String(), true
+		}
+	case "cidr":
+		_, ipnet, err := net.ParseCIDR(pat)
+		if err != nil {
+			return "", false
+		}
+		rp, ok := netipPrefix(ipnet)
+		if ok && rp.Overlaps(p) {
+			return rp.String(), true
+		}
+	case "fuzzy_ip":
+		if hostBits := p.Addr().BitLen() - p.Bits(); hostBits > 8 || 1<<hostBits > fuzzyRangeLimit {
+			return p.String(), true
+		}
+		for a := p.Addr(); p.Contains(a); a = a.Next() {
+			if s := a.String(); strings.Contains(s, pat) {
+				return s, true
+			}
+			if !a.Next().IsValid() {
+				break
+			}
+		}
+	}
+	return "", false
+}
+
+// netipPrefix converts a parsed CIDR, unmapping an IPv4 network written in
+// its IPv4-mapped IPv6 form.
+func netipPrefix(n *net.IPNet) (netip.Prefix, bool) {
+	a, ok := netip.AddrFromSlice(n.IP)
+	if !ok {
+		return netip.Prefix{}, false
+	}
+	ones, _ := n.Mask.Size()
+	return unmapPrefix(netip.PrefixFrom(a, ones)).Masked(), true
+}
+
+func unmapPrefix(p netip.Prefix) netip.Prefix {
+	if !p.Addr().Is4In6() {
+		return p
+	}
+	bits := p.Bits() - 96
+	if bits < 0 {
+		bits = 0
+	}
+	return netip.PrefixFrom(p.Addr().Unmap(), bits)
 }
 
 // interceptCandidates extracts a persisted asset's domain/IP/URL candidates for

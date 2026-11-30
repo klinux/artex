@@ -307,6 +307,11 @@ func run() int {
 		slog.Info("[isolation] per-task self-test passed: a task uid cannot reach the server's secrets nor another task's files and processes")
 	}
 
+	// The per-uid egress firewall (design 5.4, P3a), before any agent process:
+	// tasks are restored by server.New below. In `on` a failed install refuses
+	// every agent process until the watchdog installs it; in audit it is logged.
+	server.StartTaskFirewall(ctx, mgr, priv)
+
 	// Proxy task attribution (design 5.7, P2a): in audit mode the recording
 	// proxy, SOCKS5 and transparent listeners attribute each connection to its
 	// task by socket owner and log what the gate would decide. Off: nothing.

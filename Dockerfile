@@ -177,7 +177,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       arp-scan arping fping iproute2 netdiscover net-tools nfs-common \
       python3-impacket python3-paramiko python3-scapy rpcbind sqlite3 xxd \
       hashcat hydra john ncrack openssh-client ssh-audit sshpass \
+      nftables \
     && rm -rf /var/lib/apt/lists/*
+# nftables: the server installs the per-task egress firewall with nft when
+# ARTEX_TASK_ISOLATION is audit or on (needs cap_add NET_ADMIN, see
+# docker-compose.yml). Agents run it in vain: without NET_ADMIN every change
+# is refused (EPERM).
 # Python packages needed by agent-generated scripts
 RUN pip install --no-cache-dir --break-system-packages \
       requests==2.32.3 \

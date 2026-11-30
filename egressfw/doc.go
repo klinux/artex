@@ -1,6 +1,7 @@
 // Package egressfw renders the nftables ruleset that confines the network
 // egress of ARTEX task executors. It is a prototype for the design in
-// docs/design/task-egress-isolation.md and is not wired into the server.
+// docs/design/task-egress-isolation.md; the server drives it from
+// server/egressfirewall.go (phase P3a).
 //
 // Every agent process of a task runs as that task's own executor uid. The
 // root server installs one table (inet family) in the container's network
@@ -19,6 +20,12 @@
 // sets and a per-task chain reached through a uid → verdict map, so a task's
 // allow list can be replaced atomically (RenderTaskUpdate) without touching
 // any other task, and a task is removed without a window (RenderTaskRemove).
+//
+// Before that dispatch, for every uid and in every mode (Audit included), the
+// output chain binds each SOCKS5 UDP relay socket to its association's owner
+// (Config.RelayUDP, RenderRelays): UDP to a relay address is accepted from a
+// socket of the owner's uid and dropped from any other, judged on the socket
+// that sends the packet, at send time.
 //
 // The package only renders text for `nft -f -`; Apply runs it. SocketOwner
 // maps an accepted loopback connection to the uid of the client socket

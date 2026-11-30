@@ -312,6 +312,9 @@ type Traffic struct {
 	gate atomic.Pointer[Gate]
 	// flows is the connection registry of admitted flows (flows.go).
 	flows flowRegistry
+	// relayGuard binds SOCKS5 UDP relay ports to their owner in the egress
+	// firewall (relayguard.go); nil while no firewall table is installed.
+	relayGuard atomic.Pointer[RelayGuard]
 	// forwardOnly, when set and true, makes the proxy forward without
 	// intercepting TLS or recording (SetForwardOnly).
 	forwardOnly atomic.Pointer[func() bool]

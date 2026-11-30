@@ -1,0 +1,258 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"log"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	pgdb "github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/egressfw"
+	"github.com/Autumn-27/artex/execid"
+)
+
+// StartTaskFirewall installs the per-uid egress firewall (design 5.4, P3a)
+// when per-task isolation is in audit or on mode with the per-task layout. It
+// must run after ApplyTaskLayout and before any agent process starts (tasks
+// are restored by server.New, after it). A failed install does not stop the
+// server: in `on` every agent process start is then refused until the
+// watchdog manages to install the table (design 5.10); in `audit` it is
+// logged. With the per-task layout and the flag off, a table a previous
+// start left behind is removed.
+func StartTaskFirewall(ctx context.Context, m *Manager, priv ExecPrivilege) {
+	iso := m.TaskIsolation()
+	if !m.PerTaskLayout() {
+		return
+	}
+	if iso.Mode == execid.ModeOff {
+		removeStaleFirewall(ctx)
+		return
+	}
+	fw := newTaskFirewall(m.firewallOptions(iso, priv))
+	m.firewall = fw
+	// SOCKS5 UDP relay ports bound to their owner at send time, in audit and
+	// on (an ownership protection). Installed before the first render: an
+	// association is refused until a render has created the relay sets.
+	if m.traffic != nil {
+		m.traffic.SetRelayGuard(firewallRelayGuard{fw: fw})
+	}
+	if err := fw.reconcile(ctx, "start-up"); err != nil {
+		if iso.Mode == execid.ModeOn {
+			log.Printf("[isolation/firewall] %v; no agent process may start until it is installed (the watchdog retries)", err)
+		} else {
+			log.Printf("[isolation/firewall] audit: %v (nothing is confined in audit; the watchdog retries)", err)
+		}
+	}
+	go fw.run(ctx, firewallWatchdogPeriod, firewallReconcileEvery)
+}
+
+// firewallOptions builds the production configuration: the database as the
+// source, nft as the backend, the deny set and DNS resolvers of this
+// container.
+func (m *Manager) firewallOptions(iso TaskIsolation, priv ExecPrivilege) firewallOptions {
+	policed := []egressfw.UIDRange{{First: iso.Range.Low, Last: iso.Range.High}}
+	var untasked uint32
+	if priv.UID > 0 && !iso.Range.Contains(uint32(priv.UID)) {
+		untasked = uint32(priv.UID)
+		policed = append(policed, egressfw.UIDRange{First: untasked, Last: untasked})
+	}
+	return firewallOptions{
+		Enforce:   iso.Mode == execid.ModeOn,
+		Policed:   policed,
+		Untasked:  untasked,
+		Locals:    m.firewallLocals,
+		Resolvers: resolvConfServers("/etc/resolv.conf"),
+		Deny:      containerDeny(),
+		Source:    m.firewallSource(),
+		Backend:   nftBackend(),
+		// P3c: conntrack flush by mark and SOCK_DESTROY of the uid's sockets
+		// to the removed destinations. Until then a revoked direct flow is
+		// rejected from its next outgoing packet.
+		Teardown:   nil,
+		FailClosed: m.firewallFailClosed,
+	}
+}
+
+// firewallSource reads the active uids and the pins from the database.
+func (m *Manager) firewallSource() firewallSource {
+	return firewallSource{
+		active: func(ctx context.Context) ([]firewallScope, error) {
+			rows, err := m.pg.ExecIdentitiesInState(ctx, pgdb.ExecIdentityActive)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]firewallScope, 0, len(rows))
+			for _, r := range rows {
+				s := r.Scope()
+				if m.identities != nil && m.identities.isReleasing(s) {
+					continue // closed: its release runs in this process
+				}
+				out = append(out, firewallScope{UID: r.UID, Scope: s})
+			}
+			return out, nil
+		},
+		pins: func(_ context.Context, scope pgdb.TargetScopeRef) ([]*pgdb.TargetPin, error) {
+			return m.pg.ListTargetPins(scope)
+		},
+		blockRules: func(_ context.Context, scope pgdb.TargetScopeRef) ([]pgdb.AssetInterceptRule, error) {
+			rules, err := m.pg.ListAssetInterceptRules()
+			if err != nil || scope.TaskID == 0 {
+				return rules, err
+			}
+			block, _, err := m.pg.Assets().TaskInterceptRulesSplit(scope.TaskID)
+			if err != nil {
+				return nil, err
+			}
+			return append(rules, block...), nil
+		},
+		// Behind the global egress proxy the proxy chooses the address: every
+		// pin is name-only, and a direct connection would bypass that proxy.
+		nameOnly: func() bool {
+			m.mu.RLock()
+			defer m.mu.RUnlock()
+			return m.globalProxy != ""
+		},
+	}
+}
+
+// firewallFailClosed stops what uid runs when the firewall cannot confine it:
+// its proxied flows are revoked and its processes reaped. New processes are
+// refused by the spawn check until a reconciliation succeeds.
+func (m *Manager) firewallFailClosed(uid uint32, scope *pgdb.TargetScopeRef, why string) {
+	if scope != nil {
+		m.revokeScopeFlows(*scope, "egress firewall failed closed: "+why)
+	}
+	if r := m.identities; r != nil && r.release.reap != nil && m.PerTaskLayout() {
+		if err := r.release.reap(uid); err != nil {
+			log.Printf("[isolation/firewall] reap executor uid %d: %v", uid, err)
+		}
+	}
+}
+
+// removeStaleFirewall deletes the table a previous audit or on start left in
+// this network namespace (flag off: no firewall). Best effort.
+func removeStaleFirewall(ctx context.Context) {
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := egressfw.Inspect(cctx, firewallTable); err != nil {
+		return // absent, or nft unavailable: nothing to remove
+	}
+	if err := egressfw.Apply(cctx, "delete table inet "+firewallTable+"\n", false); err != nil {
+		log.Printf("[isolation/firewall] remove the table left by a previous start: %v", err)
+		return
+	}
+	log.Printf("[isolation/firewall] task isolation is off: table %s removed", firewallTable)
+}
+
+// resolvConfServers reads the nameservers of a resolv.conf, on port 53.
+func resolvConfServers(path string) []netip.AddrPort {
+	f, err := os.Open(path)
+	if err != nil {
+		log.Printf("[isolation/firewall] read %s: %v; agents get no DNS", path, err)
+		return nil
+	}
+	defer f.Close()
+	var out []netip.AddrPort
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 || fields[0] != "nameserver" {
+			continue
+		}
+		a, err := netip.ParseAddr(fields[1])
+		if err != nil || a.Zone() != "" {
+			continue
+		}
+		out = append(out, netip.AddrPortFrom(a.Unmap(), 53))
+	}
+	return out
+}
+
+// containerDeny is what no task may reach directly besides egressfw's
+// built-in list: the container's own addresses and the networks they sit in
+// (the Docker subnet: other containers, the gateway), and the database host.
+func containerDeny() []netip.Prefix {
+	var out []netip.Prefix
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		log.Printf("[isolation/firewall] list the container's addresses: %v", err)
+	}
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(ipn.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			continue // built in
+		}
+		ones, _ := ipn.Mask.Size()
+		out = append(out, netip.PrefixFrom(ip, ip.BitLen()), netip.PrefixFrom(ip, ones).Masked())
+	}
+	if dsn, _, err := pgdb.DSN(); err == nil {
+		for _, h := range dsnHosts(dsn) {
+			out = append(out, hostPrefixes(h)...)
+		}
+	}
+	return out
+}
+
+// dsnHosts returns the host names of a PostgreSQL DSN (URL or key=value).
+// Unix socket paths are left out.
+func dsnHosts(dsn string) []string {
+	var raw string
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return nil
+		}
+		raw = u.Host
+		if i := strings.LastIndex(raw, ":"); i > 0 && !strings.HasSuffix(raw, "]") {
+			raw = raw[:i]
+		}
+		raw = strings.Trim(raw, "[]")
+	} else {
+		for _, f := range strings.Fields(dsn) {
+			if v, ok := strings.CutPrefix(f, "host="); ok {
+				raw = strings.Trim(v, "'")
+			}
+		}
+	}
+	var out []string
+	for _, h := range strings.Split(raw, ",") {
+		h = strings.TrimSpace(h)
+		if h != "" && !strings.HasPrefix(h, "/") {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func hostPrefixes(h string) []netip.Prefix {
+	if a, err := netip.ParseAddr(h); err == nil {
+		a = a.Unmap()
+		return []netip.Prefix{netip.PrefixFrom(a, a.BitLen())}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", h)
+	if err != nil {
+		log.Printf("[isolation/firewall] resolve the database host %s: %v", h, err)
+		return nil
+	}
+	var out []netip.Prefix
+	for _, a := range ips {
+		a = a.Unmap()
+		out = append(out, netip.PrefixFrom(a, a.BitLen()))
+	}
+	return out
+}

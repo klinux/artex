@@ -193,6 +193,14 @@ func (s *socks5Server) handleUDPAssociate(client net.Conn, reqAtyp byte, reqHost
 	}
 	defer s.untrackConn(relayConn)
 	defer relayConn.Close()
+	// The relay port accepts only the owner's datagrams, checked by the
+	// firewall when they are sent; installed before the reply (relayguard.go).
+	releaseRelay, err := s.guardRelay(relayConn, attr, looked)
+	if err != nil {
+		_ = writeSOCKS5Reply(client, socks5RepGeneralFailure, nil)
+		return
+	}
+	defer releaseRelay()
 
 	// 3. Bind upstream IPv4 UDP socket for forwarding to verified targets.
 	upstreamConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})

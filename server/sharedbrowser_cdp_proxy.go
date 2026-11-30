@@ -50,6 +50,8 @@ type cdpProxy struct {
 	// owner looks up the uid of a client socket (egressfw.SocketOwner); nil
 	// with the shared layout, where every agent process is one uid.
 	owner func(peer, dst netip.AddrPort) (uint32, error)
+	// unlisten closes the port in the egress firewall again (nil: none).
+	unlisten func()
 
 	mu     sync.Mutex
 	tokens map[string]cdpToken
@@ -87,6 +89,11 @@ func newCDPProxyWithOwner(b *sharedBrowser, owner func(peer, dst netip.AddrPort)
 		Handler:           p,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	if b != nil && b.cfg.LocalListener != nil {
+		// Before the endpoint is handed out: the browser MCP runs as a
+		// policed uid, which reaches only the listed loopback ports.
+		p.unlisten = b.cfg.LocalListener(p.addr)
+	}
 	go func() { _ = p.srv.Serve(ln) }()
 	return p, nil
 }
@@ -99,6 +106,9 @@ func (p *cdpProxy) Close() {
 	p.tokens = map[string]cdpToken{}
 	p.mu.Unlock()
 	_ = p.srv.Close()
+	if p.unlisten != nil {
+		p.unlisten()
+	}
 }
 
 // IssueToken mints a token for holder, bound to uid, the identity the

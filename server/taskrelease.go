@@ -35,11 +35,12 @@ import (
 
 // Release step names, the prefix of a quarantine reason.
 const (
-	releaseStepStop   = "stop"
-	releaseStepReap   = "reap"
-	releaseStepIPC    = "ipc"
-	releaseStepFiles  = "files"
-	releaseStepRecord = "record"
+	releaseStepStop    = "stop"
+	releaseStepNetwork = "network"
+	releaseStepReap    = "reap"
+	releaseStepIPC     = "ipc"
+	releaseStepFiles   = "files"
+	releaseStepRecord  = "record"
 )
 
 // releaseSteps are the platform steps of a release and of the start-up sweep
@@ -98,6 +99,11 @@ func (m *Manager) beginScopeRelease(ctx context.Context, scope pgdb.TargetScopeR
 	if ok {
 		rel.uid = uid
 		log.Printf("[isolation] %s: executor uid %d draining (%s)", scopeLabel(scope), uid, why)
+		// Close its network first (step 1 of the release, design 5.1):
+		// a failure here is retried, and quarantines, in releaseDrainingUID.
+		if err := m.firewallRemove(ctx, uid); err != nil {
+			log.Printf("[isolation] %s: %v (retried before the reap)", scopeLabel(scope), err)
+		}
 	}
 	// Draining: the scope's admitted flows are closed (5.7.1), before its
 	// work is stopped and its uid reaped.
@@ -186,7 +192,18 @@ func (m *Manager) releaseDrainingUID(ctx context.Context, scope pgdb.TargetScope
 	r := m.identities
 	st := r.release
 	// Before the reap: no admitted flow of the scope outlives its uid (also
-	// on a retry, which does not pass through beginScopeRelease).
+	// on a retry, which does not pass through beginScopeRelease), and its
+	// direct egress is closed. A uid whose chain cannot be removed is still
+	// reaped (it must not keep running with it), then quarantined.
+	if err := st.run(releaseStepNetwork, uid, func() error { return m.firewallRemove(ctx, uid) }); err != nil {
+		m.revokeScopeFlows(scope, "executor uid released")
+		if l := r.layout; (l != nil || st.withoutLayout) && st.reap != nil {
+			if rerr := st.reap(uid); rerr != nil {
+				err = errors.Join(err, fmt.Errorf("reap: %w", rerr))
+			}
+		}
+		return m.quarantine(ctx, scope, uid, releaseStepNetwork, err)
+	}
 	m.revokeScopeFlows(scope, "executor uid released")
 	// Without the per-task layout no process ever ran as the uid (identities
 	// were only recorded), so there is nothing to reap or clean.

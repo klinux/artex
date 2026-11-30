@@ -105,7 +105,12 @@ func (m *Manager) revokeScopeFlows(scope pgdb.TargetScopeRef, why string) {
 // operator revoked: by pin's key, at pin's version or an earlier one (the
 // versions it superseded; a later version of the key is another pin).
 func (m *Manager) revokePinFlows(scope pgdb.TargetScopeRef, pin *pgdb.TargetPin) {
-	if m == nil || m.traffic == nil || pin == nil {
+	if m == nil || pin == nil {
+		return
+	}
+	// The direct sets first (design 5.7.1 ordering), then the registry.
+	m.firewallRefresh(scope, fmt.Sprintf("pin v%d of %s revoked", pin.Version, pgdb.TargetKey(pin.Host, pin.Port)))
+	if m.traffic == nil {
 		return
 	}
 	m.traffic.RevokeWhere(scope, func(fi traffic.FlowInfo) bool {
@@ -120,7 +125,7 @@ func (m *Manager) revokePinFlows(scope pgdb.TargetScopeRef, pin *pgdb.TargetPin)
 // to the key, so this closes nothing unless the set shrinks; it keeps the
 // registry right if it ever does.) A name-only pin compares no address.
 func (m *Manager) pinChangedFlows(pin *pgdb.TargetPin) {
-	if m == nil || m.traffic == nil || pin == nil || pin.NameOnlyEffective {
+	if m == nil || pin == nil {
 		return
 	}
 	scope := pgdb.TargetScopeRef{}
@@ -130,6 +135,13 @@ func (m *Manager) pinChangedFlows(pin *pgdb.TargetPin) {
 	case pin.ConversationID != nil:
 		scope.ConversationID = *pin.ConversationID
 	default:
+		return
+	}
+	// The approved addresses reach the scope's direct sets (D3: name-only
+	// pins add nothing), before the registry closes what the new version
+	// lacks.
+	m.firewallRefresh(scope, fmt.Sprintf("pin %s v%d approved", pgdb.TargetKey(pin.Host, pin.Port), pin.Version))
+	if m.traffic == nil || pin.NameOnlyEffective {
 		return
 	}
 	held := map[string]bool{}
@@ -185,7 +197,11 @@ func (m *Manager) reconRemovedFlows(src pgdb.ReconSource) {
 // those it no longer admits: a rule of the scope changed or its target gate
 // was turned on.
 func (m *Manager) recheckScopeFlows(scope pgdb.TargetScopeRef, why string) {
-	if m == nil || m.traffic == nil {
+	if m == nil {
+		return
+	}
+	m.firewallRefresh(scope, why) // a block rule may drop pinned addresses
+	if m.traffic == nil {
 		return
 	}
 	m.traffic.RecheckScope(scope, why)
@@ -194,7 +210,11 @@ func (m *Manager) recheckScopeFlows(scope pgdb.TargetScopeRef, why string) {
 // recheckAllFlows re-checks the flows of every scope: a global asset block
 // rule changed.
 func (m *Manager) recheckAllFlows(why string) {
-	if m == nil || m.traffic == nil {
+	if m == nil {
+		return
+	}
+	m.firewallRefreshAll(why)
+	if m.traffic == nil {
 		return
 	}
 	m.traffic.RecheckAll(why)

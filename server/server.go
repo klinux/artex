@@ -294,6 +294,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 				// Every scope has its own uid: the CDP token alone does not tell
 				// them apart (design 5.7, D10).
 				bcfg.SocketOwner = egressfw.SocketOwner
+				bcfg.LocalListener = m.firewallLocalListener
 			}
 			s.browser = newSharedBrowser(ctx, bcfg)
 		}
