@@ -34,7 +34,8 @@ stays on the container's resolvers (no stub, no redirect).
    host is shared): every container's `log` rules start reaching the host's
    kernel log. ARTEX's rules are rate limited to 10 lines/s each. Turn it on
    for the audit window only: `sysctl -w net.netfilter.nf_log_all_netns=1`,
-   and back to `0` afterwards.
+   and back to `0` afterwards. It is not required: counters plus the
+   controlled reproduction below are enough.
 
 ## Start-up checks
 
@@ -93,6 +94,43 @@ Each one falls in one of four classes. Only the first is fine as is.
    added its flag). Blocks `on` for that tool: report the tool, its version
    and the command.
 
+## Unexplained counter increments
+
+Without log lines a counter says that some packet would have been
+rejected, not which one. Any increment that the window's activity does not
+explain has to be reproduced in a controlled way before the window can
+close:
+
+1. Pick a quiet moment (no other task running) and note the counters:
+   `docker compose exec artex nft list table inet artex_egress > before.txt`.
+2. Rerun the suspected command alone, as the same task (same uid), then read
+   the counters again into `after.txt` and diff them. The chain whose
+   counter moved names the uid (`t<uid>`) or `policed`/`deny`.
+3. If the delta does not name the destination, trace that uid's packets
+   for the rerun. Use a table of your own: a rule added to `artex_egress`
+   is drift for the watchdog, which renders the table again within 10 s.
+   Tracing needs no sysctl and works in the container's namespace:
+
+   ```sh
+   docker compose exec -T artex nft -f - <<'NFT'
+   table inet artex_repro {
+     chain out {
+       type filter hook output priority -10;
+       meta skuid <uid> meta nftrace set 1
+     }
+   }
+   NFT
+   docker compose exec artex nft monitor trace    # rerun the command meanwhile
+   docker compose exec artex nft delete table inet artex_repro
+   ```
+
+   The trace shows each packet's destination and the `artex_egress` rule
+   that took the verdict; the chain's final `counter accept` (audit) is the
+   would-be reject.
+
+An increment that still cannot be put in one of the four classes blocks
+`on`.
+
 ## Criteria to move to `on`
 
 All of these, over a window of at least one week of normal use or 20 tasks,
@@ -100,14 +138,22 @@ whichever is longer:
 
 - every tool family above ran at least once against an approved and an
   unapproved target;
-- every `would=block` and every counter hit is in class 1, or in class 2 and
-  fixed;
+- every `would=block` and every counter increment is in class 1, or in
+  class 2 and fixed; an increment that could not be reproduced and
+  classified (above) blocks `on`;
 - no class 3 or class 4 entries left;
 - no `ALERT`, no watchdog drift, no lost audit lines (or a rerun without
   them);
 - the start-up check for the direct-flow teardown passed;
-- the real-tools matrix (`scripts/toolwrap/lab/check-tool-proxy.sh`, CI job
-  `toolproxy`) is green for the deployed image.
+- the proxy-flag compatibility test (`scripts/toolwrap/lab/check-tool-proxy.sh`,
+  CI job `toolproxy`) is green. It only shows that each recon tool of the
+  image's tools stage, called through `artex-toolwrap`, sends its requests
+  to a proxy. It builds `--target tools`, not the deployed image, leaves
+  bbot out, and never goes through the server or its gate;
+- **mandatory:** the full real-tools matrix (P4c) passes for the image that
+  will run `on`: every tool family run as a task uid through the server, in
+  `audit` and in `on`, against an approved and an unapproved lab target.
+  `on` is not enabled without it.
 
 Known differences between `audit` and `on` that the window does not
 exercise:
