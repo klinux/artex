@@ -144,6 +144,12 @@ type firewallOptions struct {
 	Source   firewallSource
 	Backend  firewallBackend
 	Teardown directTeardown
+	// Probe checks that the direct-flow teardown works here
+	// (egressfw.ProbeTeardown). It runs after the first render that
+	// succeeds, before the firewall is healthy; in `on` a failure keeps it
+	// unhealthy (no agent process starts) and is tried again by the
+	// watchdog. nil: no probe.
+	Probe func() error
 	// FailClosed stops what a uid runs when the firewall cannot confine it:
 	// reap its processes, revoke its proxied flows. scope is nil for the
 	// untasked executor.
@@ -178,6 +184,8 @@ type taskFirewall struct {
 	// deferred are failures found under fw.mu by a full render (a teardown
 	// that failed), handled by its caller once fw.mu is released.
 	deferred []firewallFailure
+	// probed: Probe has passed (or failed in audit, where it is only logged).
+	probed bool
 }
 
 // firewallRelay is one relay binding; id tells a later association that got
@@ -446,6 +454,11 @@ func (fw *taskFirewall) reconcileLocked(ctx context.Context, why string) error {
 		fw.tasks[t.UID] = t
 	}
 	fw.scope = scopes
+	if err := fw.startupGateLocked(ctx); err != nil {
+		fw.healthy, fw.dirty, fw.lastErr = false, true, err.Error()
+		fw.failAllLocked(err.Error())
+		return fmt.Errorf("firewall (%s): %w", why, err)
+	}
 	fw.healthy, fw.dirty, fw.lastErr = true, false, ""
 	if len(fw.failed) > 0 {
 		log.Printf("[isolation/firewall] %d executor uid(s) that failed closed may run again", len(fw.failed))
@@ -467,6 +480,43 @@ func (fw *taskFirewall) reconcileLocked(ctx context.Context, why string) error {
 	}
 	log.Printf("[isolation/firewall] table %s rendered (%s, mode %s): %d executor uid(s), generation %d", firewallTable, why, fw.mode(), len(tasks), fw.gen)
 	return nil
+}
+
+// startupGateLocked runs, once, what must hold before the firewall is
+// healthy after its first render: the teardown probe. In `on` an error keeps
+// the firewall unhealthy; in audit it is logged. fw.mu held.
+func (fw *taskFirewall) startupGateLocked(ctx context.Context) error {
+	if !fw.probed && fw.o.Probe != nil {
+		if err := fw.o.Probe(); err != nil {
+			if fw.o.Enforce {
+				return fmt.Errorf("the direct-flow teardown does not work here: %w", err)
+			}
+			log.Printf("[isolation/firewall] audit: the direct-flow teardown does not work here (%v); `on` would refuse every agent process", err)
+		} else {
+			log.Printf("[isolation/firewall] direct-flow teardown available (ctnetlink, SOCK_DESTROY)")
+		}
+		fw.probed = true
+	}
+	return nil
+}
+
+// failAllLocked fails every uid with a chain, and the untasked executor,
+// closed (`on` only): processes reaped, proxied flows revoked, spawns
+// refused until a reconciliation succeeds. Handled once fw.mu is released
+// (fw.deferred). fw.mu held.
+func (fw *taskFirewall) failAllLocked(reason string) {
+	if !fw.o.Enforce {
+		return
+	}
+	for uid, sc := range fw.scope {
+		sc := sc
+		fw.failed[uid] = reason
+		fw.deferred = append(fw.deferred, firewallFailure{uid: uid, scope: &sc, why: reason})
+	}
+	if u := fw.o.Untasked; u != 0 {
+		fw.failed[u] = reason
+		fw.deferred = append(fw.deferred, firewallFailure{uid: u, why: reason})
+	}
 }
 
 // ensureScope installs uid's chain and sets when it has none (a fresh
@@ -754,7 +804,7 @@ func (fw *taskFirewall) teardown(ctx context.Context, uid uint32, removed, keep 
 			return nil
 		}
 		log.Printf("[isolation/firewall] uid %d: direct-flow teardown (try %d): %v", uid, i+1, err)
-		if i == len(firewallTeardownBackoff) {
+		if i == len(firewallTeardownBackoff) || errors.Is(err, egressfw.ErrDestroyUnsupported) {
 			return err
 		}
 		select {
@@ -876,7 +926,12 @@ func (fw *taskFirewall) check(ctx context.Context) (drift []string, err error) {
 }
 
 func (fw *taskFirewall) failClosed(fails []firewallFailure) {
+	seen := map[uint32]bool{}
 	for _, f := range fails {
+		if seen[f.uid] {
+			continue // listed by a full render and by the watchdog
+		}
+		seen[f.uid] = true
 		log.Printf("[isolation/firewall] uid %d fails closed: %s", f.uid, f.why)
 		if fw.o.FailClosed != nil {
 			fw.o.FailClosed(f.uid, f.scope, f.why)

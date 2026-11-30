@@ -472,6 +472,77 @@ func TestFirewallTeardownFailure(t *testing.T) {
 	}
 }
 
+// TestFirewallTeardownProbe: in `on` a failed teardown probe keeps the
+// firewall unhealthy (no process starts, every uid fails closed) until the
+// watchdog's next render passes it; in audit it is logged once.
+func TestFirewallTeardownProbe(t *testing.T) {
+	ctx := context.Background()
+	fw, _, src, fc := testFirewall(t, true)
+	probes := 0
+	probeErr := egressfw.ErrDestroyUnsupported
+	fw.o.Probe = func() error { probes++; return probeErr }
+	src.active = []firewallScope{{UID: 20001, Scope: fwTaskA}}
+	src.set(fwTaskA, pin("a.example", 0, "203.0.113.10"))
+	if err := fw.reconcile(ctx, "start-up"); err == nil || !strings.Contains(err.Error(), "SOCK_DESTROY") {
+		t.Fatalf("start-up with a failing probe: %v", err)
+	}
+	if err := fw.spawnAllowed(20001); err == nil {
+		t.Fatal("no process may start while the teardown does not work")
+	}
+	if err := fw.spawnAllowed(10001); err == nil {
+		t.Fatal("nor the untasked executor")
+	}
+	if got := fc.got(); len(got) != 2 {
+		t.Fatalf("every policed uid fails closed: %v", got)
+	}
+	probeErr = nil
+	if _, err := fw.check(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if probes != 2 || fw.spawnAllowed(20001) != nil {
+		t.Fatalf("the watchdog's render runs the probe again and recovers: %d probes, spawn %v", probes, fw.spawnAllowed(20001))
+	}
+	if err := fw.reconcile(ctx, "periodic reconciliation"); err != nil || probes != 2 {
+		t.Fatalf("a passed probe is not run again: %d, %v", probes, err)
+	}
+
+	audit, _, asrc, afc := testFirewall(t, false)
+	aprobes := 0
+	audit.o.Probe = func() error { aprobes++; return egressfw.ErrDestroyUnsupported }
+	asrc.active = []firewallScope{{UID: 20001, Scope: fwTaskA}}
+	if err := audit.reconcile(ctx, "start-up"); err != nil {
+		t.Fatalf("audit: the probe is only logged: %v", err)
+	}
+	if err := audit.reconcile(ctx, "periodic reconciliation"); err != nil || aprobes != 1 || len(afc.got()) != 0 {
+		t.Fatalf("audit: probed once, nothing fails closed: %d, %v, %v", aprobes, err, afc.got())
+	}
+}
+
+// TestFirewallTeardownUnsupported: a kernel without SOCK_DESTROY at run
+// time fails the uid closed in `on`, without retries.
+func TestFirewallTeardownUnsupported(t *testing.T) {
+	ctx := context.Background()
+	fw, _, src, fc := testFirewall(t, true)
+	tries := 0
+	fw.o.Teardown = func(context.Context, uint32, []egressfw.Allow, []egressfw.Allow) error {
+		tries++
+		return egressfw.ErrDestroyUnsupported
+	}
+	src.active = []firewallScope{{UID: 20001, Scope: fwTaskA}}
+	src.set(fwTaskA, pin("a.example", 0, "203.0.113.10", "203.0.113.11"))
+	if err := fw.reconcile(ctx, "start-up"); err != nil {
+		t.Fatal(err)
+	}
+	src.set(fwTaskA, pin("a.example", 0, "203.0.113.11"))
+	fw.refreshScope(ctx, fwTaskA, "pin revoked")
+	if tries != 1 {
+		t.Fatalf("an unsupported kernel is not retried: %d tries", tries)
+	}
+	if got := fc.got(); len(got) != 1 || got[0] != 20001 || fw.spawnAllowed(20001) == nil {
+		t.Fatalf("fail closed: %v", got)
+	}
+}
+
 func TestFirewallFailedUpdates(t *testing.T) {
 	ctx := context.Background()
 	fw, k, src, fc := testFirewall(t, true)
