@@ -122,12 +122,42 @@ jobs:
           for f in db/migrations/*.sql; do psql "$SQL_DSN" -X -q -v ON_ERROR_STOP=1 -f "$f"; done
           psql "$SQL_DSN" -X -v ON_ERROR_STOP=1 -f scripts/sql/20261115-task-query-indexes.sql
           psql "$SQL_DSN" -X -v ON_ERROR_STOP=1 -f scripts/sql/20261115-task-query-indexes.rollback.sql
+
+  # The race run is its own job, on its own runner and PostgreSQL service, so
+  # it runs in parallel with the go job instead of after it (the two were
+  # ~5 and ~10 minutes back to back). Packages stay serial (-p 1) in both:
+  # the per-package databases (db.SuffixTestDatabase, #80) are not yet
+  # proven enough to drop it.
+  go-race:
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.go == 'true') }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: artex
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: artextest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U artex"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
       - name: go test -race
         # Race detector on the packages that pass under -race today. ./server
         # joined once its suite was checked with -race against postgres and its
         # test teardown fixed (#227, #228).
-        # Its own database: the plain run above leaves rows behind and the db tests
-        # are not idempotent across runs (duplicate llm_profiles names).
+        # Its own database name, kept from when this ran after the plain run in
+        # the go job on a shared service (the db tests are not idempotent across
+        # runs: duplicate llm_profiles names).
         env:
           ARTEX_PG_DSN: postgres://artex:testpass@localhost:5432/artextest_race?sslmode=disable
 
