@@ -172,6 +172,9 @@ func (l *taskLayout) prepareRoots() error {
 	if err := os.MkdirAll(l.dataDir, 0o755); err != nil {
 		return err
 	}
+	if err := ensureTraversable(l.dataDir); err != nil {
+		return err
+	}
 	for _, parts := range rootDirs {
 		dir := l.path(parts...)
 		if err := os.Mkdir(dir, ptParentMode); err != nil && !errors.Is(err, fs.ErrExist) {
@@ -179,6 +182,50 @@ func (l *taskLayout) prepareRoots() error {
 		}
 		if err := setDirOwner(dir, 0, ptParentMode); err != nil {
 			return fmt.Errorf("%s: %w", dir, err)
+		}
+	}
+	return nil
+}
+
+// ensureTraversable makes sure a task uid can reach its directories below
+// dataDir: every task uid is "other" to the root-owned tree, so dataDir and each
+// directory a lookup of it crosses need the others' search bit (x). dataDir is
+// ARTEX's own directory, so a missing bit is added there (search only, never
+// read: 0700 becomes 0701), and logged. Every other directory is the
+// operator's: a missing bit there is an error naming it, not a chmod. Both the
+// path as written and its resolved form are checked, since a lookup through a
+// symlink crosses the parents of the link and those of its target. Without
+// this, a data directory created 0700 (a host bind mount made under umask 077)
+// fails the per-task self-test at every start.
+func ensureTraversable(dataDir string) error {
+	real, err := filepath.EvalSymlinks(dataDir)
+	if err != nil {
+		return err
+	}
+	fi, err := os.Stat(real)
+	if err != nil {
+		return err
+	}
+	if mode := fi.Mode().Perm(); mode&0o001 == 0 {
+		if err := os.Chmod(real, fi.Mode()|0o001); err != nil {
+			return fmt.Errorf("the data directory %s (mode %#o) must be searchable by task uids (o+x): %w", real, mode, err)
+		}
+		log.Printf("[isolation] data directory %s: added the others' search bit (mode %#o to %#o) so task uids can reach their directories", real, mode, mode|0o001)
+	}
+	seen := map[string]bool{}
+	for _, start := range []string{dataDir, real} {
+		for dir := filepath.Dir(start); !seen[dir]; dir = filepath.Dir(dir) {
+			seen[dir] = true
+			fi, err := os.Stat(dir)
+			if err != nil {
+				return err
+			}
+			if mode := fi.Mode().Perm(); mode&0o001 == 0 {
+				return fmt.Errorf("the per-task layout needs every directory on the way to the data directory to be searchable by task uids (o+x): %s has mode %#o", dir, mode)
+			}
+			if filepath.Dir(dir) == dir {
+				break
+			}
 		}
 	}
 	return nil
