@@ -13,7 +13,7 @@
 # ---------------------------------------------------------------- frontend ---
 # Pinned to the Node 22 line the CI/release workflows use. On the build platform
 # only; the frontend static export is architecture-independent.
-FROM --platform=$BUILDPLATFORM node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS web
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS web
 ENV NEXT_TELEMETRY_DISABLED=1
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
@@ -26,7 +26,7 @@ RUN npm run build:static
 # GOTOOLCHAIN=local, so a floating 1.26 tag that lags go.mod fails the build;
 # bump this together with the go line in go.mod. The binary is CGO-free, so this
 # stage runs on the build platform and cross-compiles to $TARGETARCH without QEMU.
-FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS build
+FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 # Norma is vendored in-tree (go.mod replace => ./third_party/norma), so it must be
@@ -72,7 +72,7 @@ RUN ARTEX_SKIP_FRONTEND=1 \
 #
 # sqlmap has no release binaries: it is a shallow clone of a pinned tag, checked
 # against the expected commit, which is the same idea.
-FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS tools
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS tools
 ARG TARGETARCH
 ARG NUCLEI_VERSION=v3.11.1
 ARG NUCLEI_SHA256_AMD64=ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6
@@ -112,7 +112,7 @@ RUN set -eux; \
     mkdir -p /out; \
     fetch() { base="$1"; asset="$2"; want="$3"; name="$4"; \
       rm -rf /tmp/t; mkdir -p /tmp/t/x; \
-      curl -fsSL "$base/$asset" -o "/tmp/t/$asset"; \
+      curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 "$base/$asset" -o "/tmp/t/$asset"; \
       if [ -z "$want" ]; then echo "no pinned digest for $asset" >&2; exit 1; fi; \
       got="$(sha256sum "/tmp/t/$asset" | cut -d' ' -f1)"; \
       if [ "$want" != "$got" ]; then echo "checksum mismatch for $asset: want $want got $got" >&2; exit 1; fi; \
@@ -163,7 +163,7 @@ RUN set -eux; \
     test "$count" -gt 10000
 
 # ---------------------------------------------------------------- runtime ---
-FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 ARG TARGETARCH
 ARG ARTEX_VERSION=dev
 ARG ARTEX_REVISION=
@@ -237,7 +237,7 @@ RUN set -eux; \
     esac; \
     base="https://nodejs.org/dist/v${NODE_VERSION}"; \
     asset="node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"; \
-    curl -fsSL "$base/$asset" -o "/tmp/$asset"; \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 "$base/$asset" -o "/tmp/$asset"; \
     [ -n "$want" ] || { echo "no pinned digest for $asset" >&2; exit 1; }; \
     got="$(sha256sum "/tmp/$asset" | cut -d' ' -f1)"; \
     if [ "$want" != "$got" ]; then echo "checksum mismatch for $asset: want $want got $got" >&2; exit 1; fi; \
@@ -331,7 +331,7 @@ ARG CLOUDCHECK_DATA_SHA256=729a35a000cb7cd433caefb888cf174c9f0cdd2db0d125d5696f7
 RUN set -eux; \
     seed=/opt/bbot-seed; \
     mkdir -p "$seed/cache/cloudcheck" "$seed/home/.bbot/cache/depsinstaller"; \
-    curl -fsSL "https://raw.githubusercontent.com/blacklanternsecurity/cloudcheck/$CLOUDCHECK_DATA_COMMIT/cloud_providers_v3.json" \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 "https://raw.githubusercontent.com/blacklanternsecurity/cloudcheck/$CLOUDCHECK_DATA_COMMIT/cloud_providers_v3.json" \
       -o "$seed/cache/cloudcheck/cloud_providers_v3.json"; \
     echo "$CLOUDCHECK_DATA_SHA256  $seed/cache/cloudcheck/cloud_providers_v3.json" | sha256sum -c -; \
     env -u TLDEXTRACT_CACHE HOME="$seed/home" XDG_CACHE_HOME="$seed/cache" \
