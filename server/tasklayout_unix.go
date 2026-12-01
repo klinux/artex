@@ -188,17 +188,18 @@ func (l *taskLayout) prepareRoots() error {
 }
 
 // ensureTraversable makes sure a task uid can reach its directories below
-// dataDir: every task uid is "other" to the root-owned tree, so dataDir and each
+// dataDir: every task uid is "other" to the root-owned tree, so dataDir and every
 // directory a lookup of it crosses need the others' search bit (x). dataDir is
 // ARTEX's own directory, so a missing bit is added there (search only, never
 // read: 0700 becomes 0701), and logged. Every other directory is the
-// operator's: a missing bit there is an error naming it, not a chmod. Both the
-// path as written and its resolved form are checked, since a lookup through a
-// symlink crosses the parents of the link and those of its target. Without
-// this, a data directory created 0700 (a host bind mount made under umask 077)
-// fails the per-task self-test at every start.
+// operator's: a missing bit there is an error naming it, not a chmod. The
+// crossed directories come from walking the path the way the kernel does
+// (lookupDirs): through a chain of symlinks, the directories holding each link
+// and those its target names are all crossed. Without this, a data directory
+// created 0700 (a host bind mount made under umask 077) fails the per-task
+// self-test at every start.
 func ensureTraversable(dataDir string) error {
-	real, err := filepath.EvalSymlinks(dataDir)
+	crossed, real, err := lookupDirs(dataDir)
 	if err != nil {
 		return err
 	}
@@ -206,29 +207,92 @@ func ensureTraversable(dataDir string) error {
 	if err != nil {
 		return err
 	}
+	if !fi.IsDir() {
+		return fmt.Errorf("the data directory %s is not a directory", real)
+	}
 	if mode := fi.Mode().Perm(); mode&0o001 == 0 {
 		if err := os.Chmod(real, fi.Mode()|0o001); err != nil {
 			return fmt.Errorf("the data directory %s (mode %#o) must be searchable by task uids (o+x): %w", real, mode, err)
 		}
 		log.Printf("[isolation] data directory %s: added the others' search bit (mode %#o to %#o) so task uids can reach their directories", real, mode, mode|0o001)
 	}
-	seen := map[string]bool{}
-	for _, start := range []string{dataDir, real} {
-		for dir := filepath.Dir(start); !seen[dir]; dir = filepath.Dir(dir) {
-			seen[dir] = true
-			fi, err := os.Stat(dir)
-			if err != nil {
-				return err
-			}
-			if mode := fi.Mode().Perm(); mode&0o001 == 0 {
-				return fmt.Errorf("the per-task layout needs every directory on the way to the data directory to be searchable by task uids (o+x): %s has mode %#o", dir, mode)
-			}
-			if filepath.Dir(dir) == dir {
-				break
-			}
+	for _, dir := range crossed {
+		if dir == real {
+			continue
+		}
+		fi, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		if mode := fi.Mode().Perm(); mode&0o001 == 0 {
+			return fmt.Errorf("the per-task layout needs every directory on the way to the data directory to be searchable by task uids (o+x): %s has mode %#o", dir, mode)
 		}
 	}
 	return nil
+}
+
+// maxLookupLinks bounds the symlinks one lookup follows (the kernel's limit is
+// 40), so a loop is an error instead of a hang.
+const maxLookupLinks = 40
+
+// lookupDirs walks path one component at a time the way a lookup does, following
+// every symlink, and returns each directory searched along the way (in order,
+// without repeats) and the final resolved path. A component is looked up in the
+// current directory, which needs the search bit; a symlink's target is spliced
+// in front of the remaining components, from / when absolute, else from the
+// directory holding the link.
+func lookupDirs(path string) (crossed []string, final string, err error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, "", err
+	}
+	seen := map[string]bool{}
+	cross := func(dir string) {
+		if !seen[dir] {
+			seen[dir] = true
+			crossed = append(crossed, dir)
+		}
+	}
+	pending := splitPath(abs)
+	cur := "/"
+	links := 0
+	for len(pending) > 0 {
+		c := pending[0]
+		pending = pending[1:]
+		if c == "" || c == "." {
+			continue
+		}
+		cross(cur)
+		if c == ".." {
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, c)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			return nil, "", err
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		if links++; links > maxLookupLinks {
+			return nil, "", fmt.Errorf("%s: too many levels of symbolic links", path)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return nil, "", err
+		}
+		if filepath.IsAbs(target) {
+			cur = "/"
+		}
+		pending = append(splitPath(target), pending...)
+	}
+	return crossed, cur, nil
+}
+
+func splitPath(p string) []string {
+	return strings.Split(filepath.ToSlash(p), "/")
 }
 
 // dirLevel is the group and mode of one directory level below the data directory.

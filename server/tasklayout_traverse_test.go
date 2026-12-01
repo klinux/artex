@@ -150,3 +150,88 @@ func TestEnsureTraversableSymlink(t *testing.T) {
 		t.Fatalf("the target mode is %#o, want 0701", got)
 	}
 }
+
+// TestEnsureTraversableSymlinkChain: link1 -> dirA/link2 -> dirB/data. dirA
+// and the parents of link1 are fine; dirB's parent is 0700. Neither the path
+// as written nor the final resolved path's lexical parents alone show that
+// the lookup crosses link2's directory and then dirB's 0700 parent: the walk
+// must.
+func TestEnsureTraversableSymlinkChain(t *testing.T) {
+	base := traverseBase(t)
+	hidden := filepath.Join(base, "hidden")
+	dirB := filepath.Join(hidden, "dirB")
+	data := filepath.Join(dirB, "data")
+	mkdirMode(t, data, 0o711)
+	dirA := filepath.Join(base, "open", "dirA")
+	mkdirMode(t, dirA, 0o755)
+	link2 := filepath.Join(dirA, "link2")
+	if err := os.Symlink(data, link2); err != nil {
+		t.Fatal(err)
+	}
+	link1 := filepath.Join(base, "app", "link1")
+	mkdirMode(t, filepath.Dir(link1), 0o755)
+	// Relative first hop, so the walk splices it from link1's directory.
+	rel, err := filepath.Rel(filepath.Dir(link1), link2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(rel, link1); err != nil {
+		t.Fatal(err)
+	}
+
+	crossed, final, err := lookupDirs(link1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final != data {
+		t.Fatalf("final %s, want %s", final, data)
+	}
+	for _, want := range []string{filepath.Dir(link1), dirA, hidden, dirB} {
+		found := false
+		for _, d := range crossed {
+			found = found || d == want
+		}
+		if !found {
+			t.Errorf("crossed %v lacks %s", crossed, want)
+		}
+	}
+
+	// Everything searchable: passes.
+	if err := ensureTraversable(link1); err != nil {
+		t.Fatal(err)
+	}
+	// dirB's parent closed: refused, naming it, and left untouched.
+	mkdirMode(t, hidden, 0o700)
+	t.Cleanup(func() { _ = os.Chmod(hidden, 0o755) })
+	err = ensureTraversable(link1)
+	if err == nil || !strings.Contains(err.Error(), hidden+" has mode") {
+		t.Fatalf("want an error naming %s, got %v", hidden, err)
+	}
+	if got := modeOf(t, hidden); got != 0o700 {
+		t.Fatalf("dirB's parent was changed to %#o", got)
+	}
+	// dirA (holding the intermediate link) closed: refused too.
+	_ = os.Chmod(hidden, 0o755)
+	mkdirMode(t, dirA, 0o700)
+	t.Cleanup(func() { _ = os.Chmod(dirA, 0o755) })
+	err = ensureTraversable(link1)
+	if err == nil || !strings.Contains(err.Error(), dirA+" has mode") {
+		t.Fatalf("want an error naming %s, got %v", dirA, err)
+	}
+}
+
+// TestEnsureTraversableSymlinkLoop: a loop is an error, not a hang.
+func TestEnsureTraversableSymlinkLoop(t *testing.T) {
+	base := traverseBase(t)
+	a, b := filepath.Join(base, "a"), filepath.Join(base, "b")
+	if err := os.Symlink(b, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(a, b); err != nil {
+		t.Fatal(err)
+	}
+	err := ensureTraversable(a)
+	if err == nil || !strings.Contains(err.Error(), "too many levels of symbolic links") {
+		t.Fatalf("want a symlink loop error, got %v", err)
+	}
+}
