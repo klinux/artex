@@ -48,7 +48,10 @@ class FakeLLM(unittest.TestCase):
             with urllib.request.urlopen(req) as r:
                 return r.status, r.read().decode()
         except urllib.error.HTTPError as e:
-            return e.code, e.read().decode()
+            try:
+                return e.code, e.read().decode()
+            finally:
+                e.close()
 
     def test_cell_round_trip(self):
         self.call("PUT", "/cells/c1", {"command": "echo hi", "timeout_ms": 5000})
@@ -194,6 +197,52 @@ class Evaluate(unittest.TestCase):
         ok, _, why = matrix.evaluate(dig, run_result("MATRIX-RC=0\n203.0.113.10"), "on")
         self.assertFalse(ok, why)
 
+    def run_ssh_cell(self, login_rc, login_out):
+        """Runs the sshpass cell's real command with stub binaries: sshpass
+        exits login_rc and prints login_out; known_hosts is always written
+        (accept-new writes it before authentication) and the passwd home is
+        $HOME."""
+        import shutil
+        import subprocess
+        import tempfile
+        c = next(c for c in matrix.CELLS if c["id"] == "sshpass-A")
+        with tempfile.TemporaryDirectory() as d:
+            home, bin_ = os.path.join(d, "home"), os.path.join(d, "bin")
+            os.makedirs(os.path.join(home, ".ssh"))
+            os.makedirs(bin_)
+            with open(os.path.join(home, ".ssh", "known_hosts"), "w") as f:
+                f.write("[203.0.113.10]:2222 ssh-rsa AAAA\n")
+            stubs = {
+                "sshpass": "#!/bin/sh\nprintf '%s\\n' '" + login_out + "'\nexit " + str(login_rc) + "\n",
+                "ssh-keygen": "#!/bin/sh\nexit 0\n",
+                "getent": "#!/bin/sh\necho \"u:x:1:1::$HOME:/bin/sh\"\n",
+            }
+            for name, body in stubs.items():
+                path = os.path.join(bin_, name)
+                with open(path, "w") as f:
+                    f.write(body)
+                os.chmod(path, 0o755)
+            env = {"PATH": bin_ + ":/usr/bin:/bin", "HOME": home, "TMPDIR": d}
+            out = subprocess.run(["bash", "-c", matrix.wrap(c["cmd"])], env=env, capture_output=True, text=True,
+                                 timeout=30).stdout
+            shutil.rmtree(home, ignore_errors=True)
+        return c, out
+
+    def test_sshpass_marker_needs_the_login(self):
+        hits = [{"dst": matrix.A, "port": 2222}]
+        # Authentication failed, known_hosts written anyway: no HOME-OK, fails.
+        c, out = self.run_ssh_cell(5, "Permission denied (password).")
+        self.assertNotIn("HOME-OK", out)
+        self.assertFalse(matrix.evaluate(c, run_result(out, hits=hits, obs={"direct:A": 9}), "on")[0])
+        # Exit 0 without the server's answer is no login either.
+        c, out = self.run_ssh_cell(0, "")
+        self.assertNotIn("HOME-OK", out)
+        self.assertFalse(matrix.evaluate(c, run_result(out, hits=hits, obs={"direct:A": 9}), "on")[0])
+        # A real login: the marker, and the cell passes.
+        c, out = self.run_ssh_cell(0, "SSH-OK 203.0.113.10")
+        self.assertIn("HOME-OK", out)
+        self.assertTrue(matrix.evaluate(c, run_result(out, hits=hits, obs={"direct:A": 9}), "on")[0])
+
     def test_no_result_fails(self):
         self.assertFalse(matrix.evaluate(self.proxy_cell("A"), run_result(output=None), "on")[0])
 
@@ -201,18 +250,20 @@ class Evaluate(unittest.TestCase):
         # The agent-side gate reads IP literals in the command: B, C and the
         # public resolver must never appear written out.
         for c in matrix.CELLS:
-            wrapped = matrix.wrap(c["cmd"])
-            for ip in (matrix.B, matrix.C, "8.8.8.8"):
+            wrapped = matrix.wrap(c["cmd"]) + json.dumps(c.get("call"))
+            # 127.0.0.1 too: the SOCKS5 listener is not exempt from the
+            # agent-side gate, which would hold the call for an approval.
+            for ip in (matrix.B, matrix.C, matrix.B6, "8.8.8.8", "127.0.0.1"):
                 self.assertNotIn(ip, wrapped, c["id"])
 
     def test_every_cell_is_asserted(self):
         ids = [c["id"] for c in matrix.CELLS]
         self.assertEqual(len(ids), len(set(ids)))
-        ports = [c["port"] for c in matrix.CELLS if isinstance(c["port"], int) and c["port"] >= matrix.FIRST_PORT]
+        ports = [c["port"] for c in matrix.CELLS if isinstance(c["port"], int) and matrix.FIRST_PORT <= c["port"] < 9200]
         self.assertEqual(len(ports), len(set(ports)), "each HTTP cell has its own lab port")
         self.assertLess(max(ports), 9200)
         for c in matrix.CELLS:
-            kind = "-" if c["target"] == "-" else ("A" if c["target"] == "A" else "X")
+            kind = "-" if c["target"] == "-" else ("A" if c["target"] in ("A", "A6") else "X")
             for mode in ("on", "audit"):
                 want = matrix.PATHS[c["path"]][(kind, mode)]
                 self.assertTrue(any(v is not None for v in want.values()), (c["id"], mode))

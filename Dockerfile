@@ -190,6 +190,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # (net.ipv4.ping_group_range), which need no privilege.
 RUN setcap -r /usr/bin/ping -r /usr/bin/fping \
     && ! getcap /usr/bin/ping /usr/bin/fping | grep -q cap_
+# A passwd and group identity for every executor uid: the untasked executor
+# (10001, server.DefaultExecUID) and the default task range 20000-29999
+# (execid.DefaultUIDRange). Tools that look the uid up refuse to run without
+# one: the OpenSSH client exits with "No user exists for uid" (found by the
+# P4c matrix). Real entries, not nss_wrapper: they work with every tool and
+# need no LD_PRELOAD. The range and the uids are fixed (allocation is
+# monotonic, a uid is never reused within an epoch, and an entry names no
+# task), so the image can carry them all. The home field is the directory
+# the executor sets as HOME (exec-home, exec-homes/<uid> under /app/data):
+# ssh reads ~/.ssh from the passwd home, not from $HOME. No login shell, no
+# password (no shadow entry). A custom -data directory or uid range needs
+# matching entries (design, "P4d status").
+RUN set -eu; \
+    getent passwd 10001 >/dev/null && { echo "uid 10001 already exists" >&2; exit 1; }; \
+    for uid in $(seq 20000 29999); do getent passwd "$uid" >/dev/null && { echo "uid $uid already exists" >&2; exit 1; }; done; \
+    { echo "artex-exec:x:10001:10001:ARTEX executor:/app/data/exec-home:/usr/sbin/nologin"; \
+      seq 20000 29999 | awk '{printf "artex-t%d:x:%d:%d:ARTEX task executor:/app/data/exec-homes/%d:/usr/sbin/nologin\n", $1, $1, $1, $1}'; \
+    } >> /etc/passwd; \
+    { echo "artex-exec:x:10001:"; seq 20000 29999 | awk '{printf "artex-t%d:x:%d:\n", $1, $1}'; } >> /etc/group; \
+    test "$(getent passwd 20000 | cut -d: -f6)" = /app/data/exec-homes/20000; \
+    test "$(getent group 29999 | cut -d: -f1)" = artex-t29999; \
+    test "$(getent passwd 10001 | cut -d: -f6)" = /app/data/exec-home
 # Python packages needed by agent-generated scripts
 RUN pip install --no-cache-dir --break-system-packages \
       requests==2.32.3 \

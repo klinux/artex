@@ -1,13 +1,11 @@
 # P4c real-tools matrix
 
-This matrix is part of the gate before `ARTEX_TASK_ISOLATION=on`. **The gate is not
-complete until P4d lands (see the end of this file), and `on` is not allowed
-before that.** The matrix runs the image under test in a lab with the flag `audit`
-and then `on`. It runs the tools from section 7 of
-`docs/design/task-egress-isolation.md` as a task uid, through the real executor
-path, against an approved target and an unapproved one, and asserts each cell's
-declared path. Any unmet expectation fails the run. The `deploy-demo` workflow
-runs it on the pushed image, and the deploy waits for it.
+This matrix is part of the gate before `ARTEX_TASK_ISOLATION=on`. `on` stays unauthorized until P4d is merged, `TestTeardownNetns` is green, and a deploy of the combined main succeeds. The default stays `off`. It
+runs the image under test in a lab with the flag `audit` and then `on`. It runs the
+tools from section 7 of `docs/design/task-egress-isolation.md` as a task uid,
+through the real executor path, against an approved target and an unapproved one,
+and asserts each cell's declared path. Any unmet expectation fails the run. The
+`deploy-demo` workflow runs it on the pushed image, and the deploy waits for it.
 
 ```sh
 ARTEX_IMAGE=<image> python3 scripts/matrix/run_matrix.py          # audit, then on
@@ -90,16 +88,32 @@ dalfox, bbot, subfinder) are declared `proxy`. A future change that makes one go
 direct fails its cell, because `direct` becomes >0 and `via_proxy` 0.
 
 **Self-test.** `selftest-bypass-A` runs nuclei's real binary past `artex-toolwrap`
-and is declared `proxy`. It must fail its assertions: the run fails if the harness
-does not flag it.
+and is declared `proxy`. It passes only when its declared path fails *and* the run
+shows the exact bypass signature in each mode: reached, `via_proxy` 0, `server` 0,
+`direct` >0, `fw` 0, `block` 0. A command that did not run or sent nothing fails.
+An expectation the harness could not measure fails too.
 
-## Not in this matrix yet (P4d)
+## P4d cells
 
-SSH/sshpass against a lab sshd (task uids need a passwd identity first), the
-shared browser and Playwright MCP through the server, SOCKS5 with a real tool,
-and IPv6 targets. They are not in this matrix at all, not even as unasserted cells.
-`on` is authorized only after #40 + P4d, a green `TestTeardownNetns`, and a
-successful deploy of the combined main. The default stays `off`. Live-flow revocation is covered by `TestTeardownNetns`, a netns test run
-locally, and is a gate requirement too (see the runbook).
+| Cells | What runs | Path |
+|---|---|---|
+| `sshpass-*`, `ssh-*` | ssh and sshpass as the task uid against the lab sshd (port 2222). sshpass logs in, and its output must show `known_hosts` written to the passwd home, which is `$HOME`; ssh with keys only must reach the server and be refused | direct |
+| `socks-curl-*` | curl `--socks5-hostname` to the SOCKS5 listener, with the proxy variables cleared | socks (CONNECT) |
+| `socks-udp-*` | a stdlib SOCKS5 UDP ASSOCIATE client (no tool in the image speaks it) sending to the lab UDP echo | socks (relay datagrams) |
+| `curl6-*`, `curl6-direct-*`, `nc6-*` | an approved (2001:db8:113::10) and an unapproved (::20) IPv6 target, proxied and direct | proxy, direct |
+| `browser-mcp-*` | `mcp__browser__browser_navigate` called as a model calls it. The seeded browser MCP is enabled and shown to the agent through the operator API, and drives the shared browser over CDP (D10). B is only a subresource of a page on A (`/embed-b/<port>`), so the call names no B address and only the network can stop it | proxy |
+
+`socks` asserts traffic to the listener (`via`: TCP to port 1080, or datagrams to
+a loopback relay port), the server dialling the target, no direct packet, and
+`via_proxy` 0. The browser MCP is enabled only before the browser cells, which run
+last: once it is visible, every turn prepares the shared browser for the task uid,
+which then keeps making requests as that uid in the background.
+
+The lab enables `ARTEX_SOCKS5_ENABLED`, `ARTEX_SOCKS5_UDP_ENABLED` and
+`ARTEX_SHARED_BROWSER`, IPv6 on both networks (`2001:db8:250::/64` core,
+`2001:db8:113::/64` lab), and a lab SSH server from the image's paramiko.
+
+Live-flow revocation is covered by `TestTeardownNetns`, a netns test run locally.
+It is a gate requirement too (see the runbook). `on` stays unauthorized until P4d is merged, `TestTeardownNetns` is green, and a deploy of the combined main succeeds. The default stays `off`.
 
 This is test infrastructure only: nothing here is in the image.

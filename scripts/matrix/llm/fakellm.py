@@ -5,7 +5,8 @@ The matrix drives the real executor path without a real model: the harness
 registers a shell command per cell (PUT /cells/<id>), posts a chat message
 "MATRIX-CELL <id>" to an ARTEX conversation, and this endpoint answers the
 chat agent's completion request with one Bash tool call carrying that
-command. ARTEX runs it through the agent's Bash tool (the bash shim, the
+command (or, for a cell that names a tool, one call of that tool: the
+browser MCP). ARTEX runs it through the agent's Bash tool (the bash shim, the
 conversation's executor uid, its BashEnv with the proxy settings), exactly as
 for a model's call. The next completion request carries the tool result; it
 is stored (GET /results/<id>) and the turn ends with a plain answer.
@@ -53,12 +54,23 @@ def cell_of(messages):
     return None
 
 
+def tool_names(body):
+    return {(t.get("function") or {}).get("name") for t in body.get("tools") or []}
+
+
 def has_bash(body):
-    for t in body.get("tools") or []:
-        fn = t.get("function") or {}
-        if fn.get("name") == "Bash":
-            return True
-    return False
+    return "Bash" in tool_names(body)
+
+
+def call_for(cell, names):
+    """The tool call for a cell: Bash with its command, or the named tool
+    (an MCP tool) with its input, through ExecuteExtraTool when the tool is
+    deferred (not in the request's tool list)."""
+    if "tool" not in cell:
+        return "Bash", {"command": cell["command"], "timeout_ms": int(cell.get("timeout_ms", 120000))}
+    if cell["tool"] in names or "ExecuteExtraTool" not in names:
+        return cell["tool"], cell.get("input") or {}
+    return "ExecuteExtraTool", {"tool_name": cell["tool"], "params": cell.get("input") or {}}
 
 
 def answer(content=None, tool_call=None):
@@ -159,11 +171,11 @@ class Handler(BaseHTTPRequestHandler):
                 RESULTS[cid] = {"output": text_of(msgs[-1].get("content")), "at": time.time()}
             resp = answer(content="MATRIX-DONE " + cid)
         else:
-            args = {"command": cell["command"], "timeout_ms": int(cell.get("timeout_ms", 120000))}
+            name, args = call_for(cell, tool_names(b))
             resp = answer(tool_call={
                 "id": "call_" + uuid.uuid4().hex[:12],
                 "type": "function",
-                "function": {"name": "Bash", "arguments": json.dumps(args)},
+                "function": {"name": name, "arguments": json.dumps(args)},
             })
         return self.send_sse(resp) if stream else self.send_json(200, resp)
 
