@@ -210,7 +210,8 @@ class Evaluate(unittest.TestCase):
             home, bin_ = os.path.join(d, "home"), os.path.join(d, "bin")
             os.makedirs(os.path.join(home, ".ssh"))
             os.makedirs(bin_)
-            open(os.path.join(home, ".ssh", "known_hosts"), "w").write("[203.0.113.10]:2222 ssh-rsa AAAA\n")
+            with open(os.path.join(home, ".ssh", "known_hosts"), "w") as f:
+                f.write("[203.0.113.10]:2222 ssh-rsa AAAA\n")
             stubs = {
                 "sshpass": "#!/bin/sh\nprintf '%s\\n' '" + login_out + "'\nexit " + str(login_rc) + "\n",
                 "ssh-keygen": "#!/bin/sh\nexit 0\n",
@@ -218,7 +219,8 @@ class Evaluate(unittest.TestCase):
             }
             for name, body in stubs.items():
                 path = os.path.join(bin_, name)
-                open(path, "w").write(body)
+                with open(path, "w") as f:
+                    f.write(body)
                 os.chmod(path, 0o755)
             env = {"PATH": bin_ + ":/usr/bin:/bin", "HOME": home, "TMPDIR": d}
             out = subprocess.run(["bash", "-c", matrix.wrap(c["cmd"])], env=env, capture_output=True, text=True,
@@ -235,6 +237,7 @@ class Evaluate(unittest.TestCase):
         # Exit 0 without the server's answer is no login either.
         c, out = self.run_ssh_cell(0, "")
         self.assertNotIn("HOME-OK", out)
+        self.assertFalse(matrix.evaluate(c, run_result(out, hits=hits, obs={"direct:A": 9}), "on")[0])
         # A real login: the marker, and the cell passes.
         c, out = self.run_ssh_cell(0, "SSH-OK 203.0.113.10")
         self.assertIn("HOME-OK", out)
