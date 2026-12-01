@@ -8,8 +8,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/klinux/artex/db"
 )
 
 func TestCapabilityLedgerCreationOverviewStrictRejectionAndUnverifiedGoalBlock(t *testing.T) {

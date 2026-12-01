@@ -14,10 +14,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/sidequestion"
+	"github.com/klinux/artex/agent"
+	"github.com/klinux/artex/db"
+	"github.com/klinux/artex/intercept"
+	"github.com/klinux/artex/sidequestion"
 )
 
 const (

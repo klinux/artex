@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/egress"
+	"github.com/klinux/artex/egress"
 )
 
 // The seen-set stays bounded and never silences a destination it has no

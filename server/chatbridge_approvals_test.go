@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/chatbridge"
-	"github.com/Autumn-27/artex/db"
+	"github.com/klinux/artex/chatbridge"
+	"github.com/klinux/artex/db"
 )
 
 func TestChatBridgeApprovals(t *testing.T) {

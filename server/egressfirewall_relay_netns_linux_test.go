@@ -31,9 +31,9 @@ import (
 	"testing"
 	"time"
 
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/egressfw"
-	"github.com/Autumn-27/artex/traffic"
+	pgdb "github.com/klinux/artex/db"
+	"github.com/klinux/artex/egressfw"
+	"github.com/klinux/artex/traffic"
 )
 
 const (

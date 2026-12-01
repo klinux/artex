@@ -12,7 +12,7 @@ import (
 
 	"github.com/miekg/dns"
 
-	"github.com/Autumn-27/artex/egressfw"
+	"github.com/klinux/artex/egressfw"
 )
 
 // freeLoopbackPort returns a loopback address whose UDP and TCP port are

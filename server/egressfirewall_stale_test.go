@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/egressfw"
-	"github.com/Autumn-27/artex/execid"
+	"github.com/klinux/artex/egressfw"
+	"github.com/klinux/artex/execid"
 )
 
 // TestFirewallWanted: only the per-task layout in audit or on installs the

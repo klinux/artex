@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/klinux/artex/db"
 )
 
 // fakeSteps records the release steps run and fails the ones in fail.

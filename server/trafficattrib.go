@@ -10,11 +10,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/egressfw"
-	"github.com/Autumn-27/artex/execid"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/traffic"
+	pgdb "github.com/klinux/artex/db"
+	"github.com/klinux/artex/egressfw"
+	"github.com/klinux/artex/execid"
+	"github.com/klinux/artex/intercept"
+	"github.com/klinux/artex/traffic"
 )
 
 // Task attribution of the agent-facing listeners (design 5.7, phases P2a and

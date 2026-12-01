@@ -15,8 +15,8 @@ import (
 	"strings"
 	"syscall"
 
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/execid"
+	pgdb "github.com/klinux/artex/db"
+	"github.com/klinux/artex/execid"
 )
 
 // The platform steps of a release (taskrelease.go) and the start-up sweep.

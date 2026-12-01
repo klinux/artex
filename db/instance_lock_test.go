@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/execid"
+	"github.com/klinux/artex/execid"
 )
 
 func instanceLockDBs(t *testing.T) (*DB, *DB) {

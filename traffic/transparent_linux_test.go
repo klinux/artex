@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/egress"
+	"github.com/klinux/artex/egress"
 )
 
 const transparentRedirectChildEnv = "ARTEX_TRANSPARENT_REDIRECT_CHILD"

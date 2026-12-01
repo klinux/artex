@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/execid"
+	"github.com/klinux/artex/agent"
+	"github.com/klinux/artex/db"
+	"github.com/klinux/artex/execid"
 )
 
 func TestTargetScopeOf(t *testing.T) {

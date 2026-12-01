@@ -25,9 +25,9 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/Autumn-27/artex/agent"
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/execid"
+	"github.com/klinux/artex/agent"
+	pgdb "github.com/klinux/artex/db"
+	"github.com/klinux/artex/execid"
 )
 
 // The per-task layout on disk (design 5.3). Every directory below is root-owned

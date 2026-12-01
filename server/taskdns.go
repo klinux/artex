@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/dnsstub"
-	"github.com/Autumn-27/artex/egressfw"
+	"github.com/klinux/artex/dnsstub"
+	"github.com/klinux/artex/egressfw"
 )
 
 // The DNS stub of the task uids (design 5.6, P3b). With per-task isolation

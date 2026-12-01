@@ -7,7 +7,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/Autumn-27/artex/egressfw"
+	"github.com/klinux/artex/egressfw"
 )
 
 // The CDP proxy's owner check with the kernel's answer: the browser's uid and

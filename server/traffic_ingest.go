@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/klinux/artex/traffic"
 )
 
 // Ingest caps: a browser tab can produce a burst of entries, but the ingest

@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/egressfw"
+	pgdb "github.com/klinux/artex/db"
+	"github.com/klinux/artex/egressfw"
 )
 
 // Per-uid egress firewall (design 5.4-5.6, 5.10; phase P3a): the server's

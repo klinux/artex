@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/egress"
+	"github.com/klinux/artex/egress"
 )
 
 // noiseProfileHeader starts the code-owned noise block. The block is appended to

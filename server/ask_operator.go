@@ -14,10 +14,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/klinux/artex/agent"
+	"github.com/klinux/artex/db"
+	"github.com/klinux/artex/intercept"
 )
 
 const askOperatorMaxImage = 10 << 20

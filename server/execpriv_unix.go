@@ -16,8 +16,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/execid"
+	"github.com/klinux/artex/agent"
+	"github.com/klinux/artex/execid"
 	"golang.org/x/sys/unix"
 )
 

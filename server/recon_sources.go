@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
+	"github.com/klinux/artex/db"
+	"github.com/klinux/artex/intercept"
 )
 
 // Recon sources (D6, design section 6; "P2b status" in 5.11): passive-recon

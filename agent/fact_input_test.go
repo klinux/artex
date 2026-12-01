@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/klinux/artex/db"
 )
 
 func TestRecordFactSummaryContract(t *testing.T) {

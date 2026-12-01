@@ -10,7 +10,7 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/Autumn-27/artex/execid"
+	"github.com/klinux/artex/execid"
 )
 
 const execIDMigration = "0020_exec_identities.sql"

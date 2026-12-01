@@ -6,7 +6,7 @@ import (
 	"net/netip"
 	"sync"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/klinux/artex/db"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
 

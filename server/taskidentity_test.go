@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/execid"
+	"github.com/klinux/artex/db"
+	"github.com/klinux/artex/execid"
 )
 
 // isolationTestManager opens a Manager and clears every trace of task
