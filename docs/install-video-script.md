@@ -26,13 +26,13 @@ script in the same pull request.
 | 1:05 to 1:20 | Terminal: log grep, then browser at localhost:8787 | `docker compose logs artex \| grep "Setup token"` | The logs print a one-time setup token. Open localhost port 8787 and paste it. |
 | 1:20 to 1:28 | Browser setup screen, fake token, password form | One-time setup, then choose your console password | Choose the console password and you are in. |
 | 1:28 to 1:38 | Three troubleshooting cards | Cannot open: check `docker compose port artex 8787`. Docker Desktop: add the desktop overlay. Version says `dev`: run `./update.sh`. | If localhost does not answer, check the port mapping. On Docker Desktop use the overlay file. |
-| 1:38 to 1:45 | End card | INSTALL.md, Discord | The full guide and troubleshooting are in INSTALL.md. Questions go to Discord. |
+| 1:38 to 1:45 | End card | INSTALL.md, GitHub issues | The full guide and troubleshooting are in INSTALL.md. Questions go to the GitHub issues. |
 
 ## Commands to record
 
 ```bash
-git clone https://github.com/BaaRai/ARTEX.git
-cd ARTEX
+git clone https://github.com/klinux/artex.git
+cd artex
 cp .env.example .env
 # edit .env: POSTGRES_PASSWORD=change-me-please
 docker compose up -d --build
