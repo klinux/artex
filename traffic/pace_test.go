@@ -136,8 +136,6 @@ func TestBashPacingThroughProxy(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, "ok")
 	})
-	marked := httptest.NewServer(handler)
-	defer marked.Close()
 	unmarked := httptest.NewServer(handler)
 	defer unmarked.Close()
 	tlsSrv := httptest.NewTLSServer(handler)
@@ -150,14 +148,29 @@ func TestBashPacingThroughProxy(t *testing.T) {
 	bash := proxyClient(t, tr, egress.MarkProxyURL(proxyURL))
 	plain := proxyClient(t, tr, proxyURL)
 
-	start := time.Now()
-	for range 3 {
-		get(t, bash, marked.URL+"/bash")
+	// The governor's package-level reporter starts a new minute (zeroing the
+	// per-host counter) once a minute, at a phase the test cannot control. A
+	// rollover inside the ~1 s of these three requests reads 2 instead of 3,
+	// so a short count is retried once on a fresh host: two rollovers cannot
+	// fall in two consecutive 1 s windows (ticks are 60 s apart).
+	var n int
+	for attempt := 0; attempt < 2; attempt++ {
+		marked := httptest.NewServer(handler)
+		start := time.Now()
+		for range 3 {
+			get(t, bash, marked.URL+"/bash")
+		}
+		if d := time.Since(start); d < 900*time.Millisecond {
+			marked.Close()
+			t.Fatalf("3 marked requests to one host took %v, want >= 1s of pacing", d)
+		}
+		n = hostRPM(strings.TrimPrefix(marked.URL, "http://"))
+		marked.Close()
+		if n == 3 {
+			break
+		}
 	}
-	if d := time.Since(start); d < 900*time.Millisecond {
-		t.Fatalf("3 marked requests to one host took %v, want >= 1s of pacing", d)
-	}
-	if n := hostRPM(strings.TrimPrefix(marked.URL, "http://")); n != 3 {
+	if n != 3 {
 		t.Fatalf("egress counter for the marked host = %d, want 3", n)
 	}
 	for range 3 {
