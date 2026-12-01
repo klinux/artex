@@ -41,10 +41,27 @@ func traverseBase(t *testing.T) string {
 	return real
 }
 
+// mkdirMode creates dir with mode. Every directory it has to create on the way
+// is set 0755 explicitly, so the tree does not depend on the umask (under
+// umask 077, os.MkdirAll would leave them 0700).
 func mkdirMode(t *testing.T, dir string, mode os.FileMode) {
 	t.Helper()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
+	var missing []string
+	for d := dir; ; d = filepath.Dir(d) {
+		if _, err := os.Stat(d); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		missing = append(missing, d)
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := os.Mkdir(missing[i], 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(missing[i], 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.Chmod(dir, mode); err != nil {
 		t.Fatal(err)
