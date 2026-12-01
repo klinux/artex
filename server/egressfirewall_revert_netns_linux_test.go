@@ -23,9 +23,9 @@ import (
 	"strings"
 	"testing"
 
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/egressfw"
-	"github.com/Autumn-27/artex/execid"
+	pgdb "github.com/klinux/artex/db"
+	"github.com/klinux/artex/egressfw"
+	"github.com/klinux/artex/execid"
 )
 
 func TestFirewallRevertNetns(t *testing.T) {

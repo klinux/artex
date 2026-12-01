@@ -9,8 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/klinux/artex/db"
 )
 
 var capabilityStrictOverride atomic.Int32 // 0=env, 1=shadow(false), 2=strict(true)

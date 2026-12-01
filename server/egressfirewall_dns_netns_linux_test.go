@@ -34,8 +34,8 @@ import (
 
 	"github.com/miekg/dns"
 
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/egressfw"
+	pgdb "github.com/klinux/artex/db"
+	"github.com/klinux/artex/egressfw"
 )
 
 const (

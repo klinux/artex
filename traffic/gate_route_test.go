@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/egress"
-	"github.com/Autumn-27/artex/intercept"
+	"github.com/klinux/artex/egress"
+	"github.com/klinux/artex/intercept"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
 

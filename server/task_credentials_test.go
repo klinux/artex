@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/klinux/artex/db"
 )
 
 // Task credentials (#3): declared at creation, listed/upserted/deleted via the

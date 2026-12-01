@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/mcphttp"
+	"github.com/klinux/artex/db"
+	"github.com/klinux/artex/mcphttp"
 )
 
 // Asset sync (ScopeSentry data source).

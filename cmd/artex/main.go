@@ -22,12 +22,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/config"
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/egress"
-	"github.com/Autumn-27/artex/execid"
-	"github.com/Autumn-27/artex/server"
+	"github.com/klinux/artex/agent"
+	"github.com/klinux/artex/config"
+	pgdb "github.com/klinux/artex/db"
+	"github.com/klinux/artex/egress"
+	"github.com/klinux/artex/execid"
+	"github.com/klinux/artex/server"
 )
 
 // configSnapshot is the single startup log line describing the effective

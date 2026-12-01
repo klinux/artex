@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/execid"
+	"github.com/klinux/artex/execid"
 )
 
 // instanceLockKey is the session-level advisory lock that keeps `artex isolation

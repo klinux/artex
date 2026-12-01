@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/klinux/artex/db"
 )
 
 const (

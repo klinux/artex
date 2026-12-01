@@ -17,17 +17,17 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/config"
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/egress"
-	"github.com/Autumn-27/artex/enrich"
-	"github.com/Autumn-27/artex/execid"
-	"github.com/Autumn-27/artex/guard"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/traffic"
-	"github.com/Autumn-27/artex/traffic/rewrite"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/klinux/artex/agent"
+	"github.com/klinux/artex/config"
+	pgdb "github.com/klinux/artex/db"
+	"github.com/klinux/artex/egress"
+	"github.com/klinux/artex/enrich"
+	"github.com/klinux/artex/execid"
+	"github.com/klinux/artex/guard"
+	"github.com/klinux/artex/intercept"
+	"github.com/klinux/artex/traffic"
+	"github.com/klinux/artex/traffic/rewrite"
 )
 
 // Task is one engagement: a description + goal + its own exploration store,

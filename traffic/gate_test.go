@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/egress"
-	"github.com/Autumn-27/artex/intercept"
+	"github.com/klinux/artex/db"
+	"github.com/klinux/artex/egress"
+	"github.com/klinux/artex/intercept"
 )
 
 // Enforcing-mode tests of the listeners (gate.go, design 5.7 P2b): a fake

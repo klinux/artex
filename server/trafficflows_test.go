@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/egress"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/klinux/artex/db"
+	"github.com/klinux/artex/egress"
+	"github.com/klinux/artex/traffic"
 )
 
 // The release pipeline closes the scope's admitted flows (design 5.7.1,

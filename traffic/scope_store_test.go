@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/klinux/artex/db"
 )
 
 // A store created before the scope columns gets them at the next open, keeps

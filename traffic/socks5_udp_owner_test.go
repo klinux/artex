@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/egress"
+	"github.com/klinux/artex/egress"
 )
 
 // SOCKS5 UDP: each datagram's destination is decided, and each datagram's

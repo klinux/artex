@@ -6,9 +6,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/agent"
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/execid"
+	"github.com/klinux/artex/agent"
+	pgdb "github.com/klinux/artex/db"
+	"github.com/klinux/artex/execid"
 )
 
 // Per-task layout, phase P1b of docs/design/task-egress-isolation.md (sections

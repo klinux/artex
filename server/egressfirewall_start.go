@@ -17,9 +17,9 @@ import (
 	"syscall"
 	"time"
 
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/egressfw"
-	"github.com/Autumn-27/artex/execid"
+	pgdb "github.com/klinux/artex/db"
+	"github.com/klinux/artex/egressfw"
+	"github.com/klinux/artex/execid"
 )
 
 // StartTaskFirewall installs the per-uid egress firewall (design 5.4, P3a)

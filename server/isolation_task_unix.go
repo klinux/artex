@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Autumn-27/artex/agent"
+	"github.com/klinux/artex/agent"
 )
 
 // isolationProbeDir is the scratch directory of the per-task self-test.

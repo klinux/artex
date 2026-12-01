@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/egress"
-	"github.com/Autumn-27/artex/egressfw"
+	"github.com/klinux/artex/egress"
+	"github.com/klinux/artex/egressfw"
 )
 
 // kernelUDPAttributor attributes the control connection to a fixed task uid

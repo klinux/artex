@@ -20,9 +20,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
 	"github.com/gorilla/websocket"
+	"github.com/klinux/artex/agent"
+	"github.com/klinux/artex/db"
 )
 
 func TestClassifyHumanCheck(t *testing.T) {

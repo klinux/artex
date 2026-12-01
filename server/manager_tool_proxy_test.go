@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/execid"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/klinux/artex/db"
+	"github.com/klinux/artex/execid"
+	"github.com/klinux/artex/traffic"
 )
 
 // ProxyAddr is the one source of truth for "is there a proxy in the path":

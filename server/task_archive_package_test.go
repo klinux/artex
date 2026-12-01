@@ -8,9 +8,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/klauspost/compress/zstd"
+	"github.com/klinux/artex/agent"
+	pgdb "github.com/klinux/artex/db"
 )
 
 func TestTaskArchivePackageFilesRoundTrip(t *testing.T) {

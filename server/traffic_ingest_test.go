@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/klinux/artex/traffic"
 )
 
 // ingestServer wires a Server with a live traffic store, like

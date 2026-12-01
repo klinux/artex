@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/klinux/artex/traffic"
 )
 
 var _ traffic.RelayGuard = firewallRelayGuard{}

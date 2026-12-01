@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/google/uuid"
+	"github.com/klinux/artex/agent"
+	"github.com/klinux/artex/db"
 )
 
 // sharedBrowserToolNote is appended to the description of every browser MCP tool
