@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -74,5 +76,27 @@ func TestVersionLess(t *testing.T) {
 		if got := versionLess(c.a, c.b); got != c.want {
 			t.Errorf("versionLess(%q, %q) = %v, want %v", c.a, c.b, got, c.want)
 		}
+	}
+}
+
+// TestUpdateCheckNoReleases: the fork has no release yet, so the releases API
+// answers 404. The fetch fails and the check shows nothing.
+func TestUpdateCheckNoReleases(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") != "artex-update-check" {
+			t.Errorf("User-Agent %q", r.Header.Get("User-Agent"))
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	old := updateCheckURL
+	updateCheckURL = srv.URL
+	t.Cleanup(func() { updateCheckURL = old })
+	if _, err := fetchLatestRelease(context.Background()); err == nil {
+		t.Fatal("a 404 from the releases API must be an error")
+	}
+	u := &updateCheck{enabled: true, fetch: fetchLatestRelease}
+	if got := u.newerVersion(context.Background(), time.Now(), "0.1.0"); got != "" {
+		t.Fatalf("no release: got %q, want no banner", got)
 	}
 }

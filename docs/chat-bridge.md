@@ -3,7 +3,8 @@
 The chat bot lets an operator talk to ARTEX from a chat app instead of the web UI. Telegram is the
 first transport. This page covers connecting a bot, who may use it, the task commands, the
 main-agent conversation and remote approvals
-([issue #5](https://github.com/BaaRai/ARTEX/issues/5)).
+(upstream [BaaRai/ARTEX issue #5](https://github.com/BaaRai/ARTEX/issues/5), where the
+feature was proposed before this fork).
 
 Outbound notifications (pushing findings to a chat) are a separate feature under
 **System → Notifications** and keep working without the bot.
