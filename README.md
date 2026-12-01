@@ -10,15 +10,11 @@
 Self-hosted multi-agent offensive security. A planner explores, workers run real tools,
 and every finding stays bound to the assets and HTTP traffic that prove it.
 
-[![Release](https://img.shields.io/github/v/release/BaaRai/ARTEX?label=release&color=6b34db)](https://github.com/BaaRai/ARTEX/releases)
-[![License](https://img.shields.io/github/license/BaaRai/ARTEX?color=6b34db)](LICENSE)
-[![CI](https://github.com/BaaRai/ARTEX/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/BaaRai/ARTEX/actions/workflows/ci.yml)
-[![Go](https://img.shields.io/github/go-mod/go-version/BaaRai/ARTEX?color=6b34db)](go.mod)
-[![Discord](https://img.shields.io/badge/Discord-join%20the%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/VKyvMTcgXh)
+[![License](https://img.shields.io/github/license/klinux/artex?color=6b34db)](LICENSE)
+[![CI](https://github.com/klinux/artex/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/klinux/artex/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/github/go-mod/go-version/klinux/artex?color=6b34db)](go.mod)
 
-[Quick start](#quick-start) · [Install guide](INSTALL.md) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Installation](#installation) · [Configuration](#configuration) · [Security](SECURITY.md)
-
-[![Join us on Discord](https://img.shields.io/badge/JOIN%20US%20ON-DISCORD-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/VKyvMTcgXh)
+[What this fork adds](#what-this-fork-adds) · [Quick start](#quick-start) · [Install guide](INSTALL.md) · [Screenshots](#screenshots) · [How it works](#how-it-works) · [Installation](#installation) · [Configuration](#configuration) · [Security](SECURITY.md)
 
 </div>
 
@@ -43,14 +39,53 @@ justify it, and every autonomous action passes through scope rules, approval gat
 
 ---
 
+## What this fork adds
+
+This repository is an audited, security-hardened fork of ARTEX. It keeps the upstream feature set
+and the AGPL-3.0 license, and focuses on one question: **can an autonomous agent with real
+offensive tools be trusted not to reach what it was not approved to reach?**
+
+- **Audited baseline.** The fork starts from a reviewed upstream commit. The review found no
+  backdoor, hidden auth bypass, covert exfiltration or telemetry; its scope, limits and the
+  weaknesses it found are in [docs/fork-security-review.md](docs/fork-security-review.md).
+  Critical findings (including a stored XSS) were fixed before anything else.
+- **Self-contained supply chain.** The Norma agent SDK and go-mitmproxy are vendored under
+  `third_party/`, so a build fetches no private or upstream-controlled module. CI runs with a
+  read-only token, `govulncheck` on every push, and no workflow exposes secrets to pull requests.
+- **Per-task egress isolation** ([design](docs/design/task-egress-isolation.md)). Each task runs
+  its tools under its own Linux uid, and the network follows the approval, not the prompt:
+  - a per-uid nftables firewall that allows only the addresses of approved targets, with a
+    watchdog that re-applies it on drift and fails closed;
+  - every DNS query of a task redirected to an ARTEX resolver, with a kernel per-uid rate limit;
+  - per-task target gates in the recording proxy, SOCKS5 (TCP and UDP) and the transparent
+    listener, with socket-owner attribution through `sock_diag`;
+  - revocation that ends live flows: proxied connections, pending admissions, and direct flows
+    (conntrack by mark, `SOCK_DESTROY`), including a sweep at start-up;
+  - modes `off`, `audit` (log and count what would be refused) and `on` (enforce), with clean
+    rollback of all kernel state.
+- **Tools that respect the proxy.** Several pentest tools ignore `HTTP(S)_PROXY`. A wrapper adds
+  each tool's own proxy flag (nuclei, katana, subfinder, dalfox, httpx, ffuf, bbot), and bbot's
+  start-up data is embedded so it does not fetch from the internet on each scan.
+- **A real-tools matrix gates every deploy.** The deploy workflow runs the built image against a
+  lab target in `audit` and `on`: each tool, approved and unapproved targets, with the expected
+  path (proxy, direct, refusal) checked against proxy and firewall counters. A self-test proves
+  the matrix catches a tool that bypasses the proxy.
+
+> **Status.** Task isolation ships behind `ARTEX_TASK_ISOLATION` with the default `off`. `audit`
+> is ready for calibration ([runbook](docs/task-isolation-audit-runbook.md)). `on` is available
+> but not yet recommended: it is authorized once the remaining matrix coverage (SSH, shared
+> browser and MCP, SOCKS5, IPv6) lands and a full deploy passes the gate.
+
+---
+
 > **Installing ARTEX for the first time?** [INSTALL.md](INSTALL.md) has the three-command Docker
 > setup, the first login with the setup token, and fixes for the most common installation errors.
 
 ## Quick start
 
 ```bash
-git clone https://github.com/BaaRai/ARTEX.git
-cd ARTEX
+git clone https://github.com/klinux/artex.git
+cd artex
 cp .env.example .env            # set POSTGRES_PASSWORD (and optionally an LLM key)
 docker compose up -d --build    # builds from this checkout, starts PostgreSQL
 ```
@@ -67,10 +102,10 @@ docker compose logs artex | grep "Setup token"
 > `artex` container crash-loops on the isolation self-test. See
 > [Docker Desktop on Windows and macOS](#docker-desktop-on-windows-and-macos).
 
-> Multi-arch release images (`linux/amd64`, `linux/arm64`) are published to GitHub Container
-> Registry at `ghcr.io/baarai/artex` from the next tagged release; v0.7.0 predates the publish
-> step. For pulling the prebuilt image and all other installation paths (script, binaries,
-> source, release archives), see [Installation](#installation).
+> This fork does not publish release images or release archives yet: build from the checkout
+> (the Compose build above, or [from source](#option-4-build-the-single-binary-from-source)). The
+> prebuilt-image and binary paths in [Installation](#installation) apply once releases are
+> published here.
 
 ---
 
@@ -352,8 +387,8 @@ worker remains confined to the intent it claimed.
 ### Option 1: one-click install script (recommended)
 
 ```bash
-git clone https://github.com/BaaRai/ARTEX.git
-cd ARTEX
+git clone https://github.com/klinux/artex.git
+cd artex
 ./install.sh
 ```
 
@@ -373,8 +408,8 @@ first-run claim), or keep loopback and use a reverse proxy or SSH tunnel.
 Build from a checkout with Docker Compose:
 
 ```bash
-git clone https://github.com/BaaRai/ARTEX.git
-cd ARTEX
+git clone https://github.com/klinux/artex.git
+cd artex
 cp .env.example .env            # set POSTGRES_PASSWORD, optionally ANTHROPIC_API_KEY
 docker compose up -d --build
 # → http://localhost:8787
@@ -402,7 +437,7 @@ Set the `ARTEX_PG_*` variables below. The example uses Docker Desktop's
 the reachable hostname of your database server.
 
 ```bash
-docker pull ghcr.io/baarai/artex:latest
+docker pull ghcr.io/klinux/artex:latest
 
 mkdir -p data keys
 docker run -d --name artex \
@@ -418,7 +453,7 @@ docker run -d --name artex \
   -e ARTEX_JWT_KEY_DIR=/app/keys \
   -v "$PWD/data:/app/data" \
   -v "$PWD/keys:/app/keys" \
-  ghcr.io/baarai/artex:latest
+  ghcr.io/klinux/artex:latest
 # → http://localhost:8787  (docker logs artex | grep "Setup token")
 ```
 
@@ -440,8 +475,8 @@ checkout build above until the next tagged release. Once the first image is publ
 the file and `.env.example` once:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/BaaRai/ARTEX/main/docker-compose.ghcr.yml
-curl -fsSLO https://raw.githubusercontent.com/BaaRai/ARTEX/main/.env.example
+curl -fsSLO https://raw.githubusercontent.com/klinux/artex/main/docker-compose.ghcr.yml
+curl -fsSLO https://raw.githubusercontent.com/klinux/artex/main/.env.example
 cp .env.example .env            # set POSTGRES_PASSWORD, optionally an LLM key
 docker compose -f docker-compose.ghcr.yml pull
 docker compose -f docker-compose.ghcr.yml up -d
@@ -519,7 +554,7 @@ Legacy SSE servers usually establish the event stream with `GET /sse` and receiv
 
 ### Option 3: prebuilt binaries (Releases)
 
-Download the zip for your platform from [Releases](https://github.com/BaaRai/ARTEX/releases). It
+Download the zip for your platform from [Releases](https://github.com/klinux/artex/releases). It
 contains `artex`, `start.sh` (`start.bat` on Windows), `skills/` and `config.example.json`:
 
 ```bash
@@ -539,7 +574,7 @@ neither.
 
 ```bash
 sha256sum -c SHA256SUMS                           # add --ignore-missing if you downloaded only some zips
-gh attestation verify <zip> --repo BaaRai/ARTEX   # built by this repository's release workflow
+gh attestation verify <zip> --repo klinux/artex   # built by this repository's release workflow
 ```
 
 ### Option 4: build the single binary from source
@@ -736,7 +771,7 @@ service, the `depends_on` block, and the `pgdata` volume from `docker-compose.ym
 ```yaml
 services:
   artex:
-    image: ghcr.io/baarai/artex:latest
+    image: ghcr.io/klinux/artex:latest
     security_opt:
       - "no-new-privileges:true"
     environment:
@@ -953,7 +988,7 @@ Your data is unaffected: `./data`, the `pgdata` volume and `./skills` are not pa
 #### Option 1: one-click update script
 
 ```bash
-cd ARTEX
+cd artex
 ./update.sh
 ```
 
@@ -964,15 +999,15 @@ recompile `./artex`; restart the process for it to take effect).
 #### Option 2: Docker (Compose or GHCR image)
 
 ```bash
-cd ARTEX
+cd artex
 git pull
 docker compose build artex
 docker compose up -d artex
 docker image prune -f            # optional
 ```
 
-If running the prebuilt `ghcr.io/baarai/artex` container directly, pull the new tag (`docker pull
-ghcr.io/baarai/artex:latest` or a pinned `:v<version>`) and recreate the container with the same
+If running the prebuilt `ghcr.io/klinux/artex` container directly, pull the new tag (`docker pull
+ghcr.io/klinux/artex:latest` or a pinned `:v<version>`) and recreate the container with the same
 `/app/data` and `/app/keys` mounts. If you run the prebuilt Compose stack, the update is:
 
 ```bash
@@ -1021,7 +1056,7 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 
 ARTEX is an **LLM multi-agent-driven autonomous penetration testing system**: a Go monolithic
 backend (with the Next.js UI embedded) + PostgreSQL. Agent capabilities come from the
-[`norma`](https://github.com/Autumn-27/norma) SDK (`agentcore` / `tool` / `permission` / `harness` /
+`norma` SDK (vendored in [`third_party/norma`](third_party/norma)) (`agentcore` / `tool` / `permission` / `harness` /
 `memory` / `transcript`). At its core is the **dual-graph architecture**, plus two autonomy
 mechanisms: **process-level information exchange between workers** and the **planner's multi-round
 shared todolist**.
@@ -1111,7 +1146,12 @@ Operational security properties:
 
 ## About this project
 
-This repository is the actively maintained community continuation of ARTEX, originally by [Autumn-27](https://github.com/Autumn-27). It diverges from the original with its own features and fixes, tracked in [CHANGELOG.md](CHANGELOG.md), under the same AGPL-3.0 license. The original repository is no longer public, so the link points to the author profile.
+ARTEX was originally written by [Autumn-27](https://github.com/Autumn-27) and continued by the
+community at [BaaRai/ARTEX](https://github.com/BaaRai/ARTEX). This repository forks that
+continuation at an audited commit (see [docs/fork-security-review.md](docs/fork-security-review.md))
+and develops it independently under the same AGPL-3.0 license, with the security work described in
+[What this fork adds](#what-this-fork-adds). Changes are tracked in [CHANGELOG.md](CHANGELOG.md)
+and in the [design documents](docs/design/).
 
 ---
 
