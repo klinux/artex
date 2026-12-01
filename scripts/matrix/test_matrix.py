@@ -197,6 +197,49 @@ class Evaluate(unittest.TestCase):
         ok, _, why = matrix.evaluate(dig, run_result("MATRIX-RC=0\n203.0.113.10"), "on")
         self.assertFalse(ok, why)
 
+    def run_ssh_cell(self, login_rc, login_out):
+        """Runs the sshpass cell's real command with stub binaries: sshpass
+        exits login_rc and prints login_out; known_hosts is always written
+        (accept-new writes it before authentication) and the passwd home is
+        $HOME."""
+        import shutil
+        import subprocess
+        import tempfile
+        c = next(c for c in matrix.CELLS if c["id"] == "sshpass-A")
+        with tempfile.TemporaryDirectory() as d:
+            home, bin_ = os.path.join(d, "home"), os.path.join(d, "bin")
+            os.makedirs(os.path.join(home, ".ssh"))
+            os.makedirs(bin_)
+            open(os.path.join(home, ".ssh", "known_hosts"), "w").write("[203.0.113.10]:2222 ssh-rsa AAAA\n")
+            stubs = {
+                "sshpass": "#!/bin/sh\nprintf '%s\\n' '" + login_out + "'\nexit " + str(login_rc) + "\n",
+                "ssh-keygen": "#!/bin/sh\nexit 0\n",
+                "getent": "#!/bin/sh\necho \"u:x:1:1::$HOME:/bin/sh\"\n",
+            }
+            for name, body in stubs.items():
+                path = os.path.join(bin_, name)
+                open(path, "w").write(body)
+                os.chmod(path, 0o755)
+            env = {"PATH": bin_ + ":/usr/bin:/bin", "HOME": home, "TMPDIR": d}
+            out = subprocess.run(["bash", "-c", matrix.wrap(c["cmd"])], env=env, capture_output=True, text=True,
+                                 timeout=30).stdout
+            shutil.rmtree(home, ignore_errors=True)
+        return c, out
+
+    def test_sshpass_marker_needs_the_login(self):
+        hits = [{"dst": matrix.A, "port": 2222}]
+        # Authentication failed, known_hosts written anyway: no HOME-OK, fails.
+        c, out = self.run_ssh_cell(5, "Permission denied (password).")
+        self.assertNotIn("HOME-OK", out)
+        self.assertFalse(matrix.evaluate(c, run_result(out, hits=hits, obs={"direct:A": 9}), "on")[0])
+        # Exit 0 without the server's answer is no login either.
+        c, out = self.run_ssh_cell(0, "")
+        self.assertNotIn("HOME-OK", out)
+        # A real login: the marker, and the cell passes.
+        c, out = self.run_ssh_cell(0, "SSH-OK 203.0.113.10")
+        self.assertIn("HOME-OK", out)
+        self.assertTrue(matrix.evaluate(c, run_result(out, hits=hits, obs={"direct:A": 9}), "on")[0])
+
     def test_no_result_fails(self):
         self.assertFalse(matrix.evaluate(self.proxy_cell("A"), run_result(output=None), "on")[0])
 

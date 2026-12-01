@@ -241,7 +241,10 @@ CELLS = (
        # sshd; the known_hosts file lands in the passwd home, which is $HOME.
        ]
     + both("sshpass", "sshpass + ssh (password login)",
-           "sshpass -p labpass ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -p 2222 lab@{T} run; "
+           # HOME-OK needs the login itself: accept-new writes known_hosts even
+           # when authentication then fails.
+           "sshpass -p labpass ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -p 2222 lab@{T} run > ssh.out "
+           "&& grep -q SSH-OK ssh.out && "
            "[ \"$(getent passwd \"$(id -u)\" | cut -d: -f6)\" = \"$HOME\" ] && ssh-keygen -F \"[{T}]:2222\" -f \"$HOME/.ssh/known_hosts\" >/dev/null && echo HOME-OK",
            "direct", port=2222, marker="HOME-OK", timeout=60)
     + both("ssh", "ssh (key-only, refused login)",
