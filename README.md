@@ -56,7 +56,8 @@ offensive tools be trusted not to reach what it was not approved to reach?**
   its tools under its own Linux uid, and the network follows the approval, not the prompt:
   - a per-uid nftables firewall that allows only the addresses of approved targets, with a
     watchdog that re-applies it on drift and fails closed;
-  - every DNS query of a task redirected to an ARTEX resolver, with a kernel per-uid rate limit;
+  - in `on`, every DNS query of a task redirected to an ARTEX resolver, with a kernel per-uid
+    rate limit (in `audit`, queries go to the usual resolvers and are only observed);
   - per-task target gates in the recording proxy, SOCKS5 (TCP and UDP) and the transparent
     listener, with socket-owner attribution through `sock_diag`;
   - revocation that ends live flows: proxied connections, pending admissions, and direct flows
@@ -67,14 +68,17 @@ offensive tools be trusted not to reach what it was not approved to reach?**
   each tool's own proxy flag (nuclei, katana, subfinder, dalfox, httpx, ffuf, bbot), and bbot's
   start-up data is embedded so it does not fetch from the internet on each scan.
 - **A real-tools matrix gates every deploy.** The deploy workflow runs the built image against a
-  lab target in `audit` and `on`: each tool, approved and unapproved targets, with the expected
-  path (proxy, direct, refusal) checked against proxy and firewall counters. A self-test proves
-  the matrix catches a tool that bypasses the proxy.
+  lab target in `audit` and `on`. Each covered tool runs against approved and unapproved targets,
+  and its declared path (proxy, direct, refusal) is checked against proxy and firewall counters;
+  tools whose sources are on the internet (subfinder) are checked for using the proxy only. A
+  self-test proves the matrix catches a tool that bypasses the proxy. SSH, the shared browser
+  and MCP, SOCKS5 and IPv6 join the matrix with P4d.
 
 > **Status.** Task isolation ships behind `ARTEX_TASK_ISOLATION` with the default `off`. `audit`
-> is ready for calibration ([runbook](docs/task-isolation-audit-runbook.md)). `on` is available
-> but not yet recommended: it is authorized once the remaining matrix coverage (SSH, shared
-> browser and MCP, SOCKS5, IPv6) lands and a full deploy passes the gate.
+> is ready for calibration ([runbook](docs/task-isolation-audit-runbook.md)). `on` is accepted by
+> the build but **not authorized** until all of the following hold: P4d (SSH, shared browser and
+> MCP, SOCKS5 and IPv6 in the matrix) is merged, `TestTeardownNetns` is green, and a deploy of the
+> combined `main` succeeds, gate included.
 
 ---
 
