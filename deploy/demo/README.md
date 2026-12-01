@@ -38,6 +38,11 @@ umask 077; printf 'POSTGRES_PASSWORD=%s\n' "$(head -c 32 /dev/urandom | base64 |
 ./firewall/apply.sh
 ```
 
+With task isolation in `audit` or `on`, task uids need the others' search bit
+(`x`) on `data/`. The server adds it to `data/` when missing; keep it if you
+create the directory yourself (`install -d -m 711 data`), since `umask 077`
+above would create it `0700`.
+
 Add the deploy key to `/root/.ssh/authorized_keys`:
 
 ```

@@ -29,6 +29,13 @@ stays on the container's resolvers (no stub, no redirect).
    passes `ARTEX_TASK_ISOLATION` from `.env`.
 4. **Flag.** Add `ARTEX_TASK_ISOLATION=audit` to `/opt/artex/.env`, then
    `cd /opt/artex && docker compose up -d artex`.
+
+   Task uids must be able to traverse the data directory and its parents
+   (the others' `x` bit). The server adds it to the data directory itself
+   when it is missing (`0700` becomes `0701`, logged) and refuses to start,
+   naming the directory, when a parent lacks it. On the first demo audit
+   start, `/opt/artex/data` was `0700` and every start failed the per-task
+   self-test until it was `chmod 711` (fixed in the server since).
 5. **Firewall log lines (optional).** The kernel logs packets only from the
    host's own network namespace unless `net.netfilter.nf_log_all_netns=1`.
    Without it, the firewall's audit result is visible only as counters

@@ -172,6 +172,9 @@ func (l *taskLayout) prepareRoots() error {
 	if err := os.MkdirAll(l.dataDir, 0o755); err != nil {
 		return err
 	}
+	if err := ensureTraversable(l.dataDir); err != nil {
+		return err
+	}
 	for _, parts := range rootDirs {
 		dir := l.path(parts...)
 		if err := os.Mkdir(dir, ptParentMode); err != nil && !errors.Is(err, fs.ErrExist) {
@@ -182,6 +185,39 @@ func (l *taskLayout) prepareRoots() error {
 		}
 	}
 	return nil
+}
+
+// ensureTraversable makes sure a task uid can reach its directories below
+// dataDir: every task uid is "other" to the root-owned tree, so dataDir and each
+// of its parents need the others' search bit (x). dataDir is ARTEX's own
+// directory, so a missing bit is added there (search only, never read: 0700
+// becomes 0701), and logged. A parent is the operator's: a missing bit there is
+// an error naming it, not a chmod. Without this, a data directory created 0700
+// (a host bind mount made under umask 077) fails the per-task self-test at
+// every start.
+func ensureTraversable(dataDir string) error {
+	fi, err := os.Stat(dataDir)
+	if err != nil {
+		return err
+	}
+	if mode := fi.Mode().Perm(); mode&0o001 == 0 {
+		if err := os.Chmod(dataDir, fi.Mode()|0o001); err != nil {
+			return fmt.Errorf("the data directory %s (mode %#o) must be searchable by task uids (o+x): %w", dataDir, mode, err)
+		}
+		log.Printf("[isolation] data directory %s: added the others' search bit (mode %#o to %#o) so task uids can reach their directories", dataDir, mode, mode|0o001)
+	}
+	for dir := filepath.Dir(dataDir); ; dir = filepath.Dir(dir) {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		if mode := fi.Mode().Perm(); mode&0o001 == 0 {
+			return fmt.Errorf("the per-task layout needs every parent of the data directory to be searchable by task uids (o+x): %s has mode %#o", dir, mode)
+		}
+		if parent := filepath.Dir(dir); parent == dir {
+			return nil
+		}
+	}
 }
 
 // dirLevel is the group and mode of one directory level below the data directory.
