@@ -318,6 +318,9 @@ type Traffic struct {
 	// forwardOnly, when set and true, makes the proxy forward without
 	// intercepting TLS or recording (SetForwardOnly).
 	forwardOnly atomic.Pointer[func() bool]
+	// certLookup finds the client certificate a task presents to a target
+	// that asks for one (clientcert.go); nil presents none.
+	certLookup atomic.Pointer[ClientCertLookup]
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -399,6 +402,9 @@ func Open(dir, addr string) (*Traffic, error) {
 	// Every direct upstream connection goes through the dial hook (gate.go):
 	// a plain dial until a Gate is installed.
 	p.SetUpstreamDialer(t.upstreamDial)
+	// Mutual TLS with a target: the task's registered client certificate
+	// (clientcert.go). Nothing is presented until SetClientCertLookup.
+	p.SetClientCertificate(t.clientCertificate)
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
 	t.sweeping.Go(t.sweepSnapshots) // stops on t.closed; Close waits for it

@@ -208,8 +208,9 @@ func (a *attacker) separateClient(connCtx *ConnContext) *http.Client {
 				ForceAttemptHTTP2:  true,
 				DisableCompression: true, // To get the original response from the server, set Transport.DisableCompression to true.
 				TLSClientConfig: &tls.Config{
-					InsecureSkipVerify: proxy.Opts.SslInsecure,
-					KeyLogWriter:       helper.GetTlsKeyLogWriter(),
+					InsecureSkipVerify:   proxy.Opts.SslInsecure,
+					KeyLogWriter:         helper.GetTlsKeyLogWriter(),
+					GetClientCertificate: proxy.separateClientCertificate(connCtx),
 				},
 			},
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -274,6 +275,11 @@ func (a *attacker) serverTlsHandshake(ctx context.Context, connCtx *ConnContext)
 		NextProtos:         clientHello.SupportedProtos,
 		// CurvePreferences:   clientHello.SupportedCurves, // todo: 如果打开会出错
 		CipherSuites: clientHello.CipherSuites,
+		// The client certificate is chosen by the address we actually dialed
+		// (the admitted CONNECT destination), never by the client-controlled
+		// SNI: a client must not make us present host B's certificate to host A
+		// by sending CONNECT A with SNI B.
+		GetClientCertificate: proxy.getClientCertificate(connCtx, serverConn.Address),
 	}
 	if len(clientHello.SupportedVersions) > 0 {
 		minVersion := clientHello.SupportedVersions[0]

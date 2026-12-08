@@ -21,6 +21,8 @@ import type {
   AssetInterceptRuleInput,
   TaskCredential,
   TaskCredentialInput,
+  TaskClientCert,
+  TaskClientCertInput,
   Audit,
   BatchCategoryItem,
   BatchControlItem,
@@ -360,6 +362,10 @@ export const api = {
   addTaskCredential: (id: string, input: TaskCredentialInput) =>
     post<TaskCredential>(`/tasks/${id}/credentials`, input),
   deleteTaskCredential: (id: string, cid: number) => del(`/tasks/${id}/credentials/${cid}`),
+  taskClientCerts: (id: string) => get<TaskClientCert[]>(`/tasks/${id}/client-certs`).then((r) => arr(r)),
+  addTaskClientCert: (id: string, input: TaskClientCertInput) =>
+    post<TaskClientCert>(`/tasks/${id}/client-certs`, input),
+  deleteTaskClientCert: (id: string, cid: number) => del(`/tasks/${id}/client-certs/${cid}`),
   renameTaskCategory: (id: number, name: string) => patch<TaskCategory>(`/task-categories/${id}`, { name }),
   deleteTaskCategory: (id: number) => del<{ deleted: number }>(`/task-categories/${id}`),
   updateTaskCategory: (taskId: string, categoryId?: number) =>
