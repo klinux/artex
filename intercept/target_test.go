@@ -197,6 +197,20 @@ func TestExtractSkipsNoTargetTools(t *testing.T) {
 	}
 }
 
+// register_client_cert declares its host as the target, bare name included,
+// and its PEM fields are never scanned; list_client_certs declares nothing.
+func TestExtractClientCertTools(t *testing.T) {
+	input := map[string]any{
+		"host":     "API.Lab.Example",
+		"cert_pem": "-----BEGIN CERTIFICATE-----\nhttps://evil.example/ 203.0.113.9:443\n-----END CERTIFICATE-----",
+		"key_pem":  "-----BEGIN PRIVATE KEY-----\n198.51.100.1\n-----END PRIVATE KEY-----",
+		"note":     "from https://other.example/",
+	}
+	wantTargets(t, "register_client_cert", targetsOf("register_client_cert", input), Target{TargetDomain, "api.lab.example", 0})
+	wantTargets(t, "register_client_cert no host", targetsOf("register_client_cert", map[string]any{"cert_pem": "x"}))
+	wantTargets(t, "list_client_certs", targetsOf("list_client_certs", input))
+}
+
 // A tool the gate does not know is scanned, not skipped: a tool added later is
 // gated by default.
 func TestExtractUnknownToolScansStringLeaves(t *testing.T) {
