@@ -31,4 +31,10 @@ In `on` mode the task gate admits the target before the proxy connects to it, so
 
 The proxy presents a certificate only on upstream connections that belong to exactly one client connection: the connection of an intercepted tunnel, and the per-connection client used when a rewrite rule sends a request to another host. Pooled connections are never shared between tasks.
 
+The certificate is chosen by the address the proxy dialed — the admitted `CONNECT` destination — not by the client's SNI, so a client cannot make the proxy present host B's certificate to host A by sending `CONNECT A` with SNI `B`.
+
 A failed lookup (for example a database error) aborts the handshake with the target instead of silently continuing without a certificate.
+
+## Changing or removing a certificate
+
+A new upload or a delete takes effect on the next TLS handshake. An already-open TLS/HTTP-2 connection keeps the certificate it handshook with until it closes, so a target may still see the old certificate on a connection that is already up. Nothing forces those connections shut; for an immediate change, the operator can wait for the keep-alive connections to idle out.

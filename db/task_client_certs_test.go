@@ -42,20 +42,52 @@ func clientCertPEM(t *testing.T, cn string, nb, na time.Time) (string, string) {
 
 func TestNormalizeClientCertHost(t *testing.T) {
 	ok := map[string]string{
-		"API.Example.com":   "api.example.com",
-		" api.example.com.": "api.example.com",
-		"10.0.0.1":          "10.0.0.1",
-		"[2001:db8::1]":     "2001:db8::1",
+		"API.Example.com":       "api.example.com",
+		" api.example.com.":     "api.example.com",
+		"10.0.0.1":              "10.0.0.1",
+		"[2001:db8::1]":         "2001:db8::1",
+		"bücher.example":        "xn--bcher-kva.example", // unicode → punycode
+		"XN--BCHER-KVA.example": "xn--bcher-kva.example",
 	}
 	for in, want := range ok {
 		if got, err := NormalizeClientCertHost(in); err != nil || got != want {
 			t.Errorf("%q: got %q, %v; want %q", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"", "*.example.com", "api.example.com:443", "https://api.example.com", "a/b", "u@h"} {
+	for _, in := range []string{
+		"", "*.example.com", "api.example.com:443", "https://api.example.com", "a/b", "u@h",
+		"a..b.example",  // empty label
+		"a.example\x00", // control character
+		"-bad.example",  // leading hyphen label
+		"..",            // nothing but dots
+	} {
 		if _, err := NormalizeClientCertHost(in); !errors.Is(err, ErrTaskClientCertInvalid) {
 			t.Errorf("%q: want invalid, got %v", in, err)
 		}
+	}
+}
+
+// The certificate field must hold only CERTIFICATE blocks, so a combined PEM
+// bundle (certificate + private key) can never carry the key into the
+// unencrypted cert_pem column: it is refused, with a message telling the user
+// to split the fields. A fullchain of several CERTIFICATE blocks is kept.
+func TestParseClientCertRejectsKeyInCertField(t *testing.T) {
+	now := time.Now()
+	cert, key := clientCertPEM(t, "bundle", now.Add(-time.Hour), now.Add(time.Hour))
+	if _, err := parseClientCert(TaskClientCertInput{Host: "h.example", CertPEM: cert + key, KeyPEM: key}, now); !errors.Is(err, ErrTaskClientCertInvalid) || !strings.Contains(err.Error(), "CERTIFICATE") {
+		t.Fatalf("a cert field carrying a private key: want invalid, got %v", err)
+	}
+	if _, err := parseClientCert(TaskClientCertInput{Host: "h.example", CertPEM: key, KeyPEM: key}, now); !errors.Is(err, ErrTaskClientCertInvalid) {
+		t.Fatalf("a cert field with only a key: want invalid, got %v", err)
+	}
+	// A two-certificate chain keeps both blocks.
+	cert2, _ := clientCertPEM(t, "chain-intermediate", now.Add(-time.Hour), now.Add(time.Hour))
+	p, err := parseClientCert(TaskClientCertInput{Host: "h.example", CertPEM: cert + cert2, KeyPEM: key}, now)
+	if err != nil {
+		t.Fatalf("a certificate chain should parse: %v", err)
+	}
+	if strings.Count(p.certPEM, "BEGIN CERTIFICATE") != 2 {
+		t.Fatalf("the chain lost a certificate block:\n%s", p.certPEM)
 	}
 }
 

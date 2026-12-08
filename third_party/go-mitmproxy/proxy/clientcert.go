@@ -87,12 +87,3 @@ func normalizeCertHost(h string) string {
 	h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
 	return strings.ToLower(strings.TrimSuffix(h, "."))
 }
-
-// serverNameOf is the target host of an intercepted tunnel: the client's SNI,
-// else the host of the server connection's address.
-func serverNameOf(sni, addr string) string {
-	if sni != "" {
-		return sni
-	}
-	return addr
-}

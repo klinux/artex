@@ -274,8 +274,12 @@ func (a *attacker) serverTlsHandshake(ctx context.Context, connCtx *ConnContext)
 		ServerName:         clientHello.ServerName,
 		NextProtos:         clientHello.SupportedProtos,
 		// CurvePreferences:   clientHello.SupportedCurves, // todo: 如果打开会出错
-		CipherSuites:         clientHello.CipherSuites,
-		GetClientCertificate: proxy.getClientCertificate(connCtx, serverNameOf(clientHello.ServerName, serverConn.Address)),
+		CipherSuites: clientHello.CipherSuites,
+		// The client certificate is chosen by the address we actually dialed
+		// (the admitted CONNECT destination), never by the client-controlled
+		// SNI: a client must not make us present host B's certificate to host A
+		// by sending CONNECT A with SNI B.
+		GetClientCertificate: proxy.getClientCertificate(connCtx, serverConn.Address),
 	}
 	if len(clientHello.SupportedVersions) > 0 {
 		minVersion := clientHello.SupportedVersions[0]

@@ -11,7 +11,39 @@ import (
 	"net"
 	"strings"
 	"time"
+
+	"golang.org/x/net/idna"
 )
+
+// certificateBlocksOnly returns the PEM with only its CERTIFICATE blocks, in
+// order. It errors when a block is not a certificate (a private key above all,
+// so a combined bundle never carries the key into the stored cert_pem) or when
+// no certificate is left.
+func certificateBlocksOnly(certPEM string) (string, error) {
+	var out []byte
+	rest := []byte(certPEM)
+	for {
+		var b *pem.Block
+		b, rest = pem.Decode(rest)
+		if b == nil {
+			break
+		}
+		if b.Type != "CERTIFICATE" {
+			return "", clientCertErr("the certificate field must contain only CERTIFICATE blocks, found %q; put the private key in the key field", b.Type)
+		}
+		out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: b.Bytes})...)
+	}
+	if len(out) == 0 {
+		return "", clientCertErr("no PEM CERTIFICATE block in the certificate")
+	}
+	return string(out), nil
+}
+
+// clientCertHostIDNA validates and maps a domain name to its ASCII (punycode)
+// form the way a resolver would, so a stored host is exactly what the proxy
+// later looks up. It rejects empty labels, bad characters and names that do
+// not encode.
+var clientCertHostIDNA = idna.New(idna.MapForLookup(), idna.BidiRule(), idna.ValidateLabels(true))
 
 // TaskClientCert is a client certificate a task presents to a target that asks
 // for one (mutual TLS, traffic/clientcert.go). The private key is encrypted at
@@ -57,20 +89,40 @@ func clientCertErr(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrTaskClientCertInvalid, fmt.Sprintf(format, a...))
 }
 
-// NormalizeClientCertHost validates a target host: one exact name or IP
-// literal, lower case, without a port, scheme, path or wildcard.
+// NormalizeClientCertHost validates a target host and returns its canonical
+// form: an IP literal, or a domain name as its ASCII (punycode) labels, the
+// same form the proxy looks up at handshake time. It rejects a port, scheme,
+// path, wildcard, control character, empty label or name that does not encode,
+// so the gate never admits a host the proxy could never match.
 func NormalizeClientCertHost(h string) (string, error) {
-	h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+	h = strings.TrimSuffix(strings.TrimSpace(h), ".")
 	if h == "" {
 		return "", clientCertErr("the host is required")
 	}
 	if ip := net.ParseIP(strings.Trim(h, "[]")); ip != nil {
 		return ip.String(), nil
 	}
-	if strings.ContainsAny(h, "*/:@ \t") || len(h) > 253 {
+	for _, r := range h {
+		if r < 0x20 || r == 0x7f {
+			return "", clientCertErr("the host has a control character")
+		}
+	}
+	if strings.ContainsAny(h, "*/:@ \t") {
 		return "", clientCertErr("the host must be one exact name or IP address, without a wildcard, port, scheme or path: %q", h)
 	}
-	return h, nil
+	ascii, err := clientCertHostIDNA.ToASCII(h)
+	if err != nil {
+		return "", clientCertErr("not a valid host name %q: %v", h, err)
+	}
+	if len(ascii) > 253 {
+		return "", clientCertErr("the host name is too long")
+	}
+	for _, label := range strings.Split(ascii, ".") {
+		if label == "" {
+			return "", clientCertErr("the host has an empty label: %q", h)
+		}
+	}
+	return strings.ToLower(ascii), nil
 }
 
 // parsedClientCert is a validated input.
@@ -105,6 +157,14 @@ func parseClientCert(in TaskClientCertInput, now time.Time) (parsedClientCert, e
 	leaf := pair.Leaf
 	if leaf == nil {
 		return parsedClientCert{}, clientCertErr("the certificate has no leaf")
+	}
+	// Keep only the CERTIFICATE blocks for storage. tls.X509KeyPair accepts a
+	// combined bundle whose cert_pem also carries the PRIVATE KEY block; storing
+	// cert_pem verbatim would then write the key to the unencrypted column. Any
+	// non-certificate block (a key above all) is dropped here.
+	certPEM, err = certificateBlocksOnly(certPEM)
+	if err != nil {
+		return parsedClientCert{}, err
 	}
 	if now.Before(leaf.NotBefore) {
 		return parsedClientCert{}, clientCertErr("the certificate is not valid before %s", leaf.NotBefore.UTC().Format(time.RFC3339))

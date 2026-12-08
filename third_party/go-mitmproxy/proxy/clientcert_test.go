@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -133,6 +135,78 @@ func TestClientCertificate(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("hook never asked for %v (asked %v)", want, asked)
+	}
+}
+
+// CONNECT A with SNI B must not make the proxy present B's certificate to A:
+// the certificate is chosen by the dialed destination, not the client SNI.
+func TestClientCertificateSNISpoof(t *testing.T) {
+	good, goodLeaf := newClientCert(t, "spoof-client")
+
+	// The upstream only requests (does not require) a client certificate and
+	// reports how many it received, so the handshake succeeds either way.
+	reqPool := x509.NewCertPool()
+	reqPool.AddCert(goodLeaf)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, strconv.Itoa(len(r.TLS.PeerCertificates)))
+	}))
+	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert, ClientCAs: reqPool}
+	srv.StartTLS()
+	defer srv.Close()
+	target := srv.Listener.Addr().String()
+
+	p, err := NewProxy(&Options{Addr: "127.0.0.1:0", SslInsecure: true})
+	handleError(t, err)
+	var mu sync.Mutex
+	var asked []string
+	p.SetClientCertificate(func(_ *ConnContext, host string) (*tls.Certificate, error) {
+		mu.Lock()
+		asked = append(asked, host)
+		mu.Unlock()
+		if host == "mtls.test" { // the spoofed SNI
+			return &good, nil
+		}
+		return nil, nil
+	})
+	pln, err := net.Listen("tcp", "127.0.0.1:0")
+	handleError(t, err)
+	p.entry.server.Addr = pln.Addr().String()
+	go func() { _ = p.entry.server.Serve(&wrapListener{Listener: pln, proxy: p}) }()
+	go func() { _ = p.attacker.start() }()
+	defer p.Close()
+
+	// CONNECT to the real target, but offer SNI mtls.test on the inner TLS.
+	raw, err := net.Dial("tcp", pln.Addr().String())
+	handleError(t, err)
+	defer raw.Close()
+	if _, err := io.WriteString(raw, "CONNECT "+target+" HTTP/1.1\r\nHost: "+target+"\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br := make([]byte, 4096)
+	if _, err := raw.Read(br); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(br), " 200 ") {
+		t.Fatalf("CONNECT not accepted: %q", br)
+	}
+	tconn := tls.Client(raw, &tls.Config{ServerName: "mtls.test", InsecureSkipVerify: true})
+	if err := tconn.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(tconn, "GET / HTTP/1.1\r\nHost: mtls.test\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := io.ReadAll(tconn)
+	handleError(t, err)
+	if !strings.HasSuffix(strings.TrimSpace(string(resp)), "0") {
+		t.Fatalf("a certificate was presented on a spoofed SNI; upstream saw a peer certificate: %q", resp)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, h := range asked {
+		if h == "mtls.test" {
+			t.Fatalf("the hook was asked by the client SNI, not the dialed host: %v", asked)
+		}
 	}
 }
 
