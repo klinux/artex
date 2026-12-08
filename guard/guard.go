@@ -82,6 +82,12 @@ func (g *Guard) setGate(ic *intercept.Interceptor) {
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	// Blank secret arguments (e.g. register_client_cert's key_pem) before the
+	// input reaches any persisted record: the gate's target requests, decided
+	// and pending interception rows, the audit ring and the stateful guard all
+	// read ev.Input below. The tool handler runs from agentcore with the
+	// original input, not from here, so redaction never changes what runs.
+	ev.Input = intercept.RedactToolInput(ev.ToolName, ev.Input)
 	intercept.TouchStatefulHeartbeat(ctx)
 	cmd := toolAuditCommand(ev)
 	res := g.applyIntercept(ctx, ev, cmd)

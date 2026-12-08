@@ -115,8 +115,12 @@ func TestClientCertToolsRegistered(t *testing.T) {
 				agents = append(agents, sd.Agents...)
 			}
 		}
-		if !slices.Contains(agents, "worker") || !slices.Contains(agents, "pentest") {
-			t.Errorf("%s seeded for %v, want worker and pentest", n, agents)
+		// worker only: a pentest conversation has no task, so the tools would refuse.
+		if !slices.Contains(agents, "worker") {
+			t.Errorf("%s seeded for %v, want worker", n, agents)
+		}
+		if slices.Contains(agents, "pentest") {
+			t.Errorf("%s seeded for pentest, which has no task", n)
 		}
 	}
 	// Without a task store the tools refuse instead of panicking.

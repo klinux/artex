@@ -64,7 +64,11 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 		// pentest (solo pentest agent) binds by default: list assets / insert assets /
 		// report finding / list findings / list companies.
 		// New databases are seeded from here; old databases are migrated by seedPentestDefaultBindings.
-		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.saveTaskCredential(), ts.listTaskCredentials(), ts.registerClientCert(), ts.listClientCerts()},
+		// The client-certificate tools are NOT bound to pentest: a pentest
+		// conversation has no task, so register/list_client_certs would always
+		// refuse. They are bound to worker only (WorkerTools, seeded by
+		// seedClientCertBindings). Give them to pentest once it has a task.
+		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.listFindings(), ts.listCompanies(), ts.saveTaskCredential(), ts.listTaskCredentials()},
 	}
 }
 

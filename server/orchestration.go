@@ -1115,14 +1115,15 @@ func (s *Server) seedTaskCredentialBindings() {
 
 // seedClientCertBindings binds the client certificate tools onto worker and
 // pentest ONCE (guarded by a settings flag), for databases seeded before
-// them; fresh databases get them from WorkerTools()/the pentest catalog seed.
+// them; fresh databases get them from WorkerTools().
 // A user who deliberately unbinds them is not overridden.
 func (s *Server) seedClientCertBindings() {
 	const flag = "client_cert_bindings_v1"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	for _, agentKey := range []string{"worker", "pentest"} {
+	// worker only: a pentest conversation has no task, so the tools would refuse.
+	for _, agentKey := range []string{"worker"} {
 		if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{"register_client_cert", "list_client_certs"}); err != nil {
 			log.Printf("[%s] client-cert default binding failed: %v", agentKey, err)
 			return // flag not set; retried on next startup
