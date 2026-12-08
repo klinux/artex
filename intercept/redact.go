@@ -1,8 +1,8 @@
 package intercept
 
 import (
-	"bytes"
 	"encoding/json"
+	"strings"
 
 	"github.com/Autumn-27/norma/llm"
 )
@@ -36,13 +36,23 @@ func IsSensitiveTool(toolName string) bool {
 	return ok
 }
 
-// MentionsSensitiveTool reports whether b names a sensitive tool. It is used to
-// decide whether a raw provider body (whose format is not ours to edit safely)
-// must be replaced with a redaction marker rather than stored verbatim.
-func MentionsSensitiveTool(b []byte) bool {
-	for name := range sensitiveToolFields {
-		if bytes.Contains(b, []byte(name)) {
-			return true
+// effectiveToolName unwraps an ExecuteExtraTool block to the inner tool it runs,
+// so a sensitive tool invoked through the wrapper is recognised.
+func effectiveToolName(name string, input []byte) string {
+	inner, _, _ := UnwrapExtraTool(name, input)
+	return inner
+}
+
+// MessagesHaveSensitiveToolUse reports whether any message carries a tool_use
+// block that invokes a sensitive tool (directly or through ExecuteExtraTool).
+// It inspects the message structure, not raw text, so a tool schema that merely
+// names the tool does not count.
+func MessagesHaveSensitiveToolUse(msgs []llm.Message) bool {
+	for _, m := range msgs {
+		for _, b := range m.Content {
+			if b.Type == llm.BlockToolUse && IsSensitiveTool(effectiveToolName(b.Name, b.Input)) {
+				return true
+			}
 		}
 	}
 	return false
@@ -66,29 +76,47 @@ func RedactToolInput(toolName string, input []byte) []byte {
 	if !wrapped {
 		return red
 	}
+	// Rebuild the wrapper with a canonical, redacted params and a canonical
+	// tool_name, dropping any case-variant alias (e.g. a second "PARAMS"
+	// carrying the original secret that encoding/json would still read).
 	var wrapper map[string]json.RawMessage
 	if json.Unmarshal(input, &wrapper) != nil {
 		return red
 	}
-	wrapper["params"] = red
-	out, err := json.Marshal(wrapper)
+	clean := make(map[string]json.RawMessage, len(wrapper))
+	for k, v := range wrapper {
+		if strings.EqualFold(k, "params") || strings.EqualFold(k, "tool_name") {
+			continue
+		}
+		clean[k] = v
+	}
+	tn, _ := json.Marshal(name)
+	clean["tool_name"] = tn
+	clean["params"] = red
+	out, err := json.Marshal(clean)
 	if err != nil {
 		return red
 	}
 	return out
 }
 
-// redactObjectFields blanks the named fields of a JSON object. ok is false when
-// params is not a JSON object (the caller then fails closed).
+// redactObjectFields blanks the named fields of a JSON object, matching field
+// names case-insensitively (encoding/json binds struct fields that way, so the
+// handler would read KEY_PEM as key_pem) and covering every case variant and
+// duplicate. ok is false when params is not a JSON object (the caller then
+// fails closed).
 func redactObjectFields(params []byte, fields []string) ([]byte, bool) {
 	var m map[string]json.RawMessage
 	if json.Unmarshal(params, &m) != nil {
 		return nil, false
 	}
 	placeholder, _ := json.Marshal(redactedPlaceholder)
-	for _, f := range fields {
-		if _, ok := m[f]; ok {
-			m[f] = placeholder
+	for k := range m {
+		for _, f := range fields {
+			if strings.EqualFold(k, f) {
+				m[k] = placeholder
+				break
+			}
 		}
 	}
 	out, err := json.Marshal(m)
@@ -103,9 +131,12 @@ func redactObjectFields(params []byte, fields []string) ([]byte, bool) {
 // redactor the transcript store and llm_records serialization apply before
 // writing a message to disk.
 func RedactLLMMessage(m llm.Message) llm.Message {
+	sensitive := func(b llm.ContentBlock) bool {
+		return b.Type == llm.BlockToolUse && IsSensitiveTool(effectiveToolName(b.Name, b.Input))
+	}
 	has := false
 	for _, b := range m.Content {
-		if b.Type == llm.BlockToolUse && IsSensitiveTool(b.Name) {
+		if sensitive(b) {
 			has = true
 			break
 		}
@@ -116,7 +147,7 @@ func RedactLLMMessage(m llm.Message) llm.Message {
 	content := make([]llm.ContentBlock, len(m.Content))
 	copy(content, m.Content)
 	for i, b := range content {
-		if b.Type == llm.BlockToolUse && IsSensitiveTool(b.Name) {
+		if sensitive(b) {
 			content[i].Input = RedactToolInput(b.Name, b.Input)
 		}
 	}

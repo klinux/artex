@@ -29,18 +29,20 @@ func TestSerializeRequestRedactsClientCertKey(t *testing.T) {
 	}
 }
 
-// A raw provider body carrying a sensitive tool call is replaced with a marker;
-// an ordinary body is stored unchanged.
+// redactRawBody replaces a body wholesale only when the caller marks the call
+// sensitive; an ordinary body (including one that merely lists the tool in a
+// schema) is kept.
 func TestRedactRawBody(t *testing.T) {
 	raw := `{"content":[{"type":"tool_use","name":"register_client_cert","input":{"key_pem":"RAW-SECRET"}}]}`
-	if got := redactRawBody(raw); got != redactRawBodyMarker {
+	if got := redactRawBody(raw, true); got != redactRawBodyMarker {
 		t.Fatalf("sensitive raw body not redacted: %q", got)
 	}
-	plain := `{"content":[{"type":"text","text":"hello"}]}`
-	if got := redactRawBody(plain); got != plain {
-		t.Fatalf("ordinary raw body changed: %q", got)
+	// Same body, but the caller determined (structurally) that the call does not
+	// actually invoke the tool — e.g. the name only appears in a tool schema.
+	if got := redactRawBody(raw, false); got != raw {
+		t.Fatalf("raw body redacted on a false positive: %q", got)
 	}
-	if got := redactRawBody(""); got != "" {
+	if got := redactRawBody("", true); got != "" {
 		t.Fatalf("empty body changed: %q", got)
 	}
 }

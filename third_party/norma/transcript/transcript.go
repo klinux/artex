@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
@@ -56,14 +57,24 @@ type Store struct {
 // NewStore returns a Store rooted at dir (created lazily on first write).
 func NewStore(dir string) *Store { return &Store{dir: dir} }
 
-// messageRedactor, when set, rewrites every message the host wants sanitized
-// before it is written to a transcript (e.g. to blank a secret tool argument).
-// The host installs it with SetRedactor; it must return a copy and leave the
-// argument unchanged. Package-level so one call covers every Store and Writer.
-var messageRedactor func(llm.Message) llm.Message
+// MessageRedactor rewrites a message before it is written to a transcript (e.g.
+// to blank a secret tool argument). It must return a copy and leave its
+// argument unchanged.
+type MessageRedactor func(llm.Message) llm.Message
+
+// messageRedactor, when set, is applied to every recorded message. It is read
+// on every RecordMessage and may be installed concurrently, so it is held
+// atomically. Package-level so one call covers every Store and Writer.
+var messageRedactor atomic.Pointer[MessageRedactor]
 
 // SetRedactor installs the transcript message redactor. nil disables it.
-func SetRedactor(fn func(llm.Message) llm.Message) { messageRedactor = fn }
+func SetRedactor(fn MessageRedactor) {
+	if fn == nil {
+		messageRedactor.Store(nil)
+		return
+	}
+	messageRedactor.Store(&fn)
+}
 
 // MainPath is the JSONL file for a top-level session.
 func (s *Store) MainPath(sessionID string) string {
@@ -227,8 +238,8 @@ func (w *Writer) write(r Record) {
 // RecordMessage persists a conversation message. usage is attributed to this
 // turn (zero for non-assistant messages).
 func (w *Writer) RecordMessage(m llm.Message, usage llm.Usage) {
-	if messageRedactor != nil {
-		m = messageRedactor(m)
+	if p := messageRedactor.Load(); p != nil {
+		m = (*p)(m)
 	}
 	rec := Record{Type: "message", Message: &m}
 	if usage != (llm.Usage{}) {

@@ -63,12 +63,51 @@ func TestRedactToolInputFailsClosed(t *testing.T) {
 	}
 }
 
-func TestMentionsSensitiveTool(t *testing.T) {
-	if !MentionsSensitiveTool([]byte(`{"name":"register_client_cert","input":{}}`)) {
-		t.Fatal("sensitive tool not detected")
+// A case-variant or duplicate field name is still blanked (encoding/json binds
+// struct fields case-insensitively, so the handler would read KEY_PEM).
+func TestRedactToolInputCaseAndDuplicates(t *testing.T) {
+	in := []byte(`{"host":"h","KEY_PEM":"UP-SECRET","key_pem":"LOW-SECRET"}`)
+	out := string(RedactToolInput("register_client_cert", in))
+	if strings.Contains(out, "SECRET") {
+		t.Fatalf("case-variant/duplicate key not redacted: %s", out)
 	}
-	if MentionsSensitiveTool([]byte(`{"name":"Bash"}`)) {
-		t.Fatal("false positive")
+}
+
+// A sensitive tool invoked through the ExecuteExtraTool wrapper is redacted, and
+// no case-variant params alias survives carrying the secret.
+func TestRedactToolInputWrapperAliases(t *testing.T) {
+	in := []byte(`{"tool_name":"register_client_cert","params":{"host":"h","key_pem":"P-SECRET"},"PARAMS":{"key_pem":"ALIAS-SECRET"}}`)
+	out := string(RedactToolInput(executeExtraTool, in))
+	if strings.Contains(out, "SECRET") {
+		t.Fatalf("wrapper alias leaked the key: %s", out)
+	}
+	name, params, ok := UnwrapExtraTool(executeExtraTool, []byte(out))
+	if !ok || name != "register_client_cert" || strings.Contains(string(params), "SECRET") {
+		t.Fatalf("unwrapped redacted call still leaks: %s", out)
+	}
+}
+
+func TestMessagesHaveSensitiveToolUse(t *testing.T) {
+	// A real tool_use of a sensitive tool is detected.
+	msgs := []llm.Message{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+		{Type: llm.BlockToolUse, Name: "register_client_cert", Input: []byte(`{"host":"h"}`)},
+	}}}
+	if !MessagesHaveSensitiveToolUse(msgs) {
+		t.Fatal("sensitive tool_use not detected")
+	}
+	// A message that only mentions the tool name as text (as a schema would) is not.
+	textOnly := []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{
+		{Type: llm.BlockText, Text: "tools available: register_client_cert, Bash"},
+	}}}
+	if MessagesHaveSensitiveToolUse(textOnly) {
+		t.Fatal("false positive on a tool name in text")
+	}
+	// Through the wrapper.
+	wrapped := []llm.Message{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+		{Type: llm.BlockToolUse, Name: "ExecuteExtraTool", Input: []byte(`{"tool_name":"register_client_cert","params":{"key_pem":"x"}}`)},
+	}}}
+	if !MessagesHaveSensitiveToolUse(wrapped) {
+		t.Fatal("wrapped sensitive tool_use not detected")
 	}
 }
 

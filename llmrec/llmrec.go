@@ -192,12 +192,13 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 
 	return func(yield func(llm.StreamEvent, error) bool) {
 		var (
-			textBuf     strings.Builder
-			thinkingBuf strings.Builder
-			usage       llm.Usage
-			stopReason  string
-			streamErr   error
-			complete    bool // message_stop was seen
+			textBuf       strings.Builder
+			thinkingBuf   strings.Builder
+			usage         llm.Usage
+			stopReason    string
+			streamErr     error
+			complete      bool // message_stop was seen
+			respSensitive bool // a sensitive tool call appeared in the response
 		)
 
 		finished := false
@@ -218,7 +219,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			}
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
-				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
+				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err, respSensitive)
 			}
 		}
 		defer func() { finish(ctx.Err()) }()
@@ -256,6 +257,10 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				usage.MergeEcho(ev.Usage)
 			case llm.SEMessageStop:
 				complete = true
+			case llm.SEToolUseStart:
+				if intercept.IsSensitiveTool(ev.ToolName) {
+					respSensitive = true
+				}
 			}
 			if !yield(ev, err) {
 				// The consumer stopped early. Decide the status here from what
@@ -320,7 +325,8 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 		r.recordContext(taskID, worker, ctxMetrics, usage, status)
 	}
 	if recordBodies {
-		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
+		respSensitive := intercept.MessagesHaveSensitiveToolUse([]llm.Message{msg})
+		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err, respSensitive)
 	}
 	return msg, stopReason, usage, err
 }
@@ -371,7 +377,7 @@ func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, 
 // record persists one LLM call to PostgreSQL before the provider stream returns.
 // Keeping the write inside the owning task operation means task deletion can
 // drain calls and then remove records without a late async insert recreating one.
-func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
+func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error, respSensitive bool) {
 	latency := int(time.Since(start).Milliseconds())
 	status := "ok"
 	errMsg := ""
@@ -420,11 +426,15 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 		// Raw wire bodies; empty when the transport did not fill the Capture
 		// (e.g. a provider dialing through a client without the capture hook, or
 		// a call that failed before any HTTP request went out). These are the
-		// provider's own JSON, not ours to edit safely, so when either carries a
-		// sensitive tool call it is replaced wholesale with a marker rather than
-		// stored with the secret in clear.
-		RawRequest:  redactRawBody(capt.RawRequest()),
-		RawResponse: redactRawBody(capt.RawResponse()),
+		// provider's own JSON, not ours to edit safely, so when the call actually
+		// carries a sensitive tool invocation the body is replaced wholesale with
+		// a marker. The request carries it when the message history holds such a
+		// tool_use; the response when the model emitted one (reqSensitive /
+		// respSensitive). Detection is structural, not a substring match: the raw
+		// request also lists every tool's schema, so the tool name appears in it
+		// on almost every call even when the tool is not invoked.
+		RawRequest:  redactRawBody(capt.RawRequest(), intercept.MessagesHaveSensitiveToolUse(req.Messages)),
+		RawResponse: redactRawBody(capt.RawResponse(), respSensitive),
 	}
 
 	if err := r.pg.InsertLLMRecord(rec); err != nil {
@@ -436,10 +446,10 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 // tool call, since the provider's JSON is not ours to edit field by field.
 const redactRawBodyMarker = "[redacted: contains sensitive tool arguments]"
 
-// redactRawBody returns s unchanged unless it names a sensitive tool, in which
-// case it returns the marker.
-func redactRawBody(s string) string {
-	if s != "" && intercept.MentionsSensitiveTool([]byte(s)) {
+// redactRawBody returns the marker when sensitive is set and s is non-empty,
+// otherwise s unchanged. The caller decides sensitivity structurally.
+func redactRawBody(s string, sensitive bool) string {
+	if sensitive && s != "" {
 		return redactRawBodyMarker
 	}
 	return s
