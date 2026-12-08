@@ -36,13 +36,6 @@ func IsSensitiveTool(toolName string) bool {
 	return ok
 }
 
-// effectiveToolName unwraps an ExecuteExtraTool block to the inner tool it runs,
-// so a sensitive tool invoked through the wrapper is recognised.
-func effectiveToolName(name string, input []byte) string {
-	inner, _, _ := UnwrapExtraTool(name, input)
-	return inner
-}
-
 // MessagesHaveSensitiveToolUse reports whether any message carries a tool_use
 // block that invokes a sensitive tool (directly or through ExecuteExtraTool).
 // It inspects the message structure, not raw text, so a tool schema that merely
@@ -77,6 +70,11 @@ func toolUseBlockSensitive(b llm.ContentBlock) bool {
 // unchanged. The ExecuteExtraTool wrapper is unwrapped, redacted and rewrapped.
 func RedactToolInput(toolName string, input []byte) []byte {
 	name, params, wrapped := UnwrapExtraTool(toolName, input)
+	if toolName == executeExtraTool && !wrapped {
+		// A wrapper whose inner call cannot be determined (no tool_name,
+		// recursive, or invalid JSON) might run a sensitive tool: fail closed.
+		return fullyRedactedInput
+	}
 	fields := sensitiveToolFields[name]
 	if len(fields) == 0 {
 		return input
@@ -143,12 +141,9 @@ func redactObjectFields(params []byte, fields []string) ([]byte, bool) {
 // redactor the transcript store and llm_records serialization apply before
 // writing a message to disk.
 func RedactLLMMessage(m llm.Message) llm.Message {
-	sensitive := func(b llm.ContentBlock) bool {
-		return b.Type == llm.BlockToolUse && IsSensitiveTool(effectiveToolName(b.Name, b.Input))
-	}
 	has := false
 	for _, b := range m.Content {
-		if sensitive(b) {
+		if toolUseBlockSensitive(b) {
 			has = true
 			break
 		}
@@ -159,7 +154,7 @@ func RedactLLMMessage(m llm.Message) llm.Message {
 	content := make([]llm.ContentBlock, len(m.Content))
 	copy(content, m.Content)
 	for i, b := range content {
-		if sensitive(b) {
+		if toolUseBlockSensitive(b) {
 			content[i].Input = RedactToolInput(b.Name, b.Input)
 		}
 	}

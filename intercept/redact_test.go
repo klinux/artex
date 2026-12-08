@@ -87,6 +87,35 @@ func TestRedactToolInputWrapperAliases(t *testing.T) {
 	}
 }
 
+// A malformed ExecuteExtraTool wrapper (no tool_name, recursive, or invalid
+// JSON) fails closed everywhere: RedactToolInput and RedactLLMMessage drop the
+// secret, matching MessagesHaveSensitiveToolUse's suppression.
+func TestRedactFailsClosedOnMalformedWrapper(t *testing.T) {
+	cases := map[string]string{
+		"no tool_name": `{"params":{"key_pem":"SECRET"}}`,
+		"recursive":    `{"tool_name":"ExecuteExtraTool","params":{"key_pem":"SECRET"}}`,
+		"invalid json": `{"tool_name":"register_client_cert","params":{"key_pem":"SEC`,
+	}
+	for name, in := range cases {
+		// RedactToolInput
+		if out := RedactToolInput(executeExtraTool, []byte(in)); strings.Contains(string(out), "SECRET") {
+			t.Errorf("%s: RedactToolInput leaked: %s", name, out)
+		}
+		// RedactLLMMessage
+		msg := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			{Type: llm.BlockToolUse, Name: executeExtraTool, Input: []byte(in)},
+		}}
+		red := RedactLLMMessage(msg)
+		if strings.Contains(string(red.Content[0].Input), "SECRET") {
+			t.Errorf("%s: RedactLLMMessage leaked: %s", name, red.Content[0].Input)
+		}
+		// consistency: all three agree it is sensitive
+		if !MessagesHaveSensitiveToolUse([]llm.Message{msg}) {
+			t.Errorf("%s: MessagesHaveSensitiveToolUse should be true", name)
+		}
+	}
+}
+
 func TestMessagesHaveSensitiveToolUse(t *testing.T) {
 	// A real tool_use of a sensitive tool is detected.
 	msgs := []llm.Message{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
