@@ -56,6 +56,15 @@ type Store struct {
 // NewStore returns a Store rooted at dir (created lazily on first write).
 func NewStore(dir string) *Store { return &Store{dir: dir} }
 
+// messageRedactor, when set, rewrites every message the host wants sanitized
+// before it is written to a transcript (e.g. to blank a secret tool argument).
+// The host installs it with SetRedactor; it must return a copy and leave the
+// argument unchanged. Package-level so one call covers every Store and Writer.
+var messageRedactor func(llm.Message) llm.Message
+
+// SetRedactor installs the transcript message redactor. nil disables it.
+func SetRedactor(fn func(llm.Message) llm.Message) { messageRedactor = fn }
+
 // MainPath is the JSONL file for a top-level session.
 func (s *Store) MainPath(sessionID string) string {
 	return filepath.Join(s.dir, sessionID+".jsonl")
@@ -218,6 +227,9 @@ func (w *Writer) write(r Record) {
 // RecordMessage persists a conversation message. usage is attributed to this
 // turn (zero for non-assistant messages).
 func (w *Writer) RecordMessage(m llm.Message, usage llm.Usage) {
+	if messageRedactor != nil {
+		m = messageRedactor(m)
+	}
 	rec := Record{Type: "message", Message: &m}
 	if usage != (llm.Usage{}) {
 		u := usage

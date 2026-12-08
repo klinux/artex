@@ -298,6 +298,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 			s.browser = newSharedBrowser(ctx, bcfg)
 		}
+		// Blank secret tool arguments (e.g. register_client_cert's private key)
+		// in every transcript the harness writes, before they reach disk.
+		transcript.SetRedactor(intercept.RedactLLMMessage)
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.execPrivFor, s.browser) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		domainReg := s.buildDomainReg()
 		wireTools(m.pg, domainReg)   // built-in tools table: filter per agent + override description/schema + inject defaults

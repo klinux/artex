@@ -168,7 +168,7 @@ func parseClientCert(in TaskClientCertInput, now time.Time) (parsedClientCert, e
 	// Keep only the CERTIFICATE blocks for storage. tls.X509KeyPair accepts a
 	// combined bundle whose cert_pem also carries the PRIVATE KEY block; storing
 	// cert_pem verbatim would then write the key to the unencrypted column. Any
-	// non-certificate block (a key above all) is dropped here.
+	// non-certificate block (a key above all) makes it return an error.
 	certPEM, err = certificateBlocksOnly(certPEM)
 	if err != nil {
 		return parsedClientCert{}, err
