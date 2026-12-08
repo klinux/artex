@@ -105,9 +105,12 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			intercept.TouchStatefulHeartbeat(ctx)
 			flush()
 			toolNames[ev.ToolUse.ID] = ev.ToolUse.Name
-			in := string(ev.ToolUse.Input)
+			// Blank secret arguments (e.g. register_client_cert's key_pem) before
+			// the call is written to the activity log or the worker trace.
+			redInput := intercept.RedactToolInput(ev.ToolUse.Name, ev.ToolUse.Input)
+			in := string(redInput)
 			lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
-			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, ev.ToolUse.Input)
+			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, redInput)
 			pollDet.onToolUse(ev.ToolUse.ID, ev.ToolUse.Name, in)
 			gateDet.onToolUse(ev.ToolUse.ID, ev.ToolUse.Name, in)
 			rec(db.Activity{Kind: "tool_use", Tool: ev.ToolUse.Name, ToolUseID: ev.ToolUse.ID,

@@ -15,6 +15,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 	"github.com/klinux/artex/db"
+	"github.com/klinux/artex/intercept"
 )
 
 // errStreamAbandoned marks a stream whose consumer stopped reading before
@@ -191,13 +192,22 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 
 	return func(yield func(llm.StreamEvent, error) bool) {
 		var (
-			textBuf     strings.Builder
-			thinkingBuf strings.Builder
-			usage       llm.Usage
-			stopReason  string
-			streamErr   error
-			complete    bool // message_stop was seen
+			textBuf       strings.Builder
+			thinkingBuf   strings.Builder
+			usage         llm.Usage
+			stopReason    string
+			streamErr     error
+			complete      bool // message_stop was seen
+			respSensitive bool // a sensitive tool call appeared in the response
 		)
+		// Reassemble the response to detect a sensitive tool call structurally,
+		// including one invoked through ExecuteExtraTool whose inner name and
+		// arguments only arrive in later tool_input deltas. Only needed when
+		// bodies are recorded.
+		var acc *llm.Accumulator
+		if recordBodies {
+			acc = llm.NewAccumulator()
+		}
 
 		finished := false
 		finish := func(err error) {
@@ -217,7 +227,10 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			}
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
-				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
+				if acc != nil {
+					respSensitive = intercept.MessagesHaveSensitiveToolUse([]llm.Message{acc.Message()})
+				}
+				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err, respSensitive)
 			}
 		}
 		defer func() { finish(ctx.Err()) }()
@@ -255,6 +268,9 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				usage.MergeEcho(ev.Usage)
 			case llm.SEMessageStop:
 				complete = true
+			}
+			if acc != nil {
+				acc.Add(ev)
 			}
 			if !yield(ev, err) {
 				// The consumer stopped early. Decide the status here from what
@@ -319,7 +335,8 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 		r.recordContext(taskID, worker, ctxMetrics, usage, status)
 	}
 	if recordBodies {
-		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
+		respSensitive := intercept.MessagesHaveSensitiveToolUse([]llm.Message{msg})
+		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err, respSensitive)
 	}
 	return msg, stopReason, usage, err
 }
@@ -370,7 +387,7 @@ func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, 
 // record persists one LLM call to PostgreSQL before the provider stream returns.
 // Keeping the write inside the owning task operation means task deletion can
 // drain calls and then remove records without a late async insert recreating one.
-func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
+func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error, respSensitive bool) {
 	latency := int(time.Since(start).Milliseconds())
 	status := "ok"
 	errMsg := ""
@@ -418,9 +435,16 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 		ResponseBody: string(respBody),
 		// Raw wire bodies; empty when the transport did not fill the Capture
 		// (e.g. a provider dialing through a client without the capture hook, or
-		// a call that failed before any HTTP request went out).
-		RawRequest:  capt.RawRequest(),
-		RawResponse: capt.RawResponse(),
+		// a call that failed before any HTTP request went out). These are the
+		// provider's own JSON, not ours to edit safely, so when the call actually
+		// carries a sensitive tool invocation the body is replaced wholesale with
+		// a marker. The request carries it when the message history holds such a
+		// tool_use; the response when the model emitted one (reqSensitive /
+		// respSensitive). Detection is structural, not a substring match: the raw
+		// request also lists every tool's schema, so the tool name appears in it
+		// on almost every call even when the tool is not invoked.
+		RawRequest:  redactRawBody(capt.RawRequest(), intercept.MessagesHaveSensitiveToolUse(req.Messages)),
+		RawResponse: redactRawBody(capt.RawResponse(), respSensitive),
 	}
 
 	if err := r.pg.InsertLLMRecord(rec); err != nil {
@@ -428,11 +452,31 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 	}
 }
 
+// redactRawBodyMarker replaces a raw provider body that carries a sensitive
+// tool call, since the provider's JSON is not ours to edit field by field.
+const redactRawBodyMarker = "[redacted: contains sensitive tool arguments]"
+
+// redactRawBody returns the marker when sensitive is set and s is non-empty,
+// otherwise s unchanged. The caller decides sensitivity structurally.
+func redactRawBody(s string, sensitive bool) string {
+	if sensitive && s != "" {
+		return redactRawBodyMarker
+	}
+	return s
+}
+
 // serializeRequest builds a JSON representation of the completion request.
 func (r *Recorder) serializeRequest(req llm.CompletionRequest) string {
+	// Blank secret tool arguments (e.g. register_client_cert's key_pem) that the
+	// history carries, so the stored request body never holds the secret. Copies
+	// only; the request actually sent to the provider is unchanged.
+	msgs := make([]llm.Message, len(req.Messages))
+	for i, msg := range req.Messages {
+		msgs[i] = intercept.RedactLLMMessage(msg)
+	}
 	m := map[string]any{
 		"system":     req.System,
-		"messages":   req.Messages,
+		"messages":   msgs,
 		"max_tokens": req.MaxTokens,
 	}
 	// Record the thinking params actually sent on this call. type takes the effective

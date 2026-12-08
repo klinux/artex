@@ -28,7 +28,7 @@ var noTargetTools = toolSet(
 	"set_goals", "set_constraints", "list_goals", "prove_goal", "goal_met",
 	"insert_assets", "add_company_scope", "add_task_scope", "list_assets",
 	"list_untested_assets", "list_companies", "report_finding", "record_fact",
-	"save_task_credential", "list_task_credentials", "ingest_bbot", "ingest_scan_output", "record_coverage",
+	"save_task_credential", "list_task_credentials", "list_client_certs", "ingest_bbot", "ingest_scan_output", "record_coverage",
 	// taxonomy lookup: the input is an id or a keyword, never a connection
 	"knowledge_lookup",
 	// cross-task orchestration, findings and retests (server)
@@ -104,6 +104,12 @@ func extractDeclared(toolName string, input []byte) targetList {
 		out.scan(declaredFields(input).Command)
 	case "shell_send":
 		out.scan(declaredFields(input).Text)
+	case "register_client_cert":
+		// The certificate is for this host: the gate decides it as a target.
+		// The PEM fields are not scanned.
+		if t, ok := NormalizeTarget(declaredFields(input).Host); ok {
+			out.add(t)
+		}
 	default:
 		out.scanStrings(input)
 	}
@@ -115,6 +121,7 @@ type declaredInput struct {
 	URL     string `json:"url"`
 	Command string `json:"command"`
 	Text    string `json:"text"`
+	Host    string `json:"host"` // register_client_cert
 }
 
 // declaredFields decodes the input into a struct, as the tools themselves do:

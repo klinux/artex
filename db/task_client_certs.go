@@ -58,6 +58,7 @@ type TaskClientCert struct {
 	Issuer      string    `json:"issuer"`
 	NotAfter    time.Time `json:"not_after"`
 	Note        string    `json:"note,omitempty"`
+	Source      string    `json:"source"` // "user" (the operator) | "agent"
 	AddedBy     string    `json:"added_by"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
@@ -72,6 +73,9 @@ type TaskClientCertInput struct {
 	KeyPEM  string
 	Note    string
 	AddedBy string
+	// Source is "agent" for the register_client_cert tool; anything else is
+	// the operator ("user"). An agent never replaces the operator's entry.
+	Source string
 }
 
 // Limits of one entry: a client chain is a few KiB.
@@ -83,6 +87,9 @@ const (
 var (
 	ErrTaskClientCertInvalid  = errors.New("invalid client certificate")
 	ErrTaskClientCertNotFound = errors.New("client certificate not found")
+	// ErrTaskClientCertOperatorOwned: an agent tried to replace the entry the
+	// operator registered for the host.
+	ErrTaskClientCertOperatorOwned = errors.New("the operator registered a client certificate for this host; an agent cannot replace it")
 )
 
 func clientCertErr(format string, a ...any) error {
@@ -161,7 +168,7 @@ func parseClientCert(in TaskClientCertInput, now time.Time) (parsedClientCert, e
 	// Keep only the CERTIFICATE blocks for storage. tls.X509KeyPair accepts a
 	// combined bundle whose cert_pem also carries the PRIVATE KEY block; storing
 	// cert_pem verbatim would then write the key to the unencrypted column. Any
-	// non-certificate block (a key above all) is dropped here.
+	// non-certificate block (a key above all) makes it return an error.
 	certPEM, err = certificateBlocksOnly(certPEM)
 	if err != nil {
 		return parsedClientCert{}, err
@@ -181,11 +188,11 @@ func parseClientCert(in TaskClientCertInput, now time.Time) (parsedClientCert, e
 	}, nil
 }
 
-const taskClientCertCols = `id, task_id, host, fingerprint, subject, issuer, not_after, note, added_by, created_at, updated_at`
+const taskClientCertCols = `id, task_id, host, fingerprint, subject, issuer, not_after, note, source, added_by, created_at, updated_at`
 
 func scanTaskClientCert(sc interface{ Scan(...any) error }) (TaskClientCert, error) {
 	var c TaskClientCert
-	err := sc.Scan(&c.ID, &c.TaskID, &c.Host, &c.Fingerprint, &c.Subject, &c.Issuer, &c.NotAfter, &c.Note, &c.AddedBy, &c.CreatedAt, &c.UpdatedAt)
+	err := sc.Scan(&c.ID, &c.TaskID, &c.Host, &c.Fingerprint, &c.Subject, &c.Issuer, &c.NotAfter, &c.Note, &c.Source, &c.AddedBy, &c.CreatedAt, &c.UpdatedAt)
 	return c, err
 }
 
@@ -203,15 +210,26 @@ func (d *DB) UpsertTaskClientCert(taskID int64, in TaskClientCertInput) (TaskCli
 	if err != nil {
 		return TaskClientCert{}, err
 	}
-	return scanTaskClientCert(d.QueryRow(`
-		INSERT INTO task_client_certs (task_id, host, cert_pem, key_pem, fingerprint, subject, issuer, not_after, note, added_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	source := "user"
+	if in.Source == "agent" {
+		source = "agent"
+	}
+	// An operator upload replaces any entry; an agent's only replaces an
+	// agent's (the WHERE leaves an operator row untouched and returns no row).
+	c, err := scanTaskClientCert(d.QueryRow(`
+		INSERT INTO task_client_certs (task_id, host, cert_pem, key_pem, fingerprint, subject, issuer, not_after, note, source, added_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		ON CONFLICT (task_id, host) DO UPDATE
 		SET cert_pem = EXCLUDED.cert_pem, key_pem = EXCLUDED.key_pem, fingerprint = EXCLUDED.fingerprint,
 		    subject = EXCLUDED.subject, issuer = EXCLUDED.issuer, not_after = EXCLUDED.not_after,
-		    note = EXCLUDED.note, added_by = EXCLUDED.added_by, updated_at = now()
+		    note = EXCLUDED.note, source = EXCLUDED.source, added_by = EXCLUDED.added_by, updated_at = now()
+		WHERE EXCLUDED.source = 'user' OR task_client_certs.source = 'agent'
 		RETURNING `+taskClientCertCols,
-		taskID, p.host, p.certPEM, key, p.fingerprint, p.subject, p.issuer, p.notAfter, strings.TrimSpace(in.Note), in.AddedBy))
+		taskID, p.host, p.certPEM, key, p.fingerprint, p.subject, p.issuer, p.notAfter, strings.TrimSpace(in.Note), source, in.AddedBy))
+	if errors.Is(err, sql.ErrNoRows) {
+		return TaskClientCert{}, ErrTaskClientCertOperatorOwned
+	}
+	return c, err
 }
 
 // TaskClientCerts lists a task's certificates by host, without their keys.
@@ -269,4 +287,15 @@ func (d *DB) TaskClientCertFor(taskID int64, host string) (*tls.Certificate, err
 		return nil, fmt.Errorf("stored client certificate of task %d for %s: %w", taskID, h, err)
 	}
 	return &pair, nil
+}
+
+// Thin wrappers on ExplorationStore: the agent tools hold the task's
+// exploration store.
+
+func (s *ExplorationStore) UpsertTaskClientCert(taskID int64, in TaskClientCertInput) (TaskClientCert, error) {
+	return s.db.UpsertTaskClientCert(taskID, in)
+}
+
+func (s *ExplorationStore) TaskClientCerts(taskID int64) ([]TaskClientCert, error) {
+	return s.db.TaskClientCerts(taskID)
 }

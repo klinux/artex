@@ -6,6 +6,10 @@ ARTEX solves this by holding the certificate on the server side. The operator re
 
 ## Registering a certificate
 
+There are two ways to register a certificate: the operator through the API (below), and the agent through a tool during a test.
+
+### By the operator
+
 ```
 POST   /api/tasks/{id}/client-certs        {"host", "cert_pem", "key_pem", "note"}
 GET    /api/tasks/{id}/client-certs
@@ -38,3 +42,11 @@ A failed lookup (for example a database error) aborts the handshake with the tar
 ## Changing or removing a certificate
 
 A new upload or a delete takes effect on the next TLS handshake. An already-open TLS/HTTP-2 connection keeps the certificate it handshook with until it closes, so a target may still see the old certificate on a connection that is already up. Nothing forces those connections shut; for an immediate change, the operator can wait for the keep-alive connections to idle out.
+
+## Registration by an agent
+
+A worker that obtains a client certificate during the test — from an enrolment flow, or a leaked key pair — registers it itself with the `register_client_cert` tool (host, `cert_pem`, `key_pem`, optional note). `list_client_certs` shows the hosts that already have one. Both tools are bound to the `worker` agent by default.
+
+- The host is the tool call's declared target, so the task's target gate decides it like any other new target: a host the task may not reach is blocked or held for approval before anything is stored.
+- The same validation as the operator path applies (pair matches, key unencrypted, certificate valid, only CERTIFICATE blocks in the certificate field). The key is stored encrypted and the tool never returns it; the agents are told not to copy it into findings, facts or notes. The `key_pem` argument is blanked before the call is written to any durable record — the activity log, the worker trace, the interception requests and decisions with their audit, the JSONL transcript, and the `llm_records` request/response bodies (the structured bodies are field-redacted; a raw provider body that carries the call is stored as a marker). Only the in-memory call that runs keeps the key.
+- `source` records who registered an entry (`user` for the operator, `agent` for the tool). An agent's registration never replaces an entry the operator registered for the host; the operator's upload does replace an agent's.

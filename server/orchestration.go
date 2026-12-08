@@ -596,6 +596,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedWorkerReadToolsUnbind()  // list_facts/list_companies/list_worker_traces unbound from worker's defaults (one-time)
 	s.seedWorkerReadbackRebind()   // repairs an old migration's wrong removal: re-binds search_all_worker_traces/get_worker_trace/node_detail back onto worker (one-time)
 	s.seedTaskCredentialBindings() // save/list_task_credential onto worker + pentest (one-time, #3)
+	s.seedClientCertBindings()     // register/list_client_cert(s) onto worker (one-time)
 	s.healListTaskCredentialsSchema()
 	s.seedAutoReportFindingBinding()
 	s.unbindGoalMetDefault()
@@ -1106,6 +1107,25 @@ func (s *Server) seedTaskCredentialBindings() {
 	for _, agentKey := range []string{"worker", "pentest"} {
 		if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{"save_task_credential", "list_task_credentials"}); err != nil {
 			log.Printf("[%s] task-credential default binding failed: %v", agentKey, err)
+			return // flag not set; retried on next startup
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// seedClientCertBindings binds the client certificate tools onto worker and
+// pentest ONCE (guarded by a settings flag), for databases seeded before
+// them; fresh databases get them from WorkerTools().
+// A user who deliberately unbinds them is not overridden.
+func (s *Server) seedClientCertBindings() {
+	const flag = "client_cert_bindings_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	// worker only: a pentest conversation has no task, so the tools would refuse.
+	for _, agentKey := range []string{"worker"} {
+		if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{"register_client_cert", "list_client_certs"}); err != nil {
+			log.Printf("[%s] client-cert default binding failed: %v", agentKey, err)
 			return // flag not set; retried on next startup
 		}
 	}

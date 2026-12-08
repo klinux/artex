@@ -10,9 +10,9 @@ import (
 // ClientCertificateFunc chooses the TLS client certificate the proxy presents
 // to a target server that asks for one (mutual TLS). connCtx is the client
 // connection the upstream connection is opened for and serverName the target
-// host (the SNI, or the host of the request when the client sent no SNI). A
-// nil certificate and a nil error present no certificate; an error aborts the
-// handshake with the target.
+// host the proxy actually dialed (the admitted CONNECT destination), never the
+// client-controlled SNI. A nil certificate and a nil error present no
+// certificate; an error aborts the handshake with the target.
 //
 // The proxy calls it only for an upstream connection that belongs to exactly
 // one client connection: the connection of an intercepted tunnel and, with an
