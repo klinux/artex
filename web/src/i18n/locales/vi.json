@@ -2795,5 +2795,19 @@
   "Generate extension token": "Tạo token tiện ích",
   "Expires {date}": "Hết hạn {date}",
   "Target approval gate": "Cổng phê duyệt mục tiêu",
-  "On by default: before a tool call reaches a new target host, the agent waits for an operator approval under Intercept. Turn it off only for targets you fully control.": "Bật theo mặc định: trước khi một lệnh gọi công cụ tiếp cận một máy chủ mục tiêu mới, agent chờ người vận hành phê duyệt trong mục Intercept. Chỉ tắt khi mục tiêu hoàn toàn do bạn kiểm soát."
+  "On by default: before a tool call reaches a new target host, the agent waits for an operator approval under Intercept. Turn it off only for targets you fully control.": "Bật theo mặc định: trước khi một lệnh gọi công cụ tiếp cận một máy chủ mục tiêu mới, agent chờ người vận hành phê duyệt trong mục Intercept. Chỉ tắt khi mục tiêu hoàn toàn do bạn kiểm soát.",
+  "Client certificates (mTLS)": "Chứng chỉ máy khách (mTLS)",
+  "When a target of this task requires a client certificate, the capture proxy presents the one registered for its host. The private key stays on the server and is never shown again or given to the agents. Needs traffic capture on and task isolation in audit or on mode.": "Khi một mục tiêu của tác vụ này yêu cầu chứng chỉ máy khách, proxy ghi lưu lượng sẽ xuất trình chứng chỉ đã đăng ký cho host đó. Khóa riêng được giữ trên máy chủ, không bao giờ hiển thị lại và không được giao cho các agent. Cần bật ghi lưu lượng và đặt cách ly tác vụ ở chế độ audit hoặc on.",
+  "No client certificates": "Không có chứng chỉ máy khách",
+  "Add one below for each host that requires mutual TLS.": "Thêm bên dưới một chứng chỉ cho mỗi host yêu cầu TLS hai chiều.",
+  "expired": "đã hết hạn",
+  "expires soon": "sắp hết hạn",
+  "Delete client certificate": "Xóa chứng chỉ máy khách",
+  "Valid until {date} · added by {who}": "Hiệu lực đến {date} · thêm bởi {who}",
+  "host (e.g. api.target.example.com)": "host (vd. api.target.example.com)",
+  "Certificate (PEM)": "Chứng chỉ (PEM)",
+  "note (optional)": "ghi chú (tùy chọn)",
+  "Load file": "Tải tệp",
+  "The file is too large for a PEM certificate or key": "Tệp quá lớn đối với chứng chỉ hoặc khóa PEM",
+  "Private key (PEM)": "Khóa riêng (PEM)"
 }

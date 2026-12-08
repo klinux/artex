@@ -29,13 +29,14 @@ type Proxy struct {
 	Version string
 	Addons  []Addon
 
-	entry            *entry
-	attacker         *attacker
-	webSocketHandler *webSocketHandler
-	shouldIntercept  func(req *http.Request) bool              // req is received by proxy.server
-	upstreamProxy    func(req *http.Request) (*url.URL, error) // req is received by proxy.server, not client request
-	authProxy        func(res http.ResponseWriter, req *http.Request) (bool, error)
-	upstreamDialer   UpstreamDialer
+	entry             *entry
+	attacker          *attacker
+	webSocketHandler  *webSocketHandler
+	shouldIntercept   func(req *http.Request) bool              // req is received by proxy.server
+	upstreamProxy     func(req *http.Request) (*url.URL, error) // req is received by proxy.server, not client request
+	authProxy         func(res http.ResponseWriter, req *http.Request) (bool, error)
+	upstreamDialer    UpstreamDialer
+	clientCertificate ClientCertificateFunc
 }
 
 // UpstreamDialer opens a TCP connection to a target server on behalf of the

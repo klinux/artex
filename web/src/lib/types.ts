@@ -1464,6 +1464,29 @@ export type TaskCredential = TaskCredentialInput & {
   updated_at: string;
 };
 
+// Task client certificates: presented by the capture proxy to a target that
+// requires mutual TLS. The private key is write-only: the API never returns it.
+export type TaskClientCertInput = {
+  host: string;
+  cert_pem: string;
+  key_pem: string;
+  note?: string;
+};
+
+export type TaskClientCert = {
+  id: number;
+  task_id: number;
+  host: string;
+  fingerprint: string;
+  subject: string;
+  issuer: string;
+  not_after: string;
+  note?: string;
+  added_by: string;
+  created_at: string;
+  updated_at: string;
+};
+
 
 export interface AssetInterceptRule {
   id: number;

@@ -1,0 +1,212 @@
+package db
+
+import (
+	"crypto/sha256"
+	"crypto/tls"
+	"database/sql"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"time"
+)
+
+// TaskClientCert is a client certificate a task presents to a target that asks
+// for one (mutual TLS, traffic/clientcert.go). The private key is encrypted at
+// rest and never leaves the server: the API and this struct carry only the
+// certificate's public fields.
+type TaskClientCert struct {
+	ID          int64     `json:"id"`
+	TaskID      int64     `json:"task_id"`
+	Host        string    `json:"host"`
+	Fingerprint string    `json:"fingerprint"` // SHA-256 of the leaf, hex
+	Subject     string    `json:"subject"`
+	Issuer      string    `json:"issuer"`
+	NotAfter    time.Time `json:"not_after"`
+	Note        string    `json:"note,omitempty"`
+	AddedBy     string    `json:"added_by"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// TaskClientCertInput is one upsert: the target host and the PEM certificate
+// (leaf first, optionally followed by its intermediates) and unencrypted PEM
+// private key.
+type TaskClientCertInput struct {
+	Host    string
+	CertPEM string
+	KeyPEM  string
+	Note    string
+	AddedBy string
+}
+
+// Limits of one entry: a client chain is a few KiB.
+const (
+	maxClientCertPEM = 64 << 10
+	maxClientKeyPEM  = 16 << 10
+)
+
+var (
+	ErrTaskClientCertInvalid  = errors.New("invalid client certificate")
+	ErrTaskClientCertNotFound = errors.New("client certificate not found")
+)
+
+func clientCertErr(format string, a ...any) error {
+	return fmt.Errorf("%w: %s", ErrTaskClientCertInvalid, fmt.Sprintf(format, a...))
+}
+
+// NormalizeClientCertHost validates a target host: one exact name or IP
+// literal, lower case, without a port, scheme, path or wildcard.
+func NormalizeClientCertHost(h string) (string, error) {
+	h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+	if h == "" {
+		return "", clientCertErr("the host is required")
+	}
+	if ip := net.ParseIP(strings.Trim(h, "[]")); ip != nil {
+		return ip.String(), nil
+	}
+	if strings.ContainsAny(h, "*/:@ \t") || len(h) > 253 {
+		return "", clientCertErr("the host must be one exact name or IP address, without a wildcard, port, scheme or path: %q", h)
+	}
+	return h, nil
+}
+
+// parsedClientCert is a validated input.
+type parsedClientCert struct {
+	host, certPEM, keyPEM string
+	fingerprint           string
+	subject, issuer       string
+	notAfter              time.Time
+}
+
+// parseClientCert checks that the certificate and key parse, belong together
+// and that the certificate is valid now.
+func parseClientCert(in TaskClientCertInput, now time.Time) (parsedClientCert, error) {
+	host, err := NormalizeClientCertHost(in.Host)
+	if err != nil {
+		return parsedClientCert{}, err
+	}
+	certPEM, keyPEM := strings.TrimSpace(in.CertPEM), strings.TrimSpace(in.KeyPEM)
+	if certPEM == "" || keyPEM == "" {
+		return parsedClientCert{}, clientCertErr("the certificate and the private key are both required")
+	}
+	if len(certPEM) > maxClientCertPEM || len(keyPEM) > maxClientKeyPEM {
+		return parsedClientCert{}, clientCertErr("the certificate or the key is too large")
+	}
+	if b, _ := pem.Decode([]byte(keyPEM)); b != nil && (strings.Contains(b.Type, "ENCRYPTED") || b.Headers["Proc-Type"] != "") {
+		return parsedClientCert{}, clientCertErr("the private key is encrypted; upload it without a passphrase")
+	}
+	pair, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+	if err != nil {
+		return parsedClientCert{}, clientCertErr("%v", err)
+	}
+	leaf := pair.Leaf
+	if leaf == nil {
+		return parsedClientCert{}, clientCertErr("the certificate has no leaf")
+	}
+	if now.Before(leaf.NotBefore) {
+		return parsedClientCert{}, clientCertErr("the certificate is not valid before %s", leaf.NotBefore.UTC().Format(time.RFC3339))
+	}
+	if !now.Before(leaf.NotAfter) {
+		return parsedClientCert{}, clientCertErr("the certificate expired on %s", leaf.NotAfter.UTC().Format(time.RFC3339))
+	}
+	sum := sha256.Sum256(leaf.Raw)
+	return parsedClientCert{
+		host: host, certPEM: certPEM, keyPEM: keyPEM,
+		fingerprint: hex.EncodeToString(sum[:]),
+		subject:     leaf.Subject.String(), issuer: leaf.Issuer.String(),
+		notAfter: leaf.NotAfter,
+	}, nil
+}
+
+const taskClientCertCols = `id, task_id, host, fingerprint, subject, issuer, not_after, note, added_by, created_at, updated_at`
+
+func scanTaskClientCert(sc interface{ Scan(...any) error }) (TaskClientCert, error) {
+	var c TaskClientCert
+	err := sc.Scan(&c.ID, &c.TaskID, &c.Host, &c.Fingerprint, &c.Subject, &c.Issuer, &c.NotAfter, &c.Note, &c.AddedBy, &c.CreatedAt, &c.UpdatedAt)
+	return c, err
+}
+
+// UpsertTaskClientCert stores the task's certificate for a host, replacing the
+// one it had.
+func (d *DB) UpsertTaskClientCert(taskID int64, in TaskClientCertInput) (TaskClientCert, error) {
+	if taskID <= 0 {
+		return TaskClientCert{}, clientCertErr("invalid task")
+	}
+	p, err := parseClientCert(in, time.Now())
+	if err != nil {
+		return TaskClientCert{}, err
+	}
+	key, err := sealSecret(colClientCertKey, p.keyPEM)
+	if err != nil {
+		return TaskClientCert{}, err
+	}
+	return scanTaskClientCert(d.QueryRow(`
+		INSERT INTO task_client_certs (task_id, host, cert_pem, key_pem, fingerprint, subject, issuer, not_after, note, added_by)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		ON CONFLICT (task_id, host) DO UPDATE
+		SET cert_pem = EXCLUDED.cert_pem, key_pem = EXCLUDED.key_pem, fingerprint = EXCLUDED.fingerprint,
+		    subject = EXCLUDED.subject, issuer = EXCLUDED.issuer, not_after = EXCLUDED.not_after,
+		    note = EXCLUDED.note, added_by = EXCLUDED.added_by, updated_at = now()
+		RETURNING `+taskClientCertCols,
+		taskID, p.host, p.certPEM, key, p.fingerprint, p.subject, p.issuer, p.notAfter, strings.TrimSpace(in.Note), in.AddedBy))
+}
+
+// TaskClientCerts lists a task's certificates by host, without their keys.
+func (d *DB) TaskClientCerts(taskID int64) ([]TaskClientCert, error) {
+	rows, err := d.Query(`SELECT `+taskClientCertCols+` FROM task_client_certs WHERE task_id = $1 ORDER BY host`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TaskClientCert{}
+	for rows.Next() {
+		c, err := scanTaskClientCert(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// DeleteTaskClientCert removes one entry; taskID scopes the delete so a stale
+// request cannot cross tasks.
+func (d *DB) DeleteTaskClientCert(taskID, id int64) error {
+	tag, err := d.Exec(`DELETE FROM task_client_certs WHERE id = $1 AND task_id = $2`, id, taskID)
+	if err != nil {
+		return err
+	}
+	if n, _ := tag.RowsAffected(); n == 0 {
+		return ErrTaskClientCertNotFound
+	}
+	return nil
+}
+
+// TaskClientCertFor returns the certificate with its private key that the task
+// presents to host; nil, nil when it has none. An expired certificate is
+// returned as stored: the target decides.
+func (d *DB) TaskClientCertFor(taskID int64, host string) (*tls.Certificate, error) {
+	h, err := NormalizeClientCertHost(host)
+	if err != nil || taskID <= 0 {
+		return nil, nil
+	}
+	var certPEM, keyPEM string
+	err = d.QueryRow(`SELECT cert_pem, key_pem FROM task_client_certs WHERE task_id = $1 AND host = $2`, taskID, h).Scan(&certPEM, &keyPEM)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if keyPEM, err = openSecret(colClientCertKey, keyPEM); err != nil {
+		return nil, err
+	}
+	pair, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+	if err != nil {
+		return nil, fmt.Errorf("stored client certificate of task %d for %s: %w", taskID, h, err)
+	}
+	return &pair, nil
+}

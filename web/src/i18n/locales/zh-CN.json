@@ -2795,5 +2795,19 @@
   "Generate extension token": "生成插件令牌",
   "Expires {date}": "过期时间 {date}",
   "Target approval gate": "目标审批闸门",
-  "On by default: before a tool call reaches a new target host, the agent waits for an operator approval under Intercept. Turn it off only for targets you fully control.": "默认开启：工具调用访问新的目标主机之前，智能体会在“拦截”中等待操作员审批。仅在目标完全由你控制时才关闭。"
+  "On by default: before a tool call reaches a new target host, the agent waits for an operator approval under Intercept. Turn it off only for targets you fully control.": "默认开启：工具调用访问新的目标主机之前，智能体会在“拦截”中等待操作员审批。仅在目标完全由你控制时才关闭。",
+  "Client certificates (mTLS)": "客户端证书（mTLS）",
+  "When a target of this task requires a client certificate, the capture proxy presents the one registered for its host. The private key stays on the server and is never shown again or given to the agents. Needs traffic capture on and task isolation in audit or on mode.": "当此任务的目标要求客户端证书时，抓包代理会出示为该主机登记的证书。私钥保存在服务器上，不会再次显示，也不会交给智能体。需要开启流量抓取，并将任务隔离设为 audit 或 on 模式。",
+  "No client certificates": "没有客户端证书",
+  "Add one below for each host that requires mutual TLS.": "请在下方为每个要求双向 TLS 的主机添加一个证书。",
+  "expired": "已过期",
+  "expires soon": "即将过期",
+  "Delete client certificate": "删除客户端证书",
+  "Valid until {date} · added by {who}": "有效期至 {date} · 添加者 {who}",
+  "host (e.g. api.target.example.com)": "主机（例如 api.target.example.com）",
+  "Certificate (PEM)": "证书（PEM）",
+  "note (optional)": "备注（可选）",
+  "Load file": "加载文件",
+  "The file is too large for a PEM certificate or key": "文件过大，不像是 PEM 证书或私钥",
+  "Private key (PEM)": "私钥（PEM）"
 }

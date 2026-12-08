@@ -2795,5 +2795,19 @@
   "Generate extension token": "Eklenti tokenı oluştur",
   "Expires {date}": "Bitiş: {date}",
   "Target approval gate": "Hedef onay kapısı",
-  "On by default: before a tool call reaches a new target host, the agent waits for an operator approval under Intercept. Turn it off only for targets you fully control.": "Varsayılan olarak açık: bir araç çağrısı yeni bir hedef sunucuya ulaşmadan önce ajan, Intercept altında operatör onayını bekler. Yalnızca tamamen sizin kontrolünüzdeki hedefler için kapatın."
+  "On by default: before a tool call reaches a new target host, the agent waits for an operator approval under Intercept. Turn it off only for targets you fully control.": "Varsayılan olarak açık: bir araç çağrısı yeni bir hedef sunucuya ulaşmadan önce ajan, Intercept altında operatör onayını bekler. Yalnızca tamamen sizin kontrolünüzdeki hedefler için kapatın.",
+  "Client certificates (mTLS)": "İstemci sertifikaları (mTLS)",
+  "When a target of this task requires a client certificate, the capture proxy presents the one registered for its host. The private key stays on the server and is never shown again or given to the agents. Needs traffic capture on and task isolation in audit or on mode.": "Bu görevin bir hedefi istemci sertifikası istediğinde, yakalama proxy'si o host için kayıtlı sertifikayı sunar. Özel anahtar sunucuda kalır; bir daha gösterilmez ve ajanlara verilmez. Trafik yakalamanın açık ve görev yalıtımının audit veya on modunda olması gerekir.",
+  "No client certificates": "İstemci sertifikası yok",
+  "Add one below for each host that requires mutual TLS.": "Karşılıklı TLS isteyen her host için aşağıdan bir tane ekleyin.",
+  "expired": "süresi dolmuş",
+  "expires soon": "yakında sona eriyor",
+  "Delete client certificate": "İstemci sertifikasını sil",
+  "Valid until {date} · added by {who}": "{date} tarihine kadar geçerli · ekleyen: {who}",
+  "host (e.g. api.target.example.com)": "host (ör. api.target.example.com)",
+  "Certificate (PEM)": "Sertifika (PEM)",
+  "note (optional)": "not (isteğe bağlı)",
+  "Load file": "Dosya yükle",
+  "The file is too large for a PEM certificate or key": "Dosya bir PEM sertifikası veya anahtarı için çok büyük",
+  "Private key (PEM)": "Özel anahtar (PEM)"
 }

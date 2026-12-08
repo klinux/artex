@@ -272,7 +272,8 @@ func (h *webSocketHandler) handleWSS(res http.ResponseWriter, req *http.Request)
 			return serverConn.Conn, nil
 		},
 		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: h.proxy.Opts.SslInsecure,
+			InsecureSkipVerify:   h.proxy.Opts.SslInsecure,
+			GetClientCertificate: h.proxy.getClientCertificate(connCtx, req.URL.Host),
 		},
 	}
 

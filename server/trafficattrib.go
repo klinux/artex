@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -309,6 +310,15 @@ func StartTrafficAttribution(ctx context.Context, m *Manager, priv ExecPrivilege
 		ids: m.identities, legacy: priv.UID, rng: iso.Range, owner: egressfw.SocketOwner,
 		udpOwner: egressfw.UDPSocketOwner, audit: audit,
 	})
+	// Mutual TLS with a target: the proxy presents the client certificate the
+	// operator registered for the connection's task and host. It needs the
+	// attribution above to tell whose connection it is.
+	if m.pg != nil {
+		pg := m.pg
+		m.traffic.SetClientCertLookup(func(scope pgdb.TargetScopeRef, host string) (*tls.Certificate, error) {
+			return pg.TaskClientCertFor(scope.TaskID, host)
+		})
+	}
 	if iso.Mode == execid.ModeOn {
 		m.installTaskGate()
 		slog.Info("[isolation] proxy connections are attributed to tasks by socket owner and gated per task", "mode", iso.Mode)
