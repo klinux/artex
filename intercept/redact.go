@@ -46,16 +46,28 @@ func effectiveToolName(name string, input []byte) string {
 // MessagesHaveSensitiveToolUse reports whether any message carries a tool_use
 // block that invokes a sensitive tool (directly or through ExecuteExtraTool).
 // It inspects the message structure, not raw text, so a tool schema that merely
-// names the tool does not count.
+// names the tool does not count. It fails closed on an ExecuteExtraTool wrapper
+// whose inner call cannot be parsed: the inner tool is then unknown and might be
+// sensitive, so the caller (raw-body suppression) must assume it is.
 func MessagesHaveSensitiveToolUse(msgs []llm.Message) bool {
 	for _, m := range msgs {
 		for _, b := range m.Content {
-			if b.Type == llm.BlockToolUse && IsSensitiveTool(effectiveToolName(b.Name, b.Input)) {
+			if b.Type == llm.BlockToolUse && toolUseBlockSensitive(b) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// toolUseBlockSensitive reports whether a tool_use block invokes a sensitive
+// tool, failing closed on a malformed ExecuteExtraTool wrapper.
+func toolUseBlockSensitive(b llm.ContentBlock) bool {
+	name, _, ok := UnwrapExtraTool(b.Name, b.Input)
+	if b.Name == executeExtraTool && !ok {
+		return true // malformed wrapper: unknown inner tool, fail closed
+	}
+	return IsSensitiveTool(name)
 }
 
 // RedactToolInput returns a copy of input with the sensitive fields of toolName

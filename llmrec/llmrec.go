@@ -200,6 +200,14 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			complete      bool // message_stop was seen
 			respSensitive bool // a sensitive tool call appeared in the response
 		)
+		// Reassemble the response to detect a sensitive tool call structurally,
+		// including one invoked through ExecuteExtraTool whose inner name and
+		// arguments only arrive in later tool_input deltas. Only needed when
+		// bodies are recorded.
+		var acc *llm.Accumulator
+		if recordBodies {
+			acc = llm.NewAccumulator()
+		}
 
 		finished := false
 		finish := func(err error) {
@@ -219,6 +227,9 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			}
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
+				if acc != nil {
+					respSensitive = intercept.MessagesHaveSensitiveToolUse([]llm.Message{acc.Message()})
+				}
 				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err, respSensitive)
 			}
 		}
@@ -257,10 +268,9 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				usage.MergeEcho(ev.Usage)
 			case llm.SEMessageStop:
 				complete = true
-			case llm.SEToolUseStart:
-				if intercept.IsSensitiveTool(ev.ToolName) {
-					respSensitive = true
-				}
+			}
+			if acc != nil {
+				acc.Add(ev)
 			}
 			if !yield(ev, err) {
 				// The consumer stopped early. Decide the status here from what

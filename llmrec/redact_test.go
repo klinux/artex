@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/norma/llm"
+	"github.com/klinux/artex/intercept"
 )
 
 // serializeRequest blanks a client-certificate key carried in the message
@@ -44,5 +45,43 @@ func TestRedactRawBody(t *testing.T) {
 	}
 	if got := redactRawBody("", true); got != "" {
 		t.Fatalf("empty body changed: %q", got)
+	}
+}
+
+// The streaming detection reassembles the response: a sensitive tool invoked
+// through ExecuteExtraTool — whose inner name and key arrive only in later
+// tool_input deltas — is still recognised, so the raw response is suppressed.
+func TestStreamDetectsWrappedSensitiveToolUse(t *testing.T) {
+	acc := llm.NewAccumulator()
+	for _, ev := range []llm.StreamEvent{
+		{Type: llm.SEToolUseStart, ToolID: "t1", ToolName: "ExecuteExtraTool"},
+		{Type: llm.SEToolInputJSON, Text: `{"tool_name":"register_client_cert",`},
+		{Type: llm.SEToolInputJSON, Text: `"params":{"host":"h","key_pem":"STREAM-SECRET"}}`},
+		{Type: llm.SEMessageStop},
+	} {
+		acc.Add(ev)
+	}
+	msg := acc.Message()
+	if strings.Contains(string(msg.Content[0].Input), "STREAM-SECRET") == false {
+		t.Fatal("precondition: the reassembled wrapper should carry the key")
+	}
+	if !intercept.MessagesHaveSensitiveToolUse([]llm.Message{msg}) {
+		t.Fatal("wrapped sensitive tool use not detected in the reassembled response")
+	}
+}
+
+// A malformed wrapper (its params never complete to valid JSON) is treated as
+// sensitive: the inner tool is unknown, so the raw response is suppressed.
+func TestStreamFailsClosedOnMalformedWrapper(t *testing.T) {
+	acc := llm.NewAccumulator()
+	for _, ev := range []llm.StreamEvent{
+		{Type: llm.SEToolUseStart, ToolID: "t1", ToolName: "ExecuteExtraTool"},
+		{Type: llm.SEToolInputJSON, Text: `{"tool_name":"regi`}, // truncated
+		{Type: llm.SEMessageStop},
+	} {
+		acc.Add(ev)
+	}
+	if !intercept.MessagesHaveSensitiveToolUse([]llm.Message{acc.Message()}) {
+		t.Fatal("malformed wrapper should fail closed (treated as sensitive)")
 	}
 }
