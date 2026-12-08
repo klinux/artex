@@ -4,6 +4,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-08
+
 ### Added
 
 - **Agent-registered client certificates for mutual TLS**: a worker that obtains a client certificate during a test (an enrolment flow, a leaked key pair) can register it with the `register_client_cert` tool, and `list_client_certs` lists the hosts that have one; both are bound to the `worker` agent by default. The host goes through the task's target gate like any new target, and an agent's registration never replaces one the operator uploaded (migration 0024 adds the `source` column). The key is stored encrypted, never returned, and its `key_pem` argument is blanked before the call reaches any durable record — activity log, worker trace, interception rows and audit, the JSONL transcript, and the `llm_records` bodies. See [docs/traffic-mtls.md](docs/traffic-mtls.md).
